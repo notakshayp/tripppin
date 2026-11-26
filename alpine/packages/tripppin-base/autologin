@@ -1,4 +1,6 @@
 #!/bin/sh
 # getty -l helper: log in the primary user without asking.
-id trip >/dev/null 2>&1 || /usr/libexec/tripppin/setup-user
-exec /bin/login -f trip
+u=$(cat /etc/tripppin/user 2>/dev/null)
+[ -n "$u" ] || u=trip
+id "$u" >/dev/null 2>&1 || /usr/libexec/tripppin/setup-user
+exec /bin/login -f "$u"

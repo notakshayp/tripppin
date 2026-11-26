@@ -8,6 +8,7 @@ pub mod braille;
 pub mod dictate;
 pub mod follow;
 pub mod home;
+pub mod install;
 pub mod jobs;
 pub mod logo;
 pub mod markdown;

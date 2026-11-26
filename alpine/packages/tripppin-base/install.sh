@@ -1,59 +1,115 @@
 #!/bin/sh
-# Install Tripppin from the live ISO to a disk (UEFI, GPT, btrfs root).
+# trip-install: install Tripppin from the live ISO to a disk (UEFI, GPT, btrfs root).
+# Non-interactive; the `trip home` installer runs it (as root through doas) and reads stdout.
 #
-#   doas sh /usr/share/tripppin/install.sh /dev/vda [hostname]
-#   (the ISO also ships it as /usr/bin/trip-install)
+#   trip-install --disk /dev/vda --user ann --name "Ann Lee" [--hostname tripppin]
+#                [--keyboard us] [--timezone UTC] [--wifi] --password-stdin
+#
+# The password is read from the first line of stdin (never argv, never a file).
+# stdout is machine-readable, one line each:
+#   STEP <partition|format|system|bootloader|account>   PROGRESS <0-100>
+#   INFO <text>   ERROR <text>   DONE
+# Everything else (tool output) goes to /tmp/trip-install.log.
 #
 # Layout: p1 = 512M EFI system partition (/boot/efi), p2 = btrfs with subvolumes
-#   @           the root filesystem (includes /boot, so kernel and initramfs roll back with it)
-#   @snapshots  mounted at /.snapshots, where update snapshots will live
-# `trip update` will snapshot @ before `apk upgrade`; rolling back means booting a snapshot.
-# ERASES THE WHOLE DISK. A friendly `trip install` will replace this later.
-set -eu
+#   @ (root, includes /boot) and @snapshots (mounted at /.snapshots).
+# ERASES THE WHOLE DISK.
+set -u
 
-disk=${1:?usage: install.sh /dev/DISK [hostname]}
-host=${2:-tripppin}
+disk=; host=tripppin; user=; full=; kbd=us; tz=UTC; wifi=0; pwstdin=0
+while [ $# -gt 0 ]; do
+	case $1 in
+		--disk) disk=$2; shift ;;
+		--hostname) host=$2; shift ;;
+		--user) user=$2; shift ;;
+		--name) full=$2; shift ;;
+		--keyboard) kbd=$2; shift ;;
+		--timezone) tz=$2; shift ;;
+		--wifi) wifi=1 ;;
+		--password-stdin) pwstdin=1 ;;
+		*) echo "ERROR unknown option $1"; exit 2 ;;
+	esac
+	shift
+done
+
+log=/tmp/trip-install.log
+: > "$log"; chmod 600 "$log" 2>/dev/null
+exec 2>>"$log"
+die() { echo "ERROR $*"; exit 1; }
+step() { echo "STEP $1"; }
+prog() { echo "PROGRESS $1"; }
+
+[ "$(id -u)" = 0 ] || die "the installer needs root"
+[ -n "$disk" ] || die "no disk given"
+[ -n "$user" ] || die "no user name given"
+[ "$pwstdin" = 1 ] || die "the password must come on stdin (--password-stdin)"
+IFS= read -r pw || die "no password on stdin"
+[ -n "$pw" ] || die "empty password"
+case $user in [a-z]*) ;; *) die "bad user name" ;; esac
+case $user in *[!a-z0-9_-]*|root) die "bad user name" ;; esac
+case $host in ''|*[!a-zA-Z0-9-]*|-*) die "bad computer name" ;; esac
+case $tz in *..*|/*|*[!A-Za-z0-9_/+-]*) die "bad time zone" ;; esac
+case $kbd in *[!a-z0-9_-]*|'') die "bad keyboard layout" ;; esac
+[ -b "$disk" ] || die "$disk is not a disk"
+name=${disk#/dev/}
+[ -d "/sys/block/$name" ] || die "$disk is not a whole disk"
+[ -d /sys/firmware/efi ] || die "this computer did not start in UEFI mode"
+
 arch=$(uname -m)
-# The live medium's packages: /media/cdrom when booted as a CD (VMs), /media/<dev> from a USB stick.
 repo=${TRIPPPIN_REPO:-}
 if [ -z "$repo" ]; then
 	for d in /media/cdrom/apks /media/*/apks; do
 		[ -d "$d/$arch" ] && { repo=$d; break; }
 	done
 fi
-[ -n "$repo" ] && [ -d "$repo/$arch" ] || { echo "no package repository found under /media/*/apks/$arch (are you on the live ISO?)"; exit 1; }
-[ -d /sys/firmware/efi ] || { echo "not booted in UEFI mode"; exit 1; }
-[ "$(id -u)" = 0 ] || { echo "run as root (doas sh $0 ...)"; exit 1; }
+[ -n "$repo" ] && [ -d "$repo/$arch" ] || die "the install files were not found (are you on the live USB stick?)"
+
+# Never the medium we booted from, nor a disk with anything mounted.
+mdev=$(df -P "$repo" 2>/dev/null | awk 'NR==2{print $1}')
+mname=${mdev#/dev/}
+mbase=$mname
+if [ -e "/sys/class/block/$mname" ]; then
+	mreal=$(readlink -f "/sys/class/block/$mname")
+	[ -f "$mreal/partition" ] && mbase=$(basename "$(dirname "$mreal")")
+fi
+[ "$mbase" != "$name" ] || die "that is the disk you started from"
+if grep -q "^/dev/$name" /proc/mounts; then die "something on that disk is in use"; fi
+size=$(( $(cat "/sys/block/$name/size") * 512 ))
+[ "$size" -ge 8000000000 ] || die "the disk is smaller than 8 GB"
 
 case $arch in
 	x86_64) grubtarget=x86_64-efi; extra="mesa-vulkan-intel amd-ucode intel-ucode" ;;
 	aarch64) grubtarget=arm64-efi; extra="" ;;
-	*) echo "unsupported arch $arch"; exit 1 ;;
+	*) die "unsupported processor $arch" ;;
 esac
-fw="tripppin-firmware"
-
-printf 'This ERASES %s. Type the disk name to continue: ' "$disk"
-[ "${TRIPPPIN_YES:-}" = "$disk" ] && echo "$disk (from TRIPPPIN_YES)" && ans=$disk || read -r ans
-[ "$ans" = "$disk" ] || { echo "aborted"; exit 1; }
 
 part() { case $disk in *[0-9]) echo "${disk}p$1" ;; *) echo "${disk}$1" ;; esac; }
 esp=$(part 1); root=$(part 2)
 
-modprobe vfat; modprobe btrfs
-echo "==> partition"
-printf 'label: gpt\n,512M,U\n,,L\n' | sfdisk --quiet "$disk"
+cleanup() {
+	for m in sys/firmware/efi/efivars sys proc dev boot/efi .snapshots; do umount "/mnt/$m" 2>/dev/null; done
+	umount /mnt 2>/dev/null
+}
+trap cleanup EXIT
+
+step partition; prog 1
+modprobe vfat 2>/dev/null; modprobe btrfs 2>/dev/null
+wipefs -a "$disk" >>"$log" 2>&1
+printf 'label: gpt\n,512M,U\n,,L\n' | sfdisk --quiet "$disk" >>"$log" 2>&1 || die "could not partition the disk"
 mdev -s 2>/dev/null || true
-sleep 1
-echo "==> filesystems"
-mkfs.vfat -F32 -n TRIPESP "$esp" >/dev/null
-mkfs.btrfs -q -f -L tripppin "$root"
+for i in 1 2 3 4 5 6 7 8 9 10; do [ -b "$root" ] && break; sleep 1; done
+[ -b "$root" ] || die "the new partitions did not appear"
+prog 5
+
+step format
+mkfs.vfat -F32 -n TRIPESP "$esp" >>"$log" 2>&1 || die "could not format the boot partition"
+mkfs.btrfs -q -f -L tripppin "$root" >>"$log" 2>&1 || die "could not format the system partition"
 mkdir -p /mnt
-mount -t btrfs "$root" /mnt
-btrfs subvolume create /mnt/@ >/dev/null
-btrfs subvolume create /mnt/@snapshots >/dev/null
+mount -t btrfs "$root" /mnt || die "could not mount the new disk"
+btrfs subvolume create /mnt/@ >/dev/null && btrfs subvolume create /mnt/@snapshots >/dev/null || die "could not set up snapshots"
 umount /mnt
 opts=noatime,compress=zstd:1,ssd_spread
-mount -t btrfs -o "$opts,subvol=@" "$root" /mnt
+mount -t btrfs -o "$opts,subvol=@" "$root" /mnt || die "could not mount the new disk"
 mkdir -p /mnt/.snapshots /mnt/boot/efi /mnt/dev /mnt/proc /mnt/sys
 mount -t btrfs -o "$opts,subvol=@snapshots" "$root" /mnt/.snapshots
 mount -t vfat "$esp" /mnt/boot/efi
@@ -61,54 +117,96 @@ mount --bind /dev /mnt/dev
 mount -t proc proc /mnt/proc
 mount -t sysfs sys /mnt/sys
 mount --bind /sys/firmware/efi/efivars /mnt/sys/firmware/efi/efivars 2>/dev/null || true
+prog 15
 
-echo "==> packages"
+step system
 mkdir -p /mnt/etc/apk/keys /mnt/etc/mkinitfs
 cp /etc/apk/keys/* /mnt/etc/apk/keys/
 echo "features=\"ata base ext4 btrfs mmc nvme scsi usb virtio\"" > /mnt/etc/mkinitfs/mkinitfs.conf
-# The kernel is not on the ISO (the live system already carries its modules), so it comes from the
-# network; everything of ours comes from the ISO.
-apk add --root /mnt --initdb --keys-dir /etc/apk/keys --repository "$repo" \
-	--repository https://dl-cdn.alpinelinux.org/alpine/v3.24/main \
-	--repository https://dl-cdn.alpinelinux.org/alpine/v3.24/community \
-	alpine-base alpine-conf linux-lts mkinitfs grub-efi efibootmgr btrfs-progs \
-	mesa-vulkan-ati mesa-vulkan-virtio \
-	tripppin-base trip llama-cpp-vulkan whisper-cpp $fw $extra
-cat > /mnt/etc/apk/repositories <<EOF
+pkgs="alpine-base alpine-conf linux-lts mkinitfs grub-efi efibootmgr btrfs-progs
+	mesa-vulkan-ati mesa-vulkan-virtio
+	tripppin-base trip llama-cpp-vulkan whisper-cpp tripppin-firmware $extra"
+rcf=/tmp/trip-install.rc
+# Everything is on the medium, so try without the network first; fall back to it for anything missing.
+runapk() {
+	rm -f "$rcf"
+	{ apk add --root /mnt --initdb --keys-dir /etc/apk/keys "$@" $pkgs 2>&1; echo "$?" > "$rcf"; } | tee -a "$log" | \
+	while IFS= read -r l; do
+		case $l in
+			\(*/*\)*)
+				n=${l#\(}; n=${n%%/*}; t=${l#*/}; t=${t%%\)*}
+				case $n$t in *[!0-9]*|'') continue ;; esac
+				[ "$t" -gt 0 ] && prog $(( 15 + 70 * n / t ))
+				echo "INFO $l" ;;
+		esac
+	done
+	[ "$(cat "$rcf" 2>/dev/null)" = 0 ]
+}
+if ! runapk --no-network --no-cache --repository "$repo"; then
+	echo "INFO fetching a few extra packages from the internet"
+	runapk --repository "$repo" \
+		--repository https://dl-cdn.alpinelinux.org/alpine/v3.24/main \
+		--repository https://dl-cdn.alpinelinux.org/alpine/v3.24/community \
+		|| die "could not install the system (see $log)"
+fi
+cat > /mnt/etc/apk/repositories <<'REPOS'
 https://dl-cdn.alpinelinux.org/alpine/v3.24/main
 https://dl-cdn.alpinelinux.org/alpine/v3.24/community
 # Tripppin repository (trip update runs apk upgrade against this):
 #https://pkgs.trippp.in/v3.24/tripppin
-EOF
+REPOS
+prog 86
 
-echo "==> system config"
+step bootloader
 echo "$host" > /mnt/etc/hostname
-printf "vfat\nnls_cp437\nnls_iso8859-1\n" >> /mnt/etc/modules   # the EFI partition is vfat
+printf "vfat\nnls_cp437\nnls_iso8859-1\n" >> /mnt/etc/modules
 ruuid=$(blkid -s UUID -o value "$root"); euuid=$(blkid -s UUID -o value "$esp")
-cat > /mnt/etc/fstab <<EOF
+cat > /mnt/etc/fstab <<FSTAB
 UUID=$ruuid / btrfs $opts,subvol=@ 0 0
 UUID=$ruuid /.snapshots btrfs $opts,subvol=@snapshots 0 0
 UUID=$euuid /boot/efi vfat umask=0077 0 2
 tmpfs /tmp tmpfs nosuid,nodev 0 0
-EOF
+FSTAB
 mkdir -p /mnt/etc/default
-cat > /mnt/etc/default/grub <<EOF
+cat > /mnt/etc/default/grub <<'GRUB'
 GRUB_TIMEOUT=1
 GRUB_DISABLE_SUBMENU=y
 GRUB_DISABLE_RECOVERY=true
 GRUB_CMDLINE_LINUX_DEFAULT="quiet loglevel=3 console=tty1"
 GRUB_CMDLINE_LINUX="rootfstype=btrfs rootflags=subvol=@ modules=btrfs"
-EOF
-chroot /mnt sh -c "
-mkinitfs \$(ls /lib/modules | head -1) >/dev/null
-grub-install --target=$grubtarget --efi-directory=/boot/efi --removable --no-nvram >/dev/null
-grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1
-passwd -l root >/dev/null
-"
-echo "Set the password for the 'trip' user (also used by doas):"
-chroot /mnt passwd trip || echo "left at the default password: tripppin (change it with: passwd)"
+GRUB
+prog 88
+chroot /mnt sh -c 'mkinitfs $(ls /lib/modules | head -1)' >>"$log" 2>&1 || die "could not build the boot image"
+prog 93
+chroot /mnt grub-install --target=$grubtarget --efi-directory=/boot/efi --removable --no-nvram >>"$log" 2>&1 || die "could not install the bootloader"
+chroot /mnt sh -c "grub-mkconfig -o /boot/grub/grub.cfg" >>"$log" 2>&1 || die "could not write the boot menu"
+prog 96
 
+step account
+chroot /mnt passwd -l root >>"$log" 2>&1
+# The live "trip" user is only for the live system; the installed one is the person.
+[ "$user" = trip ] || chroot /mnt deluser --remove-home trip >>"$log" 2>&1
+chroot /mnt adduser -D -s /bin/ash -g "$full" "$user" >>"$log" 2>&1 || die "could not create your account"
+for g in wheel video audio input seat netdev plugdev; do
+	chroot /mnt addgroup -S "$g" >>"$log" 2>&1
+	chroot /mnt addgroup "$user" "$g" >>"$log" 2>&1
+done
+# The password travels through a pipe only.
+printf '%s:%s\n' "$user" "$pw" | chroot /mnt chpasswd -c sha512 || die "could not set your password"
+unset pw
+mkdir -p /mnt/etc/tripppin/sway.d
+echo "$user" > /mnt/etc/tripppin/user
+printf 'input type:keyboard xkb_layout %s\n' "$kbd" > /mnt/etc/tripppin/sway.d/10-keyboard.conf
+ln -sf "/usr/share/zoneinfo/$tz" /mnt/etc/localtime
+echo "$tz" > /mnt/etc/timezone
+if [ "$wifi" = 1 ] && ls /var/lib/iwd/*.psk /var/lib/iwd/*.open >/dev/null 2>&1; then
+	mkdir -p /mnt/var/lib/iwd && chmod 700 /mnt/var/lib/iwd
+	cp /var/lib/iwd/*.psk /var/lib/iwd/*.open /mnt/var/lib/iwd/ 2>/dev/null
+	chmod 600 /mnt/var/lib/iwd/* 2>/dev/null
+fi
+prog 99
 sync
-for m in sys/firmware/efi/efivars sys proc dev boot/efi .snapshots; do umount "/mnt/$m" 2>/dev/null || true; done
-umount /mnt
-echo "Done. Remove the ISO and reboot."
+cleanup
+trap - EXIT
+prog 100
+echo DONE
