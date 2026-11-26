@@ -25,7 +25,7 @@ Session: autologin on tty1 (busybox `getty -l`) logs in the user `trip`; `/etc/p
 
 Keys: `Super+Tab` next app, `Super+Shift+Tab` previous, `Super+Esc` home, `Super+Q` close the focused app (never home), `Super+Enter` a plain shell. Every window is forced full screen. Brightness and volume keys work. Local sway overrides go in `/etc/tripppin/sway.d/*.conf` (HiDPI scale, keyboard layout).
 
-Default login: user `trip`, password `tripppin` (live ISO, and the installer asks for a new one). `doas` asks for that password.
+Default login on the live ISO: user `trip`, password `tripppin`. On an installed system the primary user is whoever the installer created (`/etc/tripppin/user`); `doas` asks for that user's password.
 
 ## Build
 
@@ -54,13 +54,23 @@ echo "screendump /tmp/shot.ppm" | nc -U alpine/out/qemu-mon.sock
 
 ## Install to disk
 
-From the live ISO, as `trip` (the installer ships as `/usr/share/tripppin/install.sh`, `trip install` will wrap it later):
+Boot the USB stick (UEFI). `trip home` opens on a welcome screen with `[ install tripppin ]` and `[ try it first ]`; an `install` tab and a status-line button stay available while you try it. The wizard (mouse and keyboard, Esc goes back):
+
+1. disk: internal disks only (never the stick you booted from, nothing under 8 GB), with model, size and what is on it; the largest is pre-selected
+2. Wi-Fi: optional, skipped when already online; the network is kept on the installed system
+3. region: time zone and keyboard, pre-guessed from your connection when online, searchable lists; the keyboard applies at once
+4. you: name, user name (from the name), password with strength and match, computer name
+5. confirm: one red pane, "Everything on <disk> will be erased", then `[ erase and install ]`
+6. progress (steps tick, eighth-block bar; cannot be cancelled once the disk is written) and done ("take out the USB stick", `[ restart ]`)
+
+The backend is `/usr/bin/trip-install` (`alpine/packages/tripppin-base/install.sh`), non-interactive:
 
 ```sh
-doas sh /usr/share/tripppin/install.sh /dev/vda
+doas trip-install --disk /dev/vda --user ann --name "Ann Lee" --hostname tripppin \
+    --keyboard us --timezone UTC --wifi --password-stdin     # password: first line of stdin
 ```
 
-It erases the disk, makes an EFI partition and a btrfs partition with subvolumes `@` (root, including `/boot`) and `@snapshots` (mounted at `/.snapshots`), installs the packages from the ISO, and sets up GRUB (UEFI, removable path). `trip update` will snapshot `@` into `@snapshots` before `apk upgrade`; booting an older snapshot is the rollback (not implemented yet).
+It prints `STEP <partition|format|system|bootloader|account>`, `PROGRESS <0-100>`, `INFO`, `ERROR`, `DONE`; tool output goes to `/tmp/trip-install.log`. It refuses non-UEFI boots, disks under 8 GB, the disk holding the live medium and disks with anything mounted. The password only travels over the pipe into `chpasswd` inside the chroot. It makes an EFI partition and a btrfs partition (`@`, `@snapshots`), installs the packages from the stick (without internet; it falls back to the network for anything missing), sets up GRUB, creates your user (wheel, doas) and removes the live `trip` user. `/etc/tripppin/user` names the primary user; the console autologins that user into `trip home`. Only the live image's apkovl adds `/etc/doas.d/live-installer.conf` (`permit nopass trip as root cmd /usr/bin/trip-install`, plus reboot and poweroff); the installed system has no such rule.
 
 ## Measured (aarch64, QEMU with HVF, 4 GB RAM, 4 cores)
 
