@@ -9,6 +9,7 @@
 mod ask;
 mod dash;
 mod input;
+pub mod install;
 mod models;
 mod packages;
 mod settings;
@@ -56,6 +57,11 @@ pub enum Msg {
     PkgJob(packages::Job, bool, String),
     Widget(String, String, String),
     Dictate(Pill),
+    InstNets(Vec<Network>),
+    InstConnect(String, Result<(), String>),
+    InstZone(Option<String>),
+    InstLine(crate::install::Line),
+    InstExit(Option<i32>),
 }
 
 struct SliderDrag {
@@ -82,6 +88,9 @@ pub struct App {
     pub ask: ask::AskState,
     pub models: models::ModelsState,
     pub settings: settings::SettingsState,
+    pub inst: install::Wizard,
+    /// Booted from the live USB stick or ISO: the installer is offered.
+    pub live: bool,
     pub pkgs: packages::PkgState,
     pub files: packages::FilesState,
     pub modal: Option<packages::Modal>,
@@ -126,6 +135,8 @@ impl App {
             ask: ask::AskState::default(),
             models: models::ModelsState::default(),
             settings: settings::SettingsState::default(),
+            inst: install::Wizard::new(),
+            live: false,
             pkgs: packages::PkgState::default(),
             files: packages::FilesState::default(),
             modal: None,
@@ -145,6 +156,7 @@ impl App {
             wake: None,
             home_visible: Arc::new(AtomicBool::new(true)),
         };
+        a.live = crate::install::is_live() || std::env::var_os("TRIP_INSTALLER").is_some();
         a.load_layout();
         a.reload_widgets();
         a.ask.history = crate::session::list(8);
@@ -163,6 +175,7 @@ impl App {
             View::Settings => self.settings_open(),
             View::Packages => self.pkgs_open(),
             View::Files => self.files_open(),
+            View::Install => self.inst_open(),
             _ => {}
         }
         if let Some(w) = &self.wake {
@@ -199,6 +212,7 @@ impl App {
         match a {
             Act::Noop | Act::Title(_) | Act::Slider(_) => {}
             Act::View(v) => self.go(v),
+            Act::Inst(a) => self.inst_click(a),
             Act::NewChat => self.ask_new_chat(),
             Act::Close(p) => self.close_pane(p),
             Act::AddPane => self.home.add_open = !self.home.add_open,
@@ -392,6 +406,7 @@ impl App {
                     self.settings_key(k);
                 }
             }
+            View::Install => self.inst_key(k),
             View::Packages => {
                 if k.code == KeyCode::Esc && !self.pkgs.focus_search {
                     self.go(View::Home);
@@ -530,6 +545,7 @@ impl App {
                     match self.view {
                         View::Ask => self.ask.input.insert(&t),
                         View::Packages => self.pkgs.input.insert(&t),
+                        View::Install => self.inst.paste(&t),
                         _ => self.home.input.insert(&t),
                     }
                     self.dirty = true;
@@ -571,6 +587,20 @@ impl App {
                 self.dirty |= self.view == View::Home;
             }
             Msg::Dictate(p) => self.on_dictate(p),
+            Msg::InstNets(n) => {
+                self.inst.net_event(n);
+                self.dirty = true;
+            }
+            Msg::InstConnect(s, r) => {
+                self.inst.connect_done(s, r);
+                self.dirty = true;
+            }
+            Msg::InstZone(z) => {
+                self.inst.guessed(z);
+                self.dirty = true;
+            }
+            Msg::InstLine(l) => self.inst_msg_line(l),
+            Msg::InstExit(c) => self.inst_msg_exit(c),
         }
     }
 
@@ -639,6 +669,9 @@ impl App {
             self.home.born.clear();
             self.dirty = true;
         }
+        if self.view == View::Install {
+            self.inst_tick();
+        }
         if self.is_focused() {
             let due = self.runner.due(&self.widgets, Instant::now());
             for w in due {
@@ -654,6 +687,9 @@ impl App {
         }
         if !self.is_focused() {
             return None;
+        }
+        if let Some(d) = self.inst_animating() {
+            return Some(d);
         }
         let now = Instant::now();
         if self.view == View::Home && self.home.born.values().any(|b| now.duration_since(*b).as_millis() < 140) {
@@ -715,6 +751,14 @@ impl App {
             }
             x += w + 2;
         }
+        if self.live {
+            let st = if self.view == View::Install {
+                on(AMBER, SELECT).add_modifier(Modifier::BOLD)
+            } else {
+                on(AMBER, BAR)
+            };
+            x += p.link(x, 0, "install", Act::View(View::Install), st) + 2;
+        }
         p.link(x, 0, "+", Act::NewChat, on(MUTED, BAR));
         let (m, local) = crate::models::model_label();
         let right = format!("{m} · {}  {}@{}", if local { "local" } else { "cloud" }, sysx::user(), sysx::hostname());
@@ -740,6 +784,7 @@ impl App {
             View::Models => self.draw_models(p, inner),
             View::Settings => self.draw_settings(p, inner),
             View::Packages => self.draw_packages(p, inner),
+            View::Install => self.draw_install(p, inner),
         }
         self.draw_status(p, area);
         if let Some(m) = &self.modal {
@@ -815,6 +860,9 @@ impl App {
         }
         x += 1;
         x += p.text(x, y, self.view.name(), on(MUTED, BAR)) + 2;
+        if self.live && self.view != View::Install {
+            x += p.link(x, y, "[ install ]", Act::View(View::Install), on(AMBER, BAR)) + 2;
+        }
         if self.ask.running {
             let t = format!("{} working", spinner(self.started.elapsed().as_millis()));
             p.link(x, y, &t, Act::View(View::Ask), on(AMBER, BAR));
@@ -988,6 +1036,9 @@ pub fn run(skip_boot: bool) -> Result<()> {
     let size = crossterm::terminal::size().unwrap_or((100, 30));
     let (tx, rx) = channel::<Msg>();
     let mut app = App::new(tx.clone(), size);
+    if app.live {
+        app.go(View::Install);
+    }
     if !skip_boot {
         app.boot = Some(Instant::now());
     }

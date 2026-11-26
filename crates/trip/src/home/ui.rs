@@ -45,6 +45,8 @@ pub enum View {
     Models,
     Settings,
     Packages,
+    /// The installer (only reachable on the live image).
+    Install,
 }
 
 impl View {
@@ -58,6 +60,7 @@ impl View {
             View::Models => "models",
             View::Settings => "settings",
             View::Packages => "packages",
+            View::Install => "install",
         }
     }
 
@@ -96,6 +99,7 @@ pub enum ScrollId {
 pub enum Act {
     Noop,
     View(View),
+    Inst(super::install::IA),
     NewChat,
     Close(Pane),
     AddPane,

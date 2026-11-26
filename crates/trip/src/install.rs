@@ -125,7 +125,7 @@ pub fn describe(parts: &[(Option<String>, Option<String>)]) -> String {
     let count = if n == 1 { "1 partition".to_string() } else { format!("{n} partitions") };
     match best {
         Some((_, t, l)) => format!("{} · {count}", fs_name(t, l)),
-        None => format!("{count}"),
+        None => count,
     }
 }
 
@@ -281,16 +281,16 @@ pub fn password_strength(p: &str) -> (u8, &'static str) {
     if n >= 6 {
         score += 1;
     }
-    if n >= 10 {
+    if n >= 8 && classes >= 2 {
         score += 1;
     }
-    if n >= 14 || (n >= 10 && classes >= 3) {
+    if n >= 12 || (n >= 10 && classes >= 3) {
         score += 1;
     }
     if classes >= 3 && n >= 8 {
         score += 1;
     }
-    let score = score.min(4).max(1);
+    let score = score.clamp(1, 4);
     (score, ["", "weak", "okay", "good", "strong"][score as usize])
 }
 
@@ -422,11 +422,16 @@ pub fn zones() -> Vec<Zone> {
 
 /// A quick look-up of where this connection is, e.g. "Europe/Berlin". Only ever called online.
 pub fn guess_timezone() -> Option<String> {
-    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(4)).build();
-    let body = agent.get("https://ipapi.co/timezone").call().ok()?.into_string().ok()?;
+    use ureq::tls::{RootCerts, TlsConfig};
+    let tls = TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(std::time::Duration::from_secs(4)))
+        .build()
+        .into();
+    let body = agent.get("https://ipapi.co/timezone").call().ok()?.body_mut().read_to_string().ok()?;
     let z = body.trim().to_string();
-    (z.contains('/') && z.len() < 40 && z.chars().all(|c| c.is_ascii_alphanumeric() || "/_-+".contains(c)))
-        .then_some(z)
+    (z.contains('/') && z.len() < 40 && z.chars().all(|c| c.is_ascii_alphanumeric() || "/_-+".contains(c))).then_some(z)
 }
 
 /// Zones matching a typed filter (case-insensitive, `_` counts as a space), best first.
@@ -692,6 +697,7 @@ mod tests {
     fn password_strength_rises_with_length_and_variety() {
         assert_eq!(password_strength("").0, 0);
         assert_eq!(password_strength("abc").1, "weak");
+        assert_eq!(password_strength("hunter22").1, "okay");
         assert!(password_strength("correct horse battery").0 >= 3);
         assert_eq!(password_strength("Tr1pp!n-rocks-9").1, "strong");
         assert!(password_strength("abcdefgh").0 < password_strength("abcDEF123!xyz").0);
@@ -724,7 +730,10 @@ mod tests {
     fn zones_and_keyboards() {
         let tab = "# comment\nDE,AT\t+5230+01322\tEurope/Berlin\tGermany\nIN\t+2232+08822\tAsia/Kolkata\n";
         let z = parse_zone_tab(tab);
-        assert_eq!(z.iter().map(|z| z.name.as_str()).collect::<Vec<_>>(), ["UTC", "Asia/Kolkata", "Europe/Berlin"].map(|s| s));
+        assert_eq!(
+            z.iter().map(|z| z.name.as_str()).collect::<Vec<_>>(),
+            ["UTC", "Asia/Kolkata", "Europe/Berlin"].map(|s| s)
+        );
         assert_eq!(z[2].country, "DE");
         assert_eq!(filter_zones(&z, "berl"), vec![2]);
         assert_eq!(filter_zones(&z, "").len(), 3);
