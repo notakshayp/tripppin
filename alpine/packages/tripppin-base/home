@@ -12,8 +12,11 @@ while :; do
     now=$(date +%s)
     [ $(( now - first )) -gt 20 ] && { first=$now; fails=0; }
     fails=$(( fails + 1 ))
+    # Show why, so nobody has to dig through logs: the last error trip wrote.
+    why=$(grep -h 'panic' "$HOME/.cache/tripppin/trip.log" 2>/dev/null | tail -n 1 | cut -c1-200)
+    printf '\n  tripppin stopped (exit %s), restarting…\n  %s\n' "$code" "${why:-no details}"
     [ "$fails" -ge 3 ] && break
-    sleep 1
+    sleep 3
 done
-printf '\ntrip keeps stopping (exit %s; details in %s).\nThis is a shell; run "trip home" to go back.\n' "$code" "$log"
+printf '\ntrip keeps stopping (exit %s).\nDetails: %s and ~/.cache/tripppin/trip.log\nThis is a shell; run "trip home" to go back.\n' "$code" "$log"
 exec ash -l
