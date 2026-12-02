@@ -36,14 +36,14 @@ vulkan-tools
 EOF
 
 # LIVE IMAGE ONLY (this apkovl is never installed): the unprivileged live user may run the
-# installer and restart without a password. The installed system has none of this.
+# installer and restart without a password (doas uses the LAST matching rule, so this file sorts last).
 mkdir -p "$tmp"/etc/doas.d
-cat > "$tmp"/etc/doas.d/live-installer.conf <<'EOF'
+cat > "$tmp"/etc/doas.d/zz-live-installer.conf <<'EOF'
 permit nopass trip as root cmd /usr/bin/trip-install
 permit nopass trip as root cmd /sbin/reboot
 permit nopass trip as root cmd /sbin/poweroff
 EOF
-chmod 600 "$tmp"/etc/doas.d/live-installer.conf
+chmod 600 "$tmp"/etc/doas.d/zz-live-installer.conf
 
 mkdir -p "$tmp"/etc/iwd
 cat > "$tmp"/etc/iwd/main.conf <<'EOF'

@@ -149,7 +149,7 @@ pub fn discover_disks(sys: &Path, udev: &Path, live: Option<&str>) -> Vec<Disk> 
         if bytes < MIN_DISK_BYTES {
             continue;
         }
-        let vendor = read(dir.join("device/vendor")).unwrap_or_default();
+        let vendor = read(dir.join("device/vendor")).filter(|v| !v.starts_with("0x")).unwrap_or_default();
         let model = read(dir.join("device/model")).unwrap_or_default();
         let mut model = format!("{vendor} {model}").trim().to_string();
         if model.is_empty() {
@@ -572,6 +572,7 @@ mod tests {
         w(&udev, "b259:2", "E:ID_FS_TYPE=ntfs\nE:ID_FS_LABEL=Windows\n");
         w(&sys, "block/vda/size", "33554432\n");
         w(&sys, "block/vda/removable", "0\n");
+        w(&sys, "block/vda/device/vendor", "0x1af4\n");
         w(&sys, "block/sda/size", "30000000\n");
         w(&sys, "block/sda/removable", "1\n");
         w(&sys, "block/sda/device/vendor", "SanDisk \n");
