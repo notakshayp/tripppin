@@ -1461,8 +1461,9 @@ impl App {
             }
             Eff::Keyboard(l) => {
                 std::thread::spawn(move || {
+                    let (layout, variant) = install::xkb(&l);
                     let _ = Command::new("swaymsg")
-                        .args(["input", "type:keyboard", "xkb_layout", &l])
+                        .args(["input", "type:keyboard", "xkb_layout", layout, "xkb_variant", variant])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
                         .status();

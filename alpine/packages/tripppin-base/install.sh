@@ -49,7 +49,7 @@ case $user in [a-z]*) ;; *) die "bad user name" ;; esac
 case $user in *[!a-z0-9_-]*|root) die "bad user name" ;; esac
 case $host in ''|*[!a-zA-Z0-9-]*|-*) die "bad computer name" ;; esac
 case $tz in *..*|/*|*[!A-Za-z0-9_/+-]*) die "bad time zone" ;; esac
-case $kbd in *[!a-z0-9_-]*|'') die "bad keyboard layout" ;; esac
+case $kbd in *[!a-z0-9_:-]*|'') die "bad keyboard layout" ;; esac
 [ -b "$disk" ] || die "$disk is not a disk"
 name=${disk#/dev/}
 [ -d "/sys/block/$name" ] || die "$disk is not a whole disk"
@@ -196,7 +196,13 @@ printf '%s:%s\n' "$user" "$pw" | chroot /mnt chpasswd -c sha512 || die "could no
 unset pw
 mkdir -p /mnt/etc/tripppin/sway.d
 echo "$user" > /mnt/etc/tripppin/user
-printf 'input type:keyboard xkb_layout %s\n' "$kbd" > /mnt/etc/tripppin/sway.d/10-keyboard.conf
+kvar=; case $kbd in *:*) kvar=${kbd#*:}; kbd=${kbd%%:*} ;; esac
+{
+	echo "input type:keyboard {"
+	echo "    xkb_layout $kbd"
+	[ -n "$kvar" ] && echo "    xkb_variant $kvar"
+	echo "}"
+} > /mnt/etc/tripppin/sway.d/10-keyboard.conf
 ln -sf "/usr/share/zoneinfo/$tz" /mnt/etc/localtime
 echo "$tz" > /mnt/etc/timezone
 if [ "$wifi" = 1 ] && ls /var/lib/iwd/*.psk /var/lib/iwd/*.open >/dev/null 2>&1; then

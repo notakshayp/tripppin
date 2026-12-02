@@ -302,7 +302,7 @@ pub const MIN_PASSWORD: usize = 4;
 pub const KEYBOARDS: [(&str, &str); 26] = [
     ("us", "English (US)"),
     ("gb", "English (UK)"),
-    ("in", "English (India)"),
+    ("in:eng", "English (India)"),
     ("au", "English (Australia)"),
     ("ca", "English / French (Canada)"),
     ("de", "German"),
@@ -328,11 +328,16 @@ pub const KEYBOARDS: [(&str, &str); 26] = [
     ("latam", "Spanish (Latin America)"),
 ];
 
+/// An xkb layout code (`de`, or `in:eng` for layout `in` with variant `eng`) as (layout, variant).
+pub fn xkb(code: &str) -> (&str, &str) {
+    code.split_once(':').unwrap_or((code, ""))
+}
+
 /// The keyboard layout most people in a country use, by ISO country code.
 pub fn layout_for_country(cc: &str) -> &'static str {
     match cc {
         "GB" | "IE" => "gb",
-        "IN" => "in",
+        "IN" => "in:eng",
         "AU" | "NZ" => "au",
         "CA" => "ca",
         "DE" | "AT" => "de",
@@ -729,6 +734,8 @@ mod tests {
 
     #[test]
     fn zones_and_keyboards() {
+        assert_eq!(xkb("in:eng"), ("in", "eng"));
+        assert_eq!(xkb("de"), ("de", ""));
         let tab = "# comment\nDE,AT\t+5230+01322\tEurope/Berlin\tGermany\nIN\t+2232+08822\tAsia/Kolkata\n";
         let z = parse_zone_tab(tab);
         assert_eq!(
@@ -739,7 +746,7 @@ mod tests {
         assert_eq!(filter_zones(&z, "berl"), vec![2]);
         assert_eq!(filter_zones(&z, "").len(), 3);
         assert_eq!(layout_for_country("DE"), "de");
-        assert_eq!(layout_for_country("IN"), "in");
+        assert_eq!(layout_for_country("IN"), "in:eng");
         assert_eq!(layout_for_country("ZZ"), "us");
         assert_eq!(KEYBOARDS[filter_keyboards("german")[0]].0, "de");
         assert_eq!(filter_keyboards("").len(), KEYBOARDS.len());
