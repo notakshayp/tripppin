@@ -1619,6 +1619,39 @@ mod tests {
         a
     }
 
+    /// Every step must draw at any window size and any number of disks without panicking:
+    /// a crash here sends the person back to a bare terminal in the middle of installing.
+    #[test]
+    fn every_step_draws_at_every_size() {
+        let long = Disk {
+            name: "nvme1n1".into(),
+            model: "A Very Long Vendor Name With Many Words Solid State Drive 9000 Pro Max".into(),
+            bytes: 4_000_000_000_000,
+            contents: "Linux (ext4) · Windows (ntfs) · something else · 9 partitions".into(),
+        };
+        let sets: Vec<Vec<Disk>> = vec![vec![], disks()[..1].to_vec(), disks(), vec![long.clone(); 8]];
+        let steps =
+            [Step::Welcome, Step::Disk, Step::Wifi, Step::Region, Step::You, Step::Confirm, Step::Install, Step::Done];
+        let widths = [1u16, 2, 5, 10, 20, 30, 40, 59, 60, 61, 79, 80, 81, 100, 120, 160, 200, 300];
+        let heights = [1u16, 2, 4, 8, 12, 15, 16, 17, 20, 24, 30, 40, 60, 100];
+        for set in &sets {
+            for step in steps {
+                for &w in &widths {
+                    for &h in &heights {
+                        let mut a = app();
+                        a.inst.load_disks(set.clone(), true);
+                        a.inst.step = step;
+                        a.inst.slide = None;
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            let _ = a.render(w, h);
+                        }));
+                        assert!(r.is_ok(), "{step:?} with {} disks panicked at {w}x{h}", set.len());
+                    }
+                }
+            }
+        }
+    }
+
     fn key(c: KeyCode) -> KeyEvent {
         KeyEvent::new(c, KeyModifiers::NONE)
     }

@@ -197,6 +197,21 @@ impl App {
         self.go(View::ALL[i]);
     }
 
+    /// After a bug in a screen: say what happened and go somewhere safe. The installer goes back
+    /// to its first page (keeping what was typed); any other screen goes home.
+    pub fn recover(&mut self, what: &str) {
+        if self.view == View::Install {
+            if self.inst.step != install::Step::Install {
+                self.inst.step = install::Step::Welcome;
+            }
+            self.inst.slide = None;
+        } else {
+            self.view = View::Home;
+        }
+        self.toast(&format!("something went wrong, so tripppin stepped back: {what}"));
+        self.dirty = true;
+    }
+
     pub fn toast(&mut self, text: &str) {
         self.toast = Some((text.to_string(), Instant::now()));
         self.dirty = true;
@@ -1075,8 +1090,22 @@ pub fn run(skip_boot: bool) -> Result<()> {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         crate::quiet::log(&format!("panic: {info}"));
-        // A helper thread that fails must not tear the screen down under the person.
-        if std::thread::current().name() != Some("main") {
+        let what = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown error".into());
+        let at = info
+            .location()
+            .map(|l| format!(" ({}:{})", l.file().rsplit('/').next().unwrap_or(""), l.line()))
+            .unwrap_or_default();
+        if let Ok(mut last) = LAST_PANIC.lock() {
+            *last = Some(format!("{what}{at}"));
+        }
+        // A helper thread that fails must not tear the screen down under the person, and nor
+        // must a panic the main loop is guarding: it recovers and shows the error instead.
+        if std::thread::current().name() != Some("main") || GUARDED.load(Ordering::Relaxed) {
             return;
         }
         let mut o = std::io::stdout();
@@ -1125,14 +1154,20 @@ pub fn run(skip_boot: bool) -> Result<()> {
                 let mut hits = std::mem::take(&mut app.hits);
                 hits.clear();
                 let (hover, pressed) = (app.hover.clone(), app.pressed.clone());
+                let mut failed = None;
                 terminal.draw(|f| {
                     let area = f.area();
                     let mut p = Painter { buf: f.buffer_mut(), hits: &mut hits, hover, pressed, area };
-                    app.draw(&mut p);
+                    if let Err(e) = guarded(|| app.draw(&mut p)) {
+                        failed = Some(e);
+                    }
                     if let Some((x, y)) = app.cursor {
                         f.set_cursor_position((x, y));
                     }
                 })?;
+                if let Some(e) = failed {
+                    app.recover(&e);
+                }
                 app.hits = hits;
                 if links_ok && !app.links.is_empty() {
                     let _ = write_links(&app.links);
@@ -1146,9 +1181,13 @@ pub fn run(skip_boot: bool) -> Result<()> {
         };
         match rx.recv_timeout(wait) {
             Ok(m) => {
-                app.on_msg(m);
-                while let Ok(m) = rx.try_recv() {
+                if let Err(e) = guarded(|| {
                     app.on_msg(m);
+                    while let Ok(m) = rx.try_recv() {
+                        app.on_msg(m);
+                    }
+                }) {
+                    app.recover(&e);
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -1158,12 +1197,28 @@ pub fn run(skip_boot: bool) -> Result<()> {
             }
             Err(_) => break,
         }
-        app.tick();
+        if let Err(e) = guarded(|| app.tick()) {
+            app.recover(&e);
+        }
         if app.quit {
             break;
         }
     }
     Ok(())
+}
+
+/// The last panic's message and place, for the in-TUI error line.
+static LAST_PANIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// Set while the main loop runs a step it can recover from (see `guarded`).
+static GUARDED: AtomicBool = AtomicBool::new(false);
+
+/// Runs one step of the main loop so that a bug in it can't end the program: a panic comes
+/// back as its message, the screen stays up, and the person can carry on.
+fn guarded(f: impl FnOnce()) -> Result<(), String> {
+    GUARDED.store(true, Ordering::Relaxed);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    GUARDED.store(false, Ordering::Relaxed);
+    r.map_err(|_| LAST_PANIC.lock().ok().and_then(|mut l| l.take()).unwrap_or_else(|| "unknown error".into()))
 }
 
 #[cfg(test)]
