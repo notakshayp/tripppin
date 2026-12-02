@@ -18,8 +18,15 @@ cfg=/etc/tripppin/sway.conf
 renderers="vulkan pixman"
 grep -qs virtio_gpu /sys/class/drm/card*/device/uevent && renderers=pixman
 for r in $renderers; do
-    start=$(date +%s)
     WLR_RENDERER=$r dbus-run-session sway -c "$cfg" 2>"$XDG_RUNTIME_DIR/sway-$r.log"
-    [ $(( $(date +%s) - start )) -gt 5 ] && break
+    code=$?
+    # A clean exit (the person logged out) ends here. A crash, early or late, tries the
+    # next renderer: GPU drawing that breaks on some hardware falls back to software.
+    [ "$code" -eq 0 ] && exit 0
+    last=$r
 done
-echo "tripppin: compositor exited (logs: $XDG_RUNTIME_DIR/sway-*.log)"
+# Say why on screen, so nobody has to dig through logs.
+echo
+echo "tripppin: the screen layer stopped (renderer: $last)."
+grep -E 'ERROR|error|fatal|Segmentation' "$XDG_RUNTIME_DIR/sway-$last.log" 2>/dev/null | tail -n 5 | cut -c1-160
+echo "Full log: $XDG_RUNTIME_DIR/sway-$last.log"
