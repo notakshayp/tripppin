@@ -1,7 +1,7 @@
 //! Alpine packages through `apk`: search with descriptions, sizes, which are installed, and which
 //! are apps with a window (marked ▣). Parsing is separate from running so it can be tested.
 
-use std::process::Command;
+use crate::quiet::{self, Limited};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Pkg {
@@ -131,7 +131,11 @@ pub fn size_words(bytes: u64) -> String {
 }
 
 fn run(args: &[&str]) -> String {
-    Command::new("apk").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default()
+    quiet::command("apk")
+        .args(args)
+        .out_for(60)
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default()
 }
 
 /// Search the catalogue by name and description.
@@ -160,7 +164,7 @@ pub fn installed_names() -> Vec<String> {
 }
 
 pub fn is_installed(name: &str) -> bool {
-    Command::new("apk").args(["info", "-e", name]).output().is_ok_and(|o| o.status.success())
+    quiet::command("apk").args(["info", "-e", name]).out().is_ok_and(|o| o.status.success())
 }
 
 /// Files an installed package owns.

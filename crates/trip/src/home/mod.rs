@@ -50,7 +50,7 @@ pub enum Msg {
     AgentDone(Box<Session>, Result<String, String>),
     Dl(models::DlEv),
     Bench(Option<(String, f64)>),
-    Provider(Result<crate::model::Endpoint, String>),
+    Provider(Result<models::Checked, String>),
     Wifi(Vec<Network>, Option<bool>, Option<String>),
     Update(String),
     Pkgs(u64, Vec<Pkg>),
@@ -107,6 +107,11 @@ pub struct App {
     pub focused: Arc<AtomicBool>,
     pub boot: Option<Instant>,
     pub size: (u16, u16),
+    /// Addresses on screen this frame: (column, row, text shown, address), made clickable in
+    /// terminals that support hyperlinks.
+    pub links: Vec<(u16, u16, String, String)>,
+    /// Tests: draw views even in a window too small to be useful.
+    pub no_gate: bool,
     wake: Option<Sender<()>>,
     /// Whether the home screen is showing (the poller reads more often then).
     pub home_visible: Arc<AtomicBool>,
@@ -153,6 +158,8 @@ impl App {
             focused: Arc::new(AtomicBool::new(true)),
             boot: None,
             size,
+            links: Vec::new(),
+            no_gate: false,
             wake: None,
             home_visible: Arc::new(AtomicBool::new(true)),
         };
@@ -249,13 +256,23 @@ impl App {
                 }
             }
             Act::Provider(i) => self.provider_open(i),
-            Act::ProviderSave => self.provider_save(),
+            Act::ProviderTest => self.provider_test(),
+            Act::ProviderUse => self.provider_use(),
             Act::ProviderCancel => self.models.form = None,
-            Act::LocalAgain => {
-                let _ = crate::model::set_endpoint(None);
-                self.models.message = "using the model on this computer again".into();
-                self.models_reload();
+            Act::CloudUse(i) => self.cloud_use(i),
+            Act::PickModel(i) => {
+                if let Some(f) = &mut self.models.form {
+                    f.sel = i.min(f.models.len().saturating_sub(1));
+                }
             }
+            Act::CopyLink(u) => self.copy_link(&u),
+            Act::Section(s) => {
+                self.models.section = s;
+                self.models.form = None;
+                self.go(View::Models);
+            }
+            Act::LocalAgain => self.use_local(),
+            Act::ResizeH | Act::ResizeV => {}
             Act::Field(0) => {
                 if let Some(f) = &mut self.models.form {
                     f.field = 0;
@@ -442,6 +459,7 @@ impl App {
                             self.slider_set(*id, slider_value(h.rect, x));
                         }
                         (_, Act::Title(p)) => self.home.drag = Some(*p),
+                        (_, Act::ResizeH | Act::ResizeV) => self.home.resizing = Some(h.act.clone()),
                         _ => {}
                     }
                     self.pressed = Some(h.act);
@@ -454,6 +472,8 @@ impl App {
                 if let Some(s) = &self.slider {
                     let (id, v) = (s.id, slider_value(s.rect, x));
                     self.slider_set(id, v);
+                } else if self.home.resizing.is_some() {
+                    self.resize_to(x, y);
                 } else if self.home.drag.is_some() {
                     let over = self.pane_at(x, y);
                     if over != self.hover_pane {
@@ -464,6 +484,12 @@ impl App {
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 self.slider = None;
+                if self.home.resizing.take().is_some() {
+                    self.save_layout();
+                    self.pressed = None;
+                    self.dirty = true;
+                    return;
+                }
                 if let Some(dragged) = self.home.drag.take() {
                     if let Some(over) = self.pane_at(x, y).filter(|o| *o != dragged) {
                         self.swap_panes(dragged, over);
@@ -546,6 +572,7 @@ impl App {
                         View::Ask => self.ask.input.insert(&t),
                         View::Packages => self.pkgs.input.insert(&t),
                         View::Install => self.inst.paste(&t),
+                        View::Models => self.models_paste(&t),
                         _ => self.home.input.insert(&t),
                     }
                     self.dirty = true;
@@ -730,10 +757,11 @@ impl App {
         let area = p.area;
         p.buf.set_style(area, Style::default().bg(BG).fg(TEXT));
         self.cursor = None;
+        self.links.clear();
         if let Some(t0) = self.boot {
             return self.draw_boot(p, t0.elapsed().as_secs_f64());
         }
-        if area.width < 60 || area.height < 16 {
+        if (area.width < 60 || area.height < 16) && !self.no_gate {
             p.text(1, 1, "make this window bigger", fg(AMBER));
             p.text(1, 2, "(at least 60 columns by 16 rows)", fg(MUTED));
             return;
@@ -1011,14 +1039,46 @@ impl Drop for Restore {
     }
 }
 
+/// Lays hyperlinks over addresses already drawn: the same text, at the same place, wrapped in
+/// OSC 8 so a terminal that understands it makes them clickable. The cursor is put back.
+fn write_links(links: &[(u16, u16, String, String)]) -> std::io::Result<()> {
+    use crossterm::style::{Attribute, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor};
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    crossterm::queue!(out, crossterm::cursor::SavePosition)?;
+    for (x, y, text, url) in links {
+        if url.chars().any(char::is_control) {
+            continue;
+        }
+        crossterm::queue!(
+            out,
+            crossterm::cursor::MoveTo(*x, *y),
+            SetForegroundColor(crossterm::style::Color::Rgb { r: 0x46, g: 0xc3, b: 0x7b }),
+            SetBackgroundColor(crossterm::style::Color::Rgb { r: 0x0a, g: 0x0d, b: 0x0c }),
+            SetAttribute(Attribute::Underlined),
+            Print(format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")),
+            SetAttribute(Attribute::NoUnderline),
+            ResetColor
+        )?;
+    }
+    crossterm::queue!(out, crossterm::cursor::RestorePosition)?;
+    out.flush()
+}
+
 /// `trip home`.
 pub fn run(skip_boot: bool) -> Result<()> {
     let mut out = std::io::stdout();
     enable_raw_mode()?;
     crossterm::execute!(out, EnterAlternateScreen, EnableMouseCapture, EnableFocusChange, EnableBracketedPaste)?;
     let _restore = Restore;
+    crate::jobs::set_headless(true);
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        crate::quiet::log(&format!("panic: {info}"));
+        // A helper thread that fails must not tear the screen down under the person.
+        if std::thread::current().name() != Some("main") {
+            return;
+        }
         let mut o = std::io::stdout();
         let _ = crossterm::execute!(o, crossterm::cursor::Show, DisableMouseCapture, LeaveAlternateScreen);
         let _ = disable_raw_mode();
@@ -1053,6 +1113,9 @@ pub fn run(skip_boot: bool) -> Result<()> {
         std::thread::spawn(move || poller(tx, focused, wake_rx, vh));
     }
     let mut last_draw = Instant::now() - Duration::from_secs(1);
+    // OSC 8 hyperlinks: most terminal emulators; not the Linux console.
+    let links_ok = std::env::var("TERM").is_ok_and(|t| t != "linux" && t != "dumb")
+        && std::env::var_os("TRIP_NO_HYPERLINKS").is_none();
     loop {
         if app.dirty {
             let since = last_draw.elapsed();
@@ -1071,6 +1134,9 @@ pub fn run(skip_boot: bool) -> Result<()> {
                     }
                 })?;
                 app.hits = hits;
+                if links_ok && !app.links.is_empty() {
+                    let _ = write_links(&app.links);
+                }
             }
         }
         let wait = if app.dirty {

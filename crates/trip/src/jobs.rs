@@ -57,6 +57,14 @@ fn log_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+static HEADLESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called by the full-screen interface: from then on no job can read the keyboard or ask for a
+/// password on the terminal (sudo and doas run with -n, git and ssh never prompt).
+pub fn set_headless(on: bool) {
+    HEADLESS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Starts `command` with bash. A foreground job keeps the keyboard so sudo can ask for a password;
 /// a background one gets no input, so it can't steal keystrokes from the shell.
 pub fn start(command: &str, foreground: bool) -> Result<usize, String> {
@@ -67,14 +75,24 @@ pub fn start(command: &str, foreground: bool) -> Result<usize, String> {
     // in a pop-up that says which command wants it, and never reuses a password typed earlier.
     // Settings → AI → Permissions can allow some commands without a password instead. Every
     // sudo is logged for the activity list there.
-    let terminal = foreground && std::io::stdin().is_terminal();
+    let headless = HEADLESS.load(std::sync::atomic::Ordering::Relaxed);
+    let terminal = foreground && !headless && std::io::stdin().is_terminal();
+    if headless {
+        bash.env("PAGER", "cat")
+            .env("GIT_PAGER", "cat")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+            .env("DEBIAN_FRONTEND", "noninteractive");
+    }
     if let Some(log) = crate::permissions::activity_log() {
         if let Some(dir) = log.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         bash.env("TRIPPPIN_ADMIN_LOG", log);
     }
-    let script = if !terminal && std::path::Path::new(ASKPASS).exists() {
+    let script = if headless {
+        format!("{}{command}", crate::permissions::sudo_wrapper_headless())
+    } else if !terminal && std::path::Path::new(ASKPASS).exists() {
         bash.env("SUDO_ASKPASS", ASKPASS).env("TRIPPPIN_SUDO_FOR", command);
         format!("{}{command}", crate::permissions::sudo_wrapper(true))
     } else {
@@ -83,7 +101,7 @@ pub fn start(command: &str, foreground: bool) -> Result<usize, String> {
     let mut child = bash
         .arg("-c")
         .arg(script)
-        .stdin(if foreground { Stdio::inherit() } else { Stdio::null() })
+        .stdin(if foreground && !headless { Stdio::inherit() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("TRIPPPIN_IN_SHELL", "1")

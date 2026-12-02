@@ -187,3 +187,11 @@ Owner decision: Tripppin becomes a minimal Alpine Linux distribution with no des
 - [x] Installer in `trip home` (live image only): welcome, disk, Wi-Fi, region, you, confirm, progress, done; backend `trip-install` is non-interactive (`STEP`/`PROGRESS` lines, password on stdin); the user the installer creates replaces the live `trip` user. Checked end to end in QEMU, see `alpine/README.md`
 - [ ] In-TUI login screen
 - [ ] Delete `os/`, `crates/ui`, Plasma/Bento docs and workflows once the Alpine image replaces them
+
+## Cloud setup, quiet children, resizable panes (branch `cloud-setup`)
+
+- [x] Nothing writes behind the TUI: `trip::quiet` runs every child with no stdin, captured output, a pager that never pages, no terminal prompts for version control or ssh, a time limit and `doas -n`; the agent's shell jobs are headless while `trip home` is up (no keyboard, `sudo -n`/`doas -n`); panics and notes go to `~/.cache/tripppin/trip.log`, a helper thread's panic no longer tears the screen down, agent panics become a chat error; HTTP has connect and first-byte timeouts and the checks have a 25 s limit
+- [x] No model loaded: the ask bar (home and ask view) shows "no model yet" with [ download a model ] and [ connect a cloud ]; nothing is sent, typed text is kept
+- [x] Models view has two sections (on this computer, cloud). Cloud: provider list with free tier / needs billing tags, a pane with numbered steps and full links (OSC 8 where supported, [ copy link ] via wl-copy), masked key field with instant format check, [ test ] (model list plus a one-word chat), model picker, [ use this ]; keys kept 0600, one click to switch between connected clouds and local (models view, status line). Providers: Anthropic, OpenAI, Gemini, OpenRouter, Hugging Face, Groq, Mistral, DeepSeek, xAI, Together, Sarvam, any OpenAI-compatible URL. Facts and sources in `docs/CLOUD.md`
+- [x] Home panes: drag a title to swap (existing), drag the [ ⇔ ] gap or the [ ⇕ ] bottom edge to resize; sizes saved in `home-layout`
+- [ ] Verify Mistral, Groq, Together, Hugging Face and xAI key prefixes and billing rules on live accounts (see `docs/CLOUD.md`); Anthropic workspace header for org-scoped keys

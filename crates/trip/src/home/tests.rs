@@ -1,4 +1,5 @@
 use super::ask::{Item, Pending, Status, ToolRow};
+use super::input::Input;
 use super::*;
 use crate::model::PlanStep;
 use crate::tools::Confirm;
@@ -7,6 +8,7 @@ use crossterm::event::{KeyEvent, MouseEvent};
 fn app() -> App {
     let (tx, _rx) = channel();
     let mut a = App::new(tx, (120, 34));
+    crate::models::TEST_LABEL.with(|l| *l.borrow_mut() = Some(("qwen3.5 4b".into(), true)));
     a.boot = None;
     a.now = crate::timex::from_unix(crate::timex::days_from_civil(2026, 11, 26) * 86400 + 21 * 3600 + 14 * 60);
     a.snap = Snapshot {
@@ -355,7 +357,7 @@ fn every_view_renders_without_panicking_at_small_and_large_sizes() {
     a.view = View::Models;
     let t = text(&mut a);
     dump("models.txt", &t);
-    assert!(t.contains("┤ models ├") && t.contains("good for") && t.contains("cloud (optional"));
+    assert!(t.contains("┤ models ├") && t.contains("good for") && t.contains("[ cloud ]"));
     a.view = View::Settings;
     for tab in 0..settings::TABS.len() {
         a.settings.tab = tab;
@@ -425,4 +427,212 @@ fn idle_loop_sleeps_until_the_next_minute() {
     // Out of focus, nothing animates.
     a.focused.store(false, Ordering::Relaxed);
     assert!(a.animating().is_none());
+}
+
+// ---- cloud setup, the no-model gate, resizing and robust rendering --------------------------
+
+fn no_model(a: &mut App) {
+    crate::models::TEST_LABEL.with(|l| *l.borrow_mut() = Some(("no model".into(), true)));
+    a.dirty = true;
+}
+
+#[test]
+fn without_a_model_the_ask_bar_offers_two_ways_to_get_one_and_sends_nothing() {
+    let mut a = app();
+    no_model(&mut a);
+    let t = text(&mut a);
+    dump("home-no-model.txt", &t);
+    assert!(t.contains("no model yet") && t.contains("[ download a model ]") && t.contains("[ connect a cloud ]"));
+    assert!(!t.contains("✦ ask ›"));
+    // Typing and sending (keyboard, button, dictation) never starts a request; the text is kept.
+    a.home.input = Input::new("install firefox");
+    a.home_send();
+    assert!(!a.ask.running && a.ask.items.is_empty());
+    assert_eq!(a.home.input.text, "install firefox");
+    assert!(a.toast.is_some());
+    a.ask_send("hello");
+    assert!(!a.ask.running);
+    // The ask view has the same gate.
+    a.view = View::Ask;
+    let t = text(&mut a);
+    dump("ask-no-model.txt", &t);
+    assert!(t.contains("no model yet") && t.contains("[ connect a cloud ]"));
+    // [ connect a cloud ] opens the models view on the cloud section.
+    a.view = View::Home;
+    a.render(120, 34);
+    let (x, y) = center_of(&a, &Act::Section(models::Section::Cloud));
+    click(&mut a, x, y);
+    assert_eq!(a.view, View::Models);
+    assert_eq!(a.models.section, models::Section::Cloud);
+    // And [ download a model ] the local one.
+    a.view = View::Home;
+    a.render(120, 34);
+    let (x, y) = center_of(&a, &Act::Section(models::Section::Local));
+    click(&mut a, x, y);
+    assert_eq!((a.view, a.models.section), (View::Models, models::Section::Local));
+}
+
+#[test]
+fn cloud_section_lists_providers_then_walks_through_one() {
+    let mut a = app();
+    a.view = View::Models;
+    a.models.section = models::Section::Cloud;
+    let t = text(&mut a);
+    dump("models-cloud-list.txt", &t);
+    for want in
+        ["Anthropic (Claude)", "Hugging Face", "xAI (Grok)", "free tier", "needs billing", "Any OpenAI-compatible URL"]
+    {
+        assert!(t.contains(want), "missing {want}");
+    }
+    // Pick Anthropic: numbered steps with the key page in full.
+    a.render(120, 34);
+    let (x, y) = center_of(&a, &Act::Provider(0));
+    click(&mut a, x, y);
+    let t = text(&mut a);
+    dump("models-cloud-anthropic.txt", &t);
+    assert!(t.contains("1. Sign up") && t.contains("https://platform.claude.com/settings/keys"), "{t}");
+    assert!(t.contains("[ copy link ]") && t.contains("[ test ]") && t.contains("key"));
+    assert!(!a.links.is_empty());
+    // A wrong paste is caught before anything is sent, in words.
+    a.models_paste("sk-proj-0123456789abcdef");
+    a.provider_test();
+    let f = a.models.form.as_ref().unwrap();
+    assert!(!f.busy && f.status.contains("sk-ant-"), "{}", f.status);
+    let t = text(&mut a);
+    assert!(t.contains("sk-ant-"));
+    // The key is never drawn.
+    assert!(!t.contains("0123456789"));
+    // A passing test shows the model picker and [ use this ].
+    a.models.form.as_mut().unwrap().key = Input::secret();
+    a.provider_done(Ok(models::Checked {
+        models: ["claude-haiku-5-5", "claude-sonnet-5-5"]
+            .iter()
+            .map(|m| crate::providers::RemoteModel { id: m.to_string(), name: m.to_string() })
+            .collect(),
+        default: 1,
+    }));
+    let t = text(&mut a);
+    dump("models-cloud-picker.txt", &t);
+    assert!(t.contains("✓ It works") && t.contains("claude-sonnet-5-5") && t.contains("[ use this ]"));
+    // A refused key shows the provider's error in plain words.
+    a.provider_done(Err("The provider turned the key down. Check that you copied all of it.".into()));
+    assert!(text(&mut a).contains("turned the key down"));
+    // Esc goes back to the list.
+    a.on_msg(Msg::Term(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))));
+    assert!(a.models.form.is_none());
+}
+
+#[test]
+fn every_provider_pane_draws_in_small_and_large_windows() {
+    let mut a = app();
+    a.no_gate = true;
+    a.view = View::Models;
+    a.models.section = models::Section::Cloud;
+    for (w, h) in [(40, 12), (80, 24), (200, 60)] {
+        for i in 0..crate::providers::PROVIDERS.len() {
+            a.provider_open(i);
+            a.render(w, h);
+            a.models.form.as_mut().unwrap().status = "x".repeat(300);
+            a.models_paste(&"k".repeat(500));
+            a.render(w, h);
+            a.provider_done(Ok(models::Checked {
+                models: (0..40)
+                    .map(|n| crate::providers::RemoteModel {
+                        id: format!("vendor/{}-{n}", "long".repeat(40)),
+                        name: String::new(),
+                    })
+                    .collect(),
+                default: 39,
+            }));
+            a.render(w, h);
+        }
+        a.models.form = None;
+        a.render(w, h);
+    }
+}
+
+#[test]
+fn every_view_survives_tiny_and_huge_windows_with_awkward_text() {
+    // Below 60x16 the screen says to make the window bigger; from there up, every view draws.
+    let mut a = app();
+    let nasty = "漢字のとても長い文字列 emoji 🚀🚀🚀 ".repeat(20);
+    a.wifi = Some(nasty.clone());
+    a.playing =
+        Some(Playing { title: nasty.clone(), artist: nasty.clone(), playing: true, position: 1e9, length: 1.0 });
+    a.widgets = vec![Widget { name: nasty.chars().take(30).collect(), command: "echo".into(), every_secs: 600 }];
+    a.ask.items.push(Item::You(nasty.clone()));
+    a.ask.items.push(Item::Text(nasty.clone()));
+    a.ask.input = Input::new(&nasty);
+    a.home.input = Input::new(&nasty);
+    a.pkgs.input = Input::new(&nasty);
+    a.models.message = nasty.clone();
+    for no in [false, true] {
+        if no {
+            no_model(&mut a);
+        }
+        for (w, h) in [(1, 1), (10, 3), (40, 12), (59, 15), (60, 16), (80, 24), (200, 60), (300, 100)] {
+            for v in [View::Home, View::Ask, View::Files, View::Models, View::Settings, View::Packages, View::Install] {
+                a.view = v;
+                for section in [models::Section::Local, models::Section::Cloud] {
+                    a.models.section = section;
+                    let b = a.render(w, h);
+                    assert_eq!((b.area.width, b.area.height), (w, h));
+                }
+                for tab in 0..settings::TABS.len() {
+                    a.settings.tab = tab;
+                    a.render(w, h);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn wrap_and_clip_never_overflow_or_split_wide_characters() {
+    use unicode_width::UnicodeWidthStr;
+    for w in [8usize, 20, 80] {
+        for line in ui::wrap("漢字 のとても https://example.com/a/very/long/address/that/cannot/fit 🚀 end", w)
+        {
+            assert!(UnicodeWidthStr::width(line.as_str()) <= w, "{line:?} at {w}");
+        }
+        assert!(UnicodeWidthStr::width(models::clip("漢字のとても長い🚀", w).as_str()) <= w.max(1));
+    }
+    assert_eq!(models::clip("short", 10), "short");
+    assert_eq!(models::clip("abcdefghij", 5), "abcd…");
+    assert_eq!(ui::wrap("", 10), vec![String::new()]);
+}
+
+#[test]
+fn panes_resize_by_dragging_and_the_sizes_persist_in_the_layout_file() {
+    let mut a = app();
+    a.render(120, 34);
+    let before = a.home.pane_rects.clone();
+    // Drag the gap between the two top panes to the right.
+    let (hx, hy) = center_of(&a, &Act::ResizeH);
+    a.on_msg(Msg::Term(mouse(MouseEventKind::Down(MouseButton::Left), hx, hy)));
+    a.on_msg(Msg::Term(mouse(MouseEventKind::Drag(MouseButton::Left), hx + 20, hy)));
+    a.render(120, 34);
+    a.on_msg(Msg::Term(mouse(MouseEventKind::Up(MouseButton::Left), hx + 20, hy)));
+    a.render(120, 34);
+    assert!(a.home.pane_rects[0].1.width > before[0].1.width + 10);
+    assert!(a.home.split.is_some());
+    // And the bottom edge of the top row, up.
+    let (vx, vy) = center_of(&a, &Act::ResizeV);
+    let top_before = a.home.pane_rects[0].1.height;
+    a.on_msg(Msg::Term(mouse(MouseEventKind::Down(MouseButton::Left), vx, vy)));
+    a.on_msg(Msg::Term(mouse(MouseEventKind::Drag(MouseButton::Left), vx, vy.saturating_sub(2))));
+    a.on_msg(Msg::Term(mouse(MouseEventKind::Up(MouseButton::Left), vx, vy.saturating_sub(2))));
+    a.render(120, 34);
+    assert!(a.home.pane_rects[0].1.height < top_before);
+    assert!(a.home.top.is_some());
+    // Wild positions are clamped, never a broken layout.
+    a.home.resizing = Some(Act::ResizeH);
+    a.resize_to(0, 0);
+    assert_eq!(a.home.split, Some(25));
+    a.resize_to(500, 0);
+    assert_eq!(a.home.split, Some(75));
+    a.home.resizing = None;
+    for (w, h) in [(60, 16), (80, 24), (200, 60)] {
+        a.render(w, h);
+    }
 }

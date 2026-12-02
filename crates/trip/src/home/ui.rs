@@ -121,9 +121,17 @@ pub enum Act {
     ModelDelete(usize),
     ModelPause,
     Provider(usize),
-    ProviderSave,
+    ProviderTest,
+    ProviderUse,
     ProviderCancel,
+    CloudUse(usize),
+    PickModel(usize),
+    CopyLink(String),
+    Section(super::models::Section),
     LocalAgain,
+    // Home panes: drag the edge between them.
+    ResizeH,
+    ResizeV,
     // Settings
     SetTab(usize),
     WifiToggle,

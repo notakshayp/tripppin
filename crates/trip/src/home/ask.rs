@@ -198,6 +198,17 @@ impl App {
         if text.is_empty() || self.ask.running {
             return;
         }
+        // Nothing could answer: don't send a request that will only fail. Keep what was typed.
+        if !crate::models::has_model() {
+            let keep = super::input::Input::new(text);
+            if self.view == View::Home {
+                self.home.input = keep;
+            } else {
+                self.ask.input = keep;
+            }
+            self.toast("no model yet: download one or connect a cloud first");
+            return;
+        }
         let mut session = self.ask.session.take().unwrap_or_else(|| Session::new("tui"));
         session.ask(text);
         self.ask.items.push(Item::You(text.to_string()));
@@ -212,7 +223,13 @@ impl App {
         let cancel = self.ask.cancel.clone();
         let mut ui = AgentUi { tx: tx.clone(), answers: reply_rx, cancel: cancel.clone(), full: String::new() };
         std::thread::spawn(move || {
-            let r = agent::run(&mut session, &cancel, &mut ui);
+            let r =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent::run(&mut session, &cancel, &mut ui)))
+                    .unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!(
+                            "Something went wrong inside. The details are in ~/.cache/tripppin/trip.log"
+                        ))
+                    });
             let r = r.map(|d| d.answer).map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::AgentDone(Box::new(session), r));
         });
@@ -571,17 +588,25 @@ impl App {
             for x in inner.x..inner.x + inner.width {
                 p.text(x, iy - 1, "─", fg(BORDER));
             }
-            p.text(inner.x, iy, "› ", fg(GREEN));
-            let shown = self.ask.input.shown();
-            let hint =
-                if self.ask.running { "ctrl-c stop · click ▸ to open" } else { "enter send · click ▸ to open" };
-            let room = inner.width.saturating_sub(2 + hint.len() as u16 + 2) as usize;
-            let skip = self.ask.input.cursor.saturating_sub(room.saturating_sub(1));
-            let vis: String = shown.chars().skip(skip).take(room).collect();
-            p.text(inner.x + 2, iy, &vis, fg(BRIGHT));
-            p.text(inner.x + inner.width - hint.len() as u16, iy, hint, fg(MUTED));
-            self.cursor = Some((inner.x + 2 + (self.ask.input.cursor - skip) as u16, iy));
-            p.hit(Rect::new(inner.x, iy, inner.width, 1), Act::FocusInput);
+            if !crate::models::has_model() {
+                no_model_bar(p, inner.x, iy, inner.width);
+                self.cursor = None;
+            } else {
+                p.text(inner.x, iy, "› ", fg(GREEN));
+                let shown = self.ask.input.shown();
+                let hint = if self.ask.running {
+                    "ctrl-c stop · click ▸ to open"
+                } else {
+                    "enter send · click ▸ to open"
+                };
+                let room = inner.width.saturating_sub(2 + hint.len() as u16 + 2) as usize;
+                let skip = self.ask.input.cursor.saturating_sub(room.saturating_sub(1));
+                let vis: String = shown.chars().skip(skip).take(room).collect();
+                p.text(inner.x + 2, iy, &vis, fg(BRIGHT));
+                p.text(inner.x + inner.width - hint.len() as u16, iy, hint, fg(MUTED));
+                self.cursor = Some((inner.x + 2 + (self.ask.input.cursor - skip) as u16, iy));
+                p.hit(Rect::new(inner.x, iy, inner.width, 1), Act::FocusInput);
+            }
             if self.ask.pending.is_some() {
                 self.cursor = None;
             }
@@ -663,5 +688,18 @@ pub fn draw_confirm(p: &mut Painter, inner: Rect, req: &Confirm, with_keys: bool
     if with_keys {
         let hint = "y / n / a";
         p.text(inner.x + inner.width - hint.len() as u16, inner.y + inner.height - 1, hint, fg(MUTED));
+    }
+}
+
+/// The ask bar when nothing can answer yet: what to do about it, as two buttons.
+pub fn no_model_bar(p: &mut Painter, x: u16, y: u16, width: u16) {
+    let w = p.text(x, y, "✦ no model yet", fg(AMBER));
+    let mut bx = x + w + 2;
+    if width > 62 {
+        bx += p.button(bx, y, "download a model", Act::Section(super::models::Section::Local), true) + 1;
+        p.button(bx, y, "connect a cloud", Act::Section(super::models::Section::Cloud), true);
+    } else {
+        bx += p.button(bx, y, "download", Act::Section(super::models::Section::Local), true) + 1;
+        p.button(bx, y, "cloud", Act::Section(super::models::Section::Cloud), true);
     }
 }

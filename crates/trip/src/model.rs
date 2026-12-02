@@ -62,7 +62,22 @@ pub fn http_agent() -> ureq::Agent {
 fn http() -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig};
     let tls = TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build();
-    ureq::Agent::config_builder().tls_config(tls).build().into()
+    // A dead network or a stalled server must never leave the screen waiting for ever. Replies
+    // may stream for minutes, so only the connection and the first answer are limited.
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_resolve(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(180)))
+        .build()
+        .into()
+}
+
+/// For short checks (listing models, a one-word test): the whole exchange is limited.
+pub fn quick_agent() -> ureq::Agent {
+    use ureq::tls::{RootCerts, TlsConfig};
+    let tls = TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build();
+    ureq::Agent::config_builder().tls_config(tls).timeout_global(Some(Duration::from_secs(25))).build().into()
 }
 
 pub fn models_dir() -> PathBuf {
@@ -151,29 +166,40 @@ pub fn set_endpoint(e: Option<&Endpoint>) -> Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     opts.open(&file)?.write_all(text.as_bytes())?;
+    crate::paths::private(&file);
     Ok(())
 }
 
-/// Asks the other server for one word, to check the address, model and key work.
+/// Asks the other server for one word, to check the address, model and key work. Newer OpenAI
+/// models want `max_completion_tokens` where everyone else wants `max_tokens`; if the server
+/// says so, it is asked again the other way.
 pub fn test_endpoint(e: &Endpoint) -> Result<()> {
-    let body = serde_json::json!({
-        "model": e.model,
-        "messages": [{ "role": "user", "content": "say ok" }],
-        "max_tokens": 5
-    });
-    let mut req = http().post(&format!("{}/chat/completions", e.url)).config().http_status_as_error(false).build();
-    req = req.header("Content-Type", "application/json");
-    if !e.key.is_empty() {
-        req = req.header("Authorization", &format!("Bearer {}", e.key));
-    }
-    let mut resp = req.send(body.to_string()).with_context(|| format!("couldn't reach {}", e.url))?;
-    match resp.status().as_u16() {
-        200 => Ok(()),
-        401 | 403 => bail!("the server turned the key down"),
-        404 => bail!("nothing answered at {}/chat/completions; check the address and model", e.url),
-        status => {
-            let text = resp.body_mut().read_to_string().unwrap_or_default();
-            Err(server_error(status, &text))
+    let mut limit = "max_tokens";
+    loop {
+        let body = serde_json::json!({
+            "model": e.model,
+            "messages": [{ "role": "user", "content": "say ok" }],
+            limit: 16
+        });
+        let mut req =
+            quick_agent().post(&format!("{}/chat/completions", e.url)).config().http_status_as_error(false).build();
+        req = req.header("Content-Type", "application/json");
+        if !e.key.is_empty() {
+            req = req.header("Authorization", &format!("Bearer {}", e.key));
+        }
+        let mut resp = req.send(body.to_string()).with_context(|| format!("couldn't reach {}", e.url))?;
+        match resp.status().as_u16() {
+            200 => return Ok(()),
+            401 | 403 => bail!("the server turned the key down"),
+            404 => bail!("nothing answered at {}/chat/completions; check the address and model", e.url),
+            status => {
+                let text = resp.body_mut().read_to_string().unwrap_or_default();
+                if status == 400 && limit == "max_tokens" && text.contains("max_completion_tokens") {
+                    limit = "max_completion_tokens";
+                    continue;
+                }
+                return Err(server_error(status, &text));
+            }
         }
     }
 }
@@ -331,7 +357,7 @@ pub fn serve_plan(tier: &Tier, model_path: &Path) -> ServePlan {
         Err(_) => (16 << 30, Accel::None),
     };
     let shape = gguf::read_shape(model_path).unwrap_or_else(|e| {
-        eprintln!("can't read the model's shape ({e:#}); assuming a large KV cache");
+        crate::quiet::log(&format!("can't read the model's shape ({e:#}); assuming a large KV cache"));
         fallback_shape(tier)
     });
     serving::plan(memory, accel, &shape, tier.size_bytes, tier.context)

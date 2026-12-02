@@ -2,9 +2,9 @@
 //! cpu, disk), and the small settings backends (Wi-Fi through iwd, sound through wpctl,
 //! brightness, power profiles). Parsers are pure so they can be tested.
 
+use crate::quiet::{self, Limited};
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
@@ -82,9 +82,9 @@ pub fn battery() -> Option<(u8, bool, Option<f32>)> {
 
 /// (used, total) bytes of the root filesystem, from `df`.
 pub fn disk() -> (u64, u64) {
-    let out = Command::new("df")
+    let out = quiet::command("df")
         .args(["-k", "/"])
-        .output()
+        .out()
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
     let f: Vec<&str> = out.lines().nth(1).unwrap_or("").split_whitespace().collect();
@@ -168,10 +168,10 @@ pub fn wifi_device() -> Option<String> {
 
 pub fn wifi_networks() -> Vec<Network> {
     let Some(dev) = wifi_device() else { return Vec::new() };
-    let _ = Command::new("iwctl").args(["station", &dev, "scan"]).output();
-    Command::new("iwctl")
+    let _ = quiet::command("iwctl").args(["station", &dev, "scan"]).out_for(8);
+    quiet::command("iwctl")
         .args(["station", &dev, "get-networks"])
-        .output()
+        .out_for(8)
         .map(|o| parse_networks(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default()
 }
@@ -186,17 +186,17 @@ pub fn parse_wifi_status(out: &str) -> Option<String> {
 
 pub fn wifi_status() -> Option<String> {
     let dev = wifi_device()?;
-    let out = Command::new("iwctl").args(["station", &dev, "show"]).output().ok()?;
+    let out = quiet::command("iwctl").args(["station", &dev, "show"]).out().ok()?;
     parse_wifi_status(&String::from_utf8_lossy(&out.stdout))
 }
 
 pub fn wifi_connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
     let dev = wifi_device().ok_or("no Wi-Fi adapter found")?;
-    let mut c = Command::new("iwctl");
+    let mut c = quiet::command("iwctl");
     if let Some(p) = password.filter(|p| !p.is_empty()) {
         c.args(["--passphrase", p]);
     }
-    let out = c.args(["station", &dev, "connect", ssid]).output().map_err(|e| format!("iwctl didn't start: {e}"))?;
+    let out = c.args(["station", &dev, "connect", ssid]).out_for(30).map_err(|e| format!("iwctl didn't start: {e}"))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -205,7 +205,7 @@ pub fn wifi_connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
 }
 
 pub fn wifi_forget(ssid: &str) -> bool {
-    Command::new("iwctl").args(["known-networks", ssid, "forget"]).output().is_ok_and(|o| o.status.success())
+    quiet::command("iwctl").args(["known-networks", ssid, "forget"]).out().is_ok_and(|o| o.status.success())
 }
 
 // ---- sound ------------------------------------------------------------------------------
@@ -217,21 +217,21 @@ pub fn parse_volume(out: &str) -> Option<(u8, bool)> {
 }
 
 pub fn volume() -> Option<(u8, bool)> {
-    let o = Command::new("wpctl").args(["get-volume", "@DEFAULT_AUDIO_SINK@"]).output().ok()?;
+    let o = quiet::command("wpctl").args(["get-volume", "@DEFAULT_AUDIO_SINK@"]).out().ok()?;
     parse_volume(&String::from_utf8_lossy(&o.stdout))
 }
 
 pub fn set_volume(percent: u8) -> bool {
-    Command::new("wpctl")
+    quiet::command("wpctl")
         .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{:.2}", f32::from(percent.min(100)) / 100.0)])
-        .output()
+        .out()
         .is_ok_and(|o| o.status.success())
 }
 
 pub fn set_mute(mute: bool) -> bool {
-    Command::new("wpctl")
+    quiet::command("wpctl")
         .args(["set-mute", "@DEFAULT_AUDIO_SINK@", if mute { "1" } else { "0" }])
-        .output()
+        .out()
         .is_ok_and(|o| o.status.success())
 }
 
@@ -251,7 +251,7 @@ pub fn brightness() -> Option<u8> {
 
 pub fn set_brightness(percent: u8) -> bool {
     let p = percent.clamp(1, 100);
-    if Command::new("brightnessctl").args(["set", &format!("{p}%")]).output().is_ok_and(|o| o.status.success()) {
+    if quiet::command("brightnessctl").args(["set", &format!("{p}%")]).out().is_ok_and(|o| o.status.success()) {
         return true;
     }
     let Some(d) = backlight() else { return false };
@@ -262,12 +262,12 @@ pub fn set_brightness(percent: u8) -> bool {
 // ---- power ------------------------------------------------------------------------------
 
 pub fn power_profile() -> Option<String> {
-    let o = Command::new("powerprofilesctl").arg("get").output().ok()?;
+    let o = quiet::command("powerprofilesctl").arg("get").out().ok()?;
     o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
 pub fn set_power_profile(p: &str) -> bool {
-    Command::new("powerprofilesctl").args(["set", p]).output().is_ok_and(|o| o.status.success())
+    quiet::command("powerprofilesctl").args(["set", p]).out().is_ok_and(|o| o.status.success())
 }
 
 // ---- keyboard ---------------------------------------------------------------------------
@@ -305,15 +305,15 @@ pub fn parse_playing(out: &str) -> Option<Playing> {
 }
 
 pub fn playing() -> Option<Playing> {
-    let o = Command::new("playerctl")
+    let o = quiet::command("playerctl")
         .args(["metadata", "--format", "{{status}}\t{{title}}\t{{artist}}\t{{position}}\t{{mpris:length}}"])
-        .output()
+        .out()
         .ok()?;
     o.status.success().then(|| parse_playing(&String::from_utf8_lossy(&o.stdout))).flatten()
 }
 
 pub fn player(cmd: &str) {
-    let _ = Command::new("playerctl").arg(cmd).output();
+    let _ = quiet::command("playerctl").arg(cmd).out();
 }
 
 /// "2:14" from seconds.

@@ -523,7 +523,8 @@ impl Catalog {
 // ---- flatpak ----------------------------------------------------------------------------
 
 fn flatpak(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("flatpak").args(args).output().map_err(|e| format!("can't run flatpak: {e}"))?;
+    let out = crate::quiet::run(crate::quiet::command("flatpak").args(args), std::time::Duration::from_secs(300))
+        .map_err(|e| format!("can't run flatpak: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {

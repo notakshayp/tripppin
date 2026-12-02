@@ -31,6 +31,27 @@ pub enum Listing {
     Fixed(&'static [&'static str]),
 }
 
+/// What it takes to get a working key, so the list can say it before someone starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tag {
+    /// A free tier works with no card.
+    Free,
+    /// Credit or a card is needed before the key does anything.
+    Billing,
+    /// Your own machine: no account.
+    Own,
+}
+
+impl Tag {
+    pub fn label(self) -> &'static str {
+        match self {
+            Tag::Free => "free tier",
+            Tag::Billing => "needs billing",
+            Tag::Own => "no account",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Provider {
     pub id: &'static str,
@@ -47,23 +68,17 @@ pub struct Provider {
     pub about: &'static str,
     pub auth: Auth,
     pub listing: Listing,
+    pub tag: Tag,
+    /// What a key starts with ("" when the provider doesn't say), to catch a bad paste early.
+    pub prefix: &'static str,
+    /// The numbered steps shown in the connect pane. A step may contain a full https:// address.
+    pub steps: &'static [&'static str],
 }
 
-pub const PROVIDERS: [Provider; 8] = [
-    Provider {
-        id: "openai",
-        name: "OpenAI",
-        url: "https://api.openai.com/v1",
-        model: "gpt-6-luna",
-        prefer: &["gpt-6", "gpt-5"],
-        keys: "https://platform.openai.com/api-keys",
-        about: "GPT models. Pay as you go.",
-        auth: Auth::Bearer,
-        listing: Listing::Models,
-    },
+pub const PROVIDERS: [Provider; 12] = [
     Provider {
         id: "anthropic",
-        name: "Anthropic",
+        name: "Anthropic (Claude)",
         url: "https://api.anthropic.com/v1",
         model: "claude-sonnet-5-5",
         prefer: &["claude-sonnet", "claude-opus"],
@@ -71,6 +86,35 @@ pub const PROVIDERS: [Provider; 8] = [
         about: "Claude models, through Anthropic's OpenAI-compatible API.",
         auth: Auth::Anthropic,
         listing: Listing::Models,
+        tag: Tag::Billing,
+        prefix: "sk-ant-",
+        steps: &[
+            "Sign up or sign in to the Claude Console at https://platform.claude.com",
+            "Add credit under Settings, Billing. The key does nothing until the account has credit.",
+            "Open https://platform.claude.com/settings/keys and click Create Key. Name it \"tripppin\".",
+            "Copy the key (it starts with sk-ant-). It is shown once.",
+            "Paste it below and press test.",
+        ],
+    },
+    Provider {
+        id: "openai",
+        name: "OpenAI",
+        url: "https://api.openai.com/v1",
+        model: "gpt-6.2-astra",
+        prefer: &["gpt-6", "gpt-5"],
+        keys: "https://platform.openai.com/api-keys",
+        about: "GPT models. Pay as you go.",
+        auth: Auth::Bearer,
+        listing: Listing::Models,
+        tag: Tag::Billing,
+        prefix: "sk-",
+        steps: &[
+            "Sign up or sign in at https://platform.openai.com",
+            "Add credit at https://platform.openai.com/account/billing/overview (a card; a few dollars is plenty).",
+            "Open https://platform.openai.com/api-keys and click Create new secret key.",
+            "Copy the key (it starts with sk-). It is shown once.",
+            "Paste it below and press test.",
+        ],
     },
     Provider {
         id: "gemini",
@@ -82,28 +126,15 @@ pub const PROVIDERS: [Provider; 8] = [
         about: "Gemini models. Has a free tier.",
         auth: Auth::Bearer,
         listing: Listing::Models,
-    },
-    Provider {
-        id: "deepseek",
-        name: "DeepSeek",
-        url: "https://api.deepseek.com",
-        model: "deepseek-flash",
-        prefer: &["deepseek-chat"],
-        keys: "https://platform.deepseek.com/api_keys",
-        about: "DeepSeek models. Low prices.",
-        auth: Auth::Bearer,
-        listing: Listing::Models,
-    },
-    Provider {
-        id: "sarvam",
-        name: "Sarvam AI",
-        url: "https://api.sarvam.ai/v1",
-        model: "sarvam-105b",
-        prefer: &[],
-        keys: "https://indus.sarvam.ai/key-management",
-        about: "Made in India, strong in Indian languages.",
-        auth: Auth::Sarvam,
-        listing: Listing::Fixed(&["sarvam-105b", "sarvam-105b-conversations"]),
+        tag: Tag::Free,
+        prefix: "AIza",
+        steps: &[
+            "Sign in with a Google account at https://aistudio.google.com",
+            "Open https://aistudio.google.com/apikey and click Create API key.",
+            "Pick a Google Cloud project (or let it make one). No card is needed for the free tier.",
+            "Copy the key (it starts with AIza).",
+            "Paste it below and press test. The free tier has low rate limits.",
+        ],
     },
     Provider {
         id: "openrouter",
@@ -112,9 +143,38 @@ pub const PROVIDERS: [Provider; 8] = [
         model: "openai/gpt-6-luna",
         prefer: &["anthropic/claude-sonnet", "openai/gpt"],
         keys: "https://openrouter.ai/settings/keys",
-        about: "One key for models from many companies.",
+        about: "One key for models from many companies, some free.",
         auth: Auth::Bearer,
         listing: Listing::OpenRouter,
+        tag: Tag::Free,
+        prefix: "sk-or-",
+        steps: &[
+            "Sign up at https://openrouter.ai (Google or GitHub works).",
+            "Open https://openrouter.ai/keys and click Create Key. Give it a name and, ideally, a credit limit.",
+            "Models marked free work without credit; every other model needs credit added under Credits.",
+            "Copy the key (it starts with sk-or-v1-).",
+            "Paste it below and press test.",
+        ],
+    },
+    Provider {
+        id: "huggingface",
+        name: "Hugging Face",
+        url: "https://router.huggingface.co/v1",
+        model: "deepseek-ai/DeepSeek-V4.1-Flash",
+        prefer: &["DeepSeek", "Qwen", "gpt-oss", "Llama"],
+        keys: "https://huggingface.co/settings/tokens/new?tokenType=fineGrained",
+        about: "Open models from many hosts through one token (Inference Providers).",
+        auth: Auth::Bearer,
+        listing: Listing::Models,
+        tag: Tag::Free,
+        prefix: "hf_",
+        steps: &[
+            "Sign up or sign in at https://huggingface.co",
+            "Open https://huggingface.co/settings/tokens/new?tokenType=fineGrained",
+            "Under permissions tick \"Make calls to Inference Providers\", name the token and create it.",
+            "Copy the token (it starts with hf_). It is shown once.",
+            "Paste it below and press test. Free accounts get a small monthly credit; after it, pay as you go.",
+        ],
     },
     Provider {
         id: "groq",
@@ -126,19 +186,205 @@ pub const PROVIDERS: [Provider; 8] = [
         about: "Open models, very fast.",
         auth: Auth::Bearer,
         listing: Listing::Models,
+        tag: Tag::Free,
+        prefix: "gsk_",
+        steps: &[
+            "Sign up or sign in at https://console.groq.com",
+            "Open https://console.groq.com/keys and click Create API Key.",
+            "Name it \"tripppin\" and copy the key (it starts with gsk_). It is shown once.",
+            "Paste it below and press test.",
+        ],
+    },
+    Provider {
+        id: "mistral",
+        name: "Mistral",
+        url: "https://api.mistral.ai/v1",
+        model: "mistral-small-latest",
+        prefer: &["mistral-medium", "mistral-large", "mistral-small"],
+        keys: "https://console.mistral.ai/api-keys",
+        about: "Mistral's own models, made in France.",
+        auth: Auth::Bearer,
+        listing: Listing::Models,
+        tag: Tag::Free,
+        prefix: "",
+        steps: &[
+            "Sign up or sign in at https://console.mistral.ai and pick a plan (the free Experiment plan needs no card).",
+            "Open https://console.mistral.ai/api-keys and click Create new key.",
+            "Copy the key. It is shown once.",
+            "Paste it below and press test.",
+        ],
+    },
+    Provider {
+        id: "deepseek",
+        name: "DeepSeek",
+        url: "https://api.deepseek.com",
+        model: "deepseek-flash",
+        prefer: &["deepseek-chat", "deepseek-v4-pro"],
+        keys: "https://platform.deepseek.com/api_keys",
+        about: "DeepSeek models. Low prices.",
+        auth: Auth::Bearer,
+        listing: Listing::Models,
+        tag: Tag::Billing,
+        prefix: "sk-",
+        steps: &[
+            "Sign up or sign in at https://platform.deepseek.com",
+            "Top up your balance from the Top up page. A small amount lasts a long time.",
+            "Open https://platform.deepseek.com/api_keys and click Create new API key.",
+            "Copy the key (it starts with sk-). It is shown once.",
+            "Paste it below and press test.",
+        ],
+    },
+    Provider {
+        id: "xai",
+        name: "xAI (Grok)",
+        url: "https://api.x.ai/v1",
+        model: "grok-4.7",
+        prefer: &["grok-4", "grok"],
+        keys: "https://console.x.ai",
+        about: "Grok models.",
+        auth: Auth::Bearer,
+        listing: Listing::Models,
+        tag: Tag::Billing,
+        prefix: "xai-",
+        steps: &[
+            "Sign up or sign in at https://console.x.ai",
+            "Load credits on the account first. The API does not work without them.",
+            "Open API Keys in the console (https://console.x.ai) and click Create API key.",
+            "Copy the key (it starts with xai-). It is shown once.",
+            "Paste it below and press test.",
+        ],
+    },
+    Provider {
+        id: "together",
+        name: "Together AI",
+        url: "https://api.together.ai/v1",
+        model: "",
+        prefer: &["Qwen", "DeepSeek", "Llama", "gpt-oss", "MiniMax"],
+        keys: "https://api.together.ai/settings/projects/~current/api-keys",
+        about: "Open models, many sizes.",
+        auth: Auth::Bearer,
+        listing: Listing::Models,
+        tag: Tag::Billing,
+        prefix: "",
+        steps: &[
+            "Sign up or sign in at https://api.together.ai",
+            "Add credit under Settings, Billing if the account has none.",
+            "Open https://api.together.ai/settings/projects/~current/api-keys and create a key. Copy it right away; it is shown once.",
+            "Paste it below and press test.",
+        ],
+    },
+    Provider {
+        id: "sarvam",
+        name: "Sarvam AI",
+        url: "https://api.sarvam.ai/v1",
+        model: "sarvam-105b",
+        prefer: &[],
+        keys: "https://indus.sarvam.ai/key-management",
+        about: "Made in India, strong in Indian languages.",
+        auth: Auth::Sarvam,
+        listing: Listing::Fixed(&["sarvam-105b", "sarvam-105b-conversations"]),
+        tag: Tag::Free,
+        prefix: "",
+        steps: &[
+            "Sign up or sign in at https://indus.sarvam.ai",
+            "Open https://indus.sarvam.ai/key-management and create a key.",
+            "Copy the key and paste it below, then press test.",
+        ],
     },
     Provider {
         id: "own",
-        name: "Your own server",
+        name: "Any OpenAI-compatible URL",
         url: "",
         model: "",
         prefer: &[],
         keys: "",
-        about: "llama.cpp, Ollama, LM Studio or vLLM on another machine. No key needed.",
+        about: "llama.cpp, Ollama, LM Studio or vLLM on another machine. A key only if it wants one.",
         auth: Auth::Bearer,
         listing: Listing::Models,
+        tag: Tag::Own,
+        prefix: "",
+        steps: &[
+            "On the other machine start the server so it listens on the network (Ollama: OLLAMA_HOST=0.0.0.0, LM Studio: Serve on Local Network).",
+            "Type its address below, ending in /v1. Ollama: http://<ip>:11434/v1  LM Studio: http://<ip>:1234/v1  llama.cpp: http://<ip>:8080/v1",
+            "Leave the key empty unless the server wants one.",
+            "Press test. Pick a model that can call tools, or the AI can't act.",
+        ],
     },
 ];
+
+/// Checks a pasted key before any request is made. The answer is one short sentence for the
+/// pane; nothing here ever includes the key itself.
+pub fn validate_key(p: &Provider, key: &str) -> Result<(), String> {
+    let key = key.trim();
+    if p.id == "own" && key.is_empty() {
+        return Ok(());
+    }
+    if key.is_empty() {
+        return Err(format!("Paste the key from {} first.", p.name));
+    }
+    if key.chars().any(char::is_whitespace) {
+        return Err("The key has a space in it; paste just the key.".into());
+    }
+    if key.starts_with("http") {
+        return Err("That looks like a web address, not a key.".into());
+    }
+    if !p.prefix.is_empty() && !key.starts_with(p.prefix) {
+        return Err(format!("{} keys start with {}. Check that you copied the right thing.", p.name, p.prefix));
+    }
+    if key.len() < 16 {
+        return Err("That's too short to be a key. Check that you copied all of it.".into());
+    }
+    Ok(())
+}
+
+/// Keys the person has connected, so switching between clouds needs no pasting. One file in the
+/// config folder, readable by its owner only: `url<TAB>model<TAB>key` per line. Never logged.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Saved {
+    pub url: String,
+    pub model: String,
+    pub key: String,
+}
+
+fn saved_file() -> std::path::PathBuf {
+    crate::paths::config_dir().join("cloud-keys")
+}
+
+pub fn parse_saved(text: &str) -> Vec<Saved> {
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let (url, model, key) = (f.next()?, f.next()?, f.next()?);
+            (!url.is_empty()).then(|| Saved { url: url.into(), model: model.into(), key: key.into() })
+        })
+        .collect()
+}
+
+pub fn saved() -> Vec<Saved> {
+    std::fs::read_to_string(saved_file()).map(|t| parse_saved(&t)).unwrap_or_default()
+}
+
+pub fn saved_for(url: &str) -> Option<Saved> {
+    let url = url.trim_end_matches('/');
+    saved().into_iter().find(|s| s.url == url)
+}
+
+pub fn save(e: &Endpoint) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut all: Vec<Saved> = saved().into_iter().filter(|s| s.url != e.url).collect();
+    all.push(Saved { url: e.url.clone(), model: e.model.clone(), key: e.key.clone() });
+    let file = saved_file();
+    if let Some(d) = file.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let text: String = all.iter().map(|s| format!("{}\t{}\t{}\n", s.url, s.model, s.key)).collect();
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(&file)?.write_all(text.as_bytes())?;
+    crate::paths::private(&file);
+    Ok(())
+}
 
 /// The provider an endpoint belongs to, by its address; "your own server" otherwise.
 pub fn for_url(url: &str) -> &'static Provider {
@@ -218,7 +464,7 @@ fn host(url: &str) -> &str {
 }
 
 fn get(e: &Endpoint, auth: Auth, url: &str) -> Result<String> {
-    let mut req = crate::model::http_agent().get(url).config().http_status_as_error(false).build();
+    let mut req = crate::model::quick_agent().get(url).config().http_status_as_error(false).build();
     let key = e.key.trim();
     if !key.is_empty() {
         match auth {
@@ -265,7 +511,7 @@ pub fn status_error(status: u16, body: &str, key: &str) -> anyhow::Error {
     }
 }
 
-fn friendly_test_error(message: &str, key: &str) -> anyhow::Error {
+pub fn friendly_test_error(message: &str, key: &str) -> anyhow::Error {
     let m = scrub(message, key);
     if m.contains("turned the key down") {
         anyhow!("The provider turned the key down. Check that you copied all of it.")
@@ -292,7 +538,7 @@ fn scrub(text: &str, key: &str) -> String {
 /// (OpenRouter's `supported_parameters`).
 pub fn parse_models(json: &str) -> Vec<RemoteModel> {
     let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
-    let list = v.get("data").or_else(|| v.get("models")).and_then(|d| d.as_array()).cloned().unwrap_or_default();
+    let list = v.get("data").or_else(|| v.get("models")).unwrap_or(&v).as_array().cloned().unwrap_or_default();
     let skip = [
         "embed",
         "whisper",
@@ -310,10 +556,19 @@ pub fn parse_models(json: &str) -> Vec<RemoteModel> {
         "imagen",
         "veo",
         "aqa",
+        "ocr",
+        "rerank",
+        "flux",
     ];
     let mut models: Vec<RemoteModel> = list
         .iter()
         .filter(|m| m.get("active").and_then(|a| a.as_bool()) != Some(false))
+        // Together and others say what kind of model it is.
+        .filter(|m| {
+            m.get("type")
+                .and_then(|t| t.as_str())
+                .is_none_or(|t| matches!(t, "chat" | "language" | "model" | "code" | "text"))
+        })
         .filter(|m| {
             m.get("supported_parameters")
                 .and_then(|s| s.as_array())
@@ -394,7 +649,7 @@ mod tests {
     #[test]
     fn picks_a_sensible_default() {
         let m = |ids: &[&str]| ids.iter().map(|i| RemoteModel { id: i.to_string(), name: i.to_string() }).collect();
-        let openai: Vec<RemoteModel> = m(&["gpt-4o", "gpt-6-luna", "o9"]);
+        let openai: Vec<RemoteModel> = m(&["gpt-4o", "gpt-6.2-astra", "o9"]);
         assert_eq!(default_model(by_id("openai").unwrap(), &openai), Some(1));
         let groq: Vec<RemoteModel> = m(&["gemma2-9b-it", "llama-3.3-70b-versatile", "qwen-3-32b"]);
         assert_eq!(default_model(by_id("groq").unwrap(), &groq), Some(1));
@@ -410,6 +665,71 @@ mod tests {
         let e = status_error(500, body, key).to_string();
         assert!(!e.contains(key), "{e}");
         assert!(status_error(401, "", key).to_string().contains("turned the key down"));
+    }
+
+    #[test]
+    fn every_provider_can_be_set_up_from_the_pane() {
+        let mut ids = std::collections::HashSet::new();
+        for p in PROVIDERS {
+            assert!(ids.insert(p.id), "duplicate {}", p.id);
+            assert!(!p.name.is_empty() && !p.about.is_empty());
+            assert!(p.steps.len() >= 3, "{} needs steps", p.id);
+            if p.id == "own" {
+                assert!(p.url.is_empty() && p.steps.iter().any(|s| s.contains("/v1")));
+                continue;
+            }
+            assert!(p.url.starts_with("https://"), "{}", p.id);
+            assert!(!p.url.ends_with('/'), "{}", p.id);
+            assert!(p.keys.starts_with("https://"), "{} needs the key page", p.id);
+            let host = p.keys.split('/').nth(2).unwrap();
+            assert!(p.steps.iter().any(|s| s.contains(host)), "{}: the steps never show {host}", p.id);
+            let usable = !p.model.is_empty() || !p.prefer.is_empty() || matches!(p.listing, Listing::Fixed(_));
+            assert!(usable, "{} has no default model", p.id);
+        }
+        for id in [
+            "anthropic",
+            "openai",
+            "gemini",
+            "openrouter",
+            "huggingface",
+            "groq",
+            "mistral",
+            "deepseek",
+            "xai",
+            "together",
+            "own",
+        ] {
+            assert!(by_id(id).is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn checks_a_pasted_key() {
+        let a = by_id("anthropic").unwrap();
+        assert!(validate_key(a, "").unwrap_err().contains("Paste"));
+        assert!(validate_key(a, "sk-proj-abcdefghijklmnop").unwrap_err().contains("sk-ant-"));
+        assert!(validate_key(a, "sk-ant-abc def-ghijklmnop").unwrap_err().contains("space"));
+        assert!(validate_key(a, "https://platform.claude.com/settings/keys").unwrap_err().contains("address"));
+        assert!(validate_key(a, "sk-ant-short").unwrap_err().contains("short"));
+        assert!(validate_key(a, "  sk-ant-api03-abcdefghijklmnop \n").is_ok());
+        assert!(validate_key(by_id("huggingface").unwrap(), "hf_abcdefghijklmnopqrst").is_ok());
+        assert!(validate_key(by_id("own").unwrap(), "").is_ok());
+        assert!(validate_key(by_id("groq").unwrap(), "gsk_abcdefghijklmnopqrst").is_ok());
+    }
+
+    #[test]
+    fn saved_keys_parse() {
+        let s = parse_saved("https://api.x.ai/v1\tgrok-4.7\txai-abc\nbroken line\n");
+        assert_eq!(
+            s,
+            vec![Saved { url: "https://api.x.ai/v1".into(), model: "grok-4.7".into(), key: "xai-abc".into() }]
+        );
+    }
+
+    #[test]
+    fn reads_a_bare_array_list() {
+        let together = r#"[{"id":"Qwen/Qwen3-80B","type":"chat"},{"id":"BAAI/bge-large","type":"embedding"}]"#;
+        assert_eq!(ids(&parse_models(together)), ["Qwen/Qwen3-80B"]);
     }
 
     #[test]

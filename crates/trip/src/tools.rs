@@ -427,7 +427,10 @@ pub fn run(name: &str, a: &Value, _cancel: &AtomicBool, _ui: &mut dyn Ui) -> Str
         "sys_info" => sys_info(),
         "list_files" => list_files(s(a, "path")),
         "service" => {
-            let out = std::process::Command::new("rc-service").args([s(a, "name"), "status"]).output();
+            let out = {
+                use crate::quiet::Limited;
+                crate::quiet::command("rc-service").args([s(a, "name"), "status"]).out()
+            };
             match out {
                 Ok(o) => format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
                     .trim()

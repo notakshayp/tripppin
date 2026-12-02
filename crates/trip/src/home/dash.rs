@@ -24,9 +24,18 @@ pub struct HomeState {
     pub input: Input,
     pub pane_rects: Vec<(Pane, Rect)>,
     pub drag: Option<Pane>,
+    /// Dragging an edge between panes: `ResizeH` (the gap between the top two) or `ResizeV`
+    /// (the bottom of the top row).
+    pub resizing: Option<Act>,
+    /// Share of the width, in percent, the first top pane takes (None: the default).
+    pub split: Option<u16>,
+    /// Share of the height, in percent, the top row takes (None: the default).
+    pub top: Option<u16>,
     pub add_open: bool,
     pub events: Vec<Event>,
     pub events_day: String,
+    /// Where the panes were laid out last frame (resizing measures against it).
+    pub area: Rect,
 }
 
 const DIGITS: [[&str; 5]; 10] = [
@@ -87,7 +96,14 @@ pub fn key_pane(k: &str, widgets: &[widgets::Widget]) -> Option<Pane> {
 }
 
 /// Where each pane goes: two across the top, then rows of three.
+#[cfg(test)]
 pub fn layout(panes: &[Pane], area: Rect) -> Vec<(Pane, Rect)> {
+    layout_with(panes, area, None, None)
+}
+
+/// [`layout`] with the person's own sizes: `split` is the first top pane's share of the width,
+/// `top` the top row's share of the height (both in percent).
+pub fn layout_with(panes: &[Pane], area: Rect, split: Option<u16>, top: Option<u16>) -> Vec<(Pane, Rect)> {
     let n = panes.len();
     if n == 0 || area.height < 5 || area.width < 20 {
         return Vec::new();
@@ -95,12 +111,19 @@ pub fn layout(panes: &[Pane], area: Rect) -> Vec<(Pane, Rect)> {
     let mut out = Vec::new();
     let top_n = n.min(2);
     let rest = n - top_n;
-    let top_h = if rest == 0 { area.height } else { (area.height * 42 / 100).clamp(9, 14).min(area.height - 6) };
+    let top_h = if rest == 0 {
+        area.height
+    } else if let Some(t) = top {
+        (area.height * t.clamp(20, 80) / 100).max(5).min(area.height.saturating_sub(6)).max(1)
+    } else {
+        (area.height * 42 / 100).clamp(9, 14).min(area.height.saturating_sub(6)).max(1)
+    };
+    let first_pct = split.map_or(47, |s| s.clamp(25, 75));
     let split = |count: usize, y: u16, h: u16, first_wide: bool| -> Vec<Rect> {
         let gap = 1u16;
         let total = area.width.saturating_sub(gap * (count as u16 - 1));
         let widths: Vec<u16> = if count == 2 && first_wide {
-            let a = total * 47 / 100;
+            let a = total * first_pct / 100;
             vec![a, total - a]
         } else {
             let each = total / count as u16;
@@ -206,14 +229,75 @@ impl App {
     pub fn save_layout(&self) {
         let f = crate::paths::config_dir().join("home-layout");
         let _ = std::fs::create_dir_all(crate::paths::config_dir());
-        let _ = std::fs::write(f, format!("{}\n--\n{}\n", self.home.order.join("\n"), self.home.hidden.join("\n")));
+        let (s, t) = (self.home.split, self.home.top);
+        let sizes = format!("split={} top={}", s.unwrap_or(0), t.unwrap_or(0));
+        let _ = std::fs::write(
+            f,
+            format!("{}\n--\n{}\n--\n{sizes}\n", self.home.order.join("\n"), self.home.hidden.join("\n")),
+        );
     }
 
     pub fn load_layout(&mut self) {
         let Ok(t) = std::fs::read_to_string(crate::paths::config_dir().join("home-layout")) else { return };
-        let (order, hidden) = t.split_once("--\n").unwrap_or((&t, ""));
+        let mut parts = t.splitn(3, "--\n");
+        let order = parts.next().unwrap_or("");
+        let hidden = parts.next().unwrap_or("");
         self.home.order = order.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
         self.home.hidden = hidden.lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+        let sizes = parts.next().unwrap_or("");
+        let num = |key: &str| {
+            sizes
+                .split_whitespace()
+                .find_map(|w| w.strip_prefix(key))
+                .and_then(|v| v.parse::<u16>().ok())
+                .filter(|v| *v > 0)
+        };
+        self.home.split = num("split=");
+        self.home.top = num("top=");
+    }
+
+    /// The handles for resizing: [ ⇔ ] in the gap between the two top panes, [ ⇕ ] on the
+    /// bottom edge of the top row. Drag either (or the edge itself).
+    fn draw_resize_handles(&mut self, p: &mut Painter) {
+        let rects = self.home.pane_rects.clone();
+        if rects.len() >= 2 {
+            let (a, b) = (rects[0].1, rects[1].1);
+            if b.x > a.x + a.width && a.height >= 5 {
+                let gx = a.x + a.width;
+                let hy = a.y + a.height / 2;
+                let lit = self.home.resizing == Some(Act::ResizeH) || p.is_hover(&Act::ResizeH);
+                p.hit(Rect::new(gx, a.y, 1, a.height), Act::ResizeH);
+                p.text(gx, hy, "⇔", fg(if lit { GREEN } else { MUTED }));
+            }
+        }
+        if rects.len() > 2 {
+            let a = rects[0].1;
+            let right = rects[1].1;
+            let y = a.y + a.height.saturating_sub(1);
+            let x0 = a.x;
+            let w = right.x + right.width - a.x;
+            let lit = self.home.resizing == Some(Act::ResizeV) || p.is_hover(&Act::ResizeV);
+            p.hit(Rect::new(x0 + 6, y, w.saturating_sub(12), 1), Act::ResizeV);
+            p.text(x0 + w / 2, y, "⇕", fg(if lit { GREEN } else { MUTED }));
+        }
+    }
+
+    /// Mouse drag while resizing: turns the pointer position into percentages.
+    pub fn resize_to(&mut self, x: u16, y: u16) {
+        let area = self.home.area;
+        let Some(act) = self.home.resizing.clone() else { return };
+        match act {
+            Act::ResizeH if area.width > 8 => {
+                let pct = u32::from(x.saturating_sub(area.x)) * 100 / u32::from(area.width);
+                self.home.split = Some((pct as u16).clamp(25, 75));
+            }
+            Act::ResizeV if area.height > 8 => {
+                let pct = u32::from((y + 1).saturating_sub(area.y)) * 100 / u32::from(area.height);
+                self.home.top = Some((pct as u16).clamp(20, 80));
+            }
+            _ => {}
+        }
+        self.dirty = true;
     }
 
     pub fn refresh_events(&mut self) {
@@ -245,8 +329,9 @@ impl App {
         let ask_h = 3u16;
         let panes_area = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(ask_h + 1));
         let panes = self.visible_panes();
-        let rects = layout(&panes, panes_area);
+        let rects = layout_with(&panes, panes_area, self.home.split, self.home.top);
         self.home.pane_rects = rects.clone();
+        self.home.area = panes_area;
         let now = Instant::now();
         for (pane, r) in rects {
             let key = pane_key(pane, &self.widgets);
@@ -270,34 +355,40 @@ impl App {
         if panes.is_empty() {
             p.text(area.x + 2, area.y + 1, "no panes; click [+] to add one", fg(MUTED));
         }
+        self.draw_resize_handles(p);
         // [+] add.
         let add = "[+] add";
         let ax = area.x + area.width.saturating_sub(add.len() as u16 + 1);
         p.link(ax, panes_area.y + panes_area.height, add, Act::AddPane, fg(MUTED));
         // The ask bar.
-        let bar = Rect::new(area.x, area.y + area.height - ask_h, area.width, ask_h);
+        let bar = Rect::new(area.x, area.y + area.height.saturating_sub(ask_h), area.width, ask_h.min(area.height));
         if let Some(inner) = p.pane(bar, "", self.focus_input, None, None, None, 1.0) {
             let y = inner.y;
-            p.text(inner.x, y, "✦ ask ›", fg(GREEN));
-            let tx = inner.x + 8;
-            if self.home.input.is_empty() {
-                p.text(tx, y, "what do you want to do?", fg(MUTED));
+            if !crate::models::has_model() {
+                super::ask::no_model_bar(p, inner.x, y, inner.width);
+                self.cursor = None;
             } else {
-                let room = inner.width.saturating_sub(8 + 20) as usize;
-                let skip = self.home.input.cursor.saturating_sub(room.saturating_sub(1));
-                let vis: String = self.home.input.shown().chars().skip(skip).take(room).collect();
-                p.text(tx, y, &vis, fg(BRIGHT));
+                p.text(inner.x, y, "✦ ask ›", fg(GREEN));
+                let tx = inner.x + 8;
+                if self.home.input.is_empty() {
+                    p.text(tx, y, "what do you want to do?", fg(MUTED));
+                } else {
+                    let room = inner.width.saturating_sub(8 + 20) as usize;
+                    let skip = self.home.input.cursor.saturating_sub(room.saturating_sub(1));
+                    let vis: String = self.home.input.shown().chars().skip(skip).take(room).collect();
+                    p.text(tx, y, &vis, fg(BRIGHT));
+                }
+                if self.focus_input && self.view == View::Home && !self.home.add_open {
+                    let room = inner.width.saturating_sub(8 + 20) as usize;
+                    let skip = self.home.input.cursor.saturating_sub(room.saturating_sub(1));
+                    self.cursor = Some((tx + (self.home.input.cursor - skip) as u16, y));
+                }
+                p.hit(Rect::new(inner.x, y, inner.width.saturating_sub(18), 1), Act::FocusInput);
+                let recording = self.pill.is_some();
+                let bx = inner.x + inner.width.saturating_sub(17);
+                let w = p.button(bx, y, if recording { "● rec" } else { "● mic" }, Act::Mic, recording);
+                p.button(bx + w + 1, y, "↵", Act::Send, false);
             }
-            if self.focus_input && self.view == View::Home && !self.home.add_open {
-                let room = inner.width.saturating_sub(8 + 20) as usize;
-                let skip = self.home.input.cursor.saturating_sub(room.saturating_sub(1));
-                self.cursor = Some((tx + (self.home.input.cursor - skip) as u16, y));
-            }
-            p.hit(Rect::new(inner.x, y, inner.width.saturating_sub(18), 1), Act::FocusInput);
-            let recording = self.pill.is_some();
-            let bx = inner.x + inner.width - 17;
-            let w = p.button(bx, y, if recording { "● rec" } else { "● mic" }, Act::Mic, recording);
-            p.button(bx + w + 1, y, "↵", Act::Send, false);
         }
         if self.home.add_open {
             self.draw_add(p, area);

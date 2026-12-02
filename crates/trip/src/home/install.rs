@@ -1383,25 +1383,8 @@ pub fn composite(dst: &mut Buffer, src: &Buffer, r: Rect, dx: i32, t: f32) {
 
 // ---- the app side --------------------------------------------------------------------------
 
-fn my_uid() -> u32 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines().find_map(|l| {
-                l.strip_prefix("Uid:").and_then(|v| v.split_whitespace().next().and_then(|n| n.parse().ok()))
-            })
-        })
-        .unwrap_or(1000)
-}
-
 fn root_cmd(bin: &str) -> Command {
-    if my_uid() == 0 {
-        Command::new(bin)
-    } else {
-        let mut c = Command::new("doas");
-        c.arg(bin);
-        c
-    }
+    crate::quiet::root(bin)
 }
 
 impl App {
@@ -1463,6 +1446,7 @@ impl App {
                 std::thread::spawn(move || {
                     let (layout, variant) = install::xkb(&l);
                     let _ = Command::new("swaymsg")
+                        .stdin(Stdio::null())
                         .args(["input", "type:keyboard", "xkb_layout", layout, "xkb_variant", variant])
                         .stdout(Stdio::null())
                         .stderr(Stdio::null())
@@ -1472,7 +1456,7 @@ impl App {
             Eff::Try => self.go(View::Home),
             Eff::Restart => {
                 std::thread::spawn(|| {
-                    let _ = root_cmd("/sbin/reboot").status();
+                    let _ = root_cmd("/sbin/reboot").stdout(Stdio::null()).stderr(Stdio::null()).status();
                 });
             }
             Eff::Run => self.inst_run(),

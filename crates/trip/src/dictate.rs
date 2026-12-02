@@ -349,6 +349,7 @@ fn session(sink: &mut dyn Sink) -> anyhow::Result<()> {
 fn record(sink: &mut dyn Sink) -> anyhow::Result<Vec<i16>> {
     let mut child = Command::new("pw-record")
         .args(["--raw", "--rate", "16000", "--channels", "1", "--format", "s16", "-"])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -380,6 +381,8 @@ fn transcribe(model: &Path, wav: &Path) -> anyhow::Result<String> {
         .arg(threads().to_string())
         .arg("-f")
         .arg(wav)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
         .output()
         .map_err(|e| anyhow::anyhow!("whisper-cli didn't start: {e}"))?;
     if !out.status.success() {

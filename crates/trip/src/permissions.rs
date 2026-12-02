@@ -405,7 +405,15 @@ pub fn activity(limit: usize) -> Vec<Activity> {
 /// password typed earlier (`-k`). With `askpass`, sudo asks in the pop-up (`-A`), which
 /// records "asked" or "cancelled" in the file named by `TRIPPPIN_SUDO_MARK`.
 pub fn sudo_wrapper(askpass: bool) -> String {
-    let (flags, mark) = if askpass { ("-k -A", "") } else { ("", "terminal") };
+    wrapper(if askpass { "-k -A" } else { "" }, if askpass { "" } else { "terminal" })
+}
+
+/// For when the screen belongs to the interface: sudo and doas never ask, they succeed or fail.
+pub fn sudo_wrapper_headless() -> String {
+    format!("{}doas() {{ command doas -n \"$@\"; }}\n", wrapper("-n", ""))
+}
+
+fn wrapper(flags: &str, mark: &str) -> String {
     format!(
         r#"sudo() {{
     local __m __s __log="${{TRIPPPIN_ADMIN_LOG:-}}"

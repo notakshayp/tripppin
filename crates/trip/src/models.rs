@@ -107,7 +107,11 @@ fn part_path(dir: &Path, t: &Tier) -> PathBuf {
 pub fn free_space() -> Option<u64> {
     let dir = model::models_dir();
     let probe = if dir.exists() { dir } else { dir.parent().map(Path::to_path_buf).unwrap_or_default() };
-    let out = std::process::Command::new("df").args(["-B1", "--output=avail"]).arg(probe).output().ok()?;
+    let out = crate::quiet::run(
+        crate::quiet::command("df").args(["-B1", "--output=avail"]).arg(probe),
+        Duration::from_secs(5),
+    )
+    .ok()?;
     String::from_utf8_lossy(&out.stdout).lines().nth(1)?.trim().parse().ok()
 }
 
@@ -321,9 +325,14 @@ fn systemctl(verb: &str) -> Result<()> {
     } else {
         ("rc-service", vec![SERVICE.trim_end_matches(".service"), verb])
     };
-    let out = std::process::Command::new(program)
-        .args(&args)
-        .output()
+    let mut cmd = if program == "rc-service" && crate::quiet::my_uid() != 0 {
+        let mut c = crate::quiet::command("doas");
+        c.args(["-n", program]);
+        c
+    } else {
+        crate::quiet::command(program)
+    };
+    let out = crate::quiet::run(cmd.args(&args), Duration::from_secs(90))
         .with_context(|| format!("couldn't {verb} the model service"))?;
     if out.status.success() {
         Ok(())
@@ -334,7 +343,46 @@ fn systemctl(verb: &str) -> Result<()> {
 
 /// Which model answers right now, in a few words, and whether it runs on this computer:
 /// ("qwen3.5 4b", true), ("claude sonnet", false) or ("no model", true).
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Forget the remembered label (call after switching models).
+pub fn forget_label() {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests pick what the label says, per thread.
+    pub static TEST_LABEL: std::cell::RefCell<Option<(String, bool)>> = const { std::cell::RefCell::new(None) };
+}
+
 pub fn model_label() -> (String, bool) {
+    #[cfg(test)]
+    if let Some(v) = TEST_LABEL.with(|l| l.borrow().clone()) {
+        return v;
+    }
+    use std::sync::atomic::Ordering;
+    type Entry = (Instant, u64, (String, bool));
+    static CACHE: std::sync::Mutex<Option<Entry>> = std::sync::Mutex::new(None);
+    let g = GENERATION.load(Ordering::Relaxed);
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, cg, v)) = c.as_ref()
+        && *cg == g
+        && at.elapsed() < Duration::from_millis(1500)
+    {
+        return v.clone();
+    }
+    let v = model_label_now();
+    *c = Some((Instant::now(), g, v.clone()));
+    v
+}
+
+/// Whether a request could be answered at all: a cloud connection, or a model on this computer.
+pub fn has_model() -> bool {
+    model_label().0 != "no model"
+}
+
+fn model_label_now() -> (String, bool) {
     if let Some(e) = model::endpoint() {
         let p = crate::providers::for_url(&e.url);
         let name = if e.model.is_empty() { p.name.to_lowercase() } else { e.model.clone() };
