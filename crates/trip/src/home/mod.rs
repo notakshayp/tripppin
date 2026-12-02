@@ -751,14 +751,6 @@ impl App {
             }
             x += w + 2;
         }
-        if self.live {
-            let st = if self.view == View::Install {
-                on(AMBER, SELECT).add_modifier(Modifier::BOLD)
-            } else {
-                on(AMBER, BAR)
-            };
-            x += p.link(x, 0, "install", Act::View(View::Install), st) + 2;
-        }
         p.link(x, 0, "+", Act::NewChat, on(MUTED, BAR));
         let (m, local) = crate::models::model_label();
         let right = format!("{m} · {}  {}@{}", if local { "local" } else { "cloud" }, sysx::user(), sysx::hostname());

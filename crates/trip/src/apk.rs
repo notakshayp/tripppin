@@ -201,9 +201,11 @@ pub fn privilege() -> &'static str {
     if root {
         ""
     } else if which("doas") {
-        "doas "
+        // -n: never prompt. A password prompt goes straight to the terminal and would draw
+        // over the TUI; the commands we run this way are allowed without one (doas.conf).
+        "doas -n "
     } else {
-        "sudo "
+        "sudo -n "
     }
 }
 

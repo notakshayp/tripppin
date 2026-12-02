@@ -112,7 +112,7 @@ impl App {
         self.pkgs.running = Some(job.clone());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let out = Command::new("sh").arg("-c").arg(format!("{cmd} 2>&1")).output();
+            let out = Command::new("sh").arg("-c").arg(format!("{cmd} 2>&1")).stdin(Stdio::null()).output();
             let (ok, text) = match out {
                 Ok(o) => {
                     (o.status.success(), String::from_utf8_lossy(&o.stdout).lines().last().unwrap_or("").to_string())

@@ -1681,13 +1681,13 @@ mod tests {
             assert!(t.contains(want), "missing {want:?}\n{t}");
         }
         assert!(t.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)));
-        // Try goes to the normal home and the install tab stays.
+        // Try goes to the normal home: no install tab on top, just a button in the status line.
         click(&mut a, IA::Try);
         assert_eq!(a.view, View::Home);
         let t = shot(&mut a);
-        assert!(t.lines().next().unwrap().contains("install"));
+        assert!(!t.lines().next().unwrap().contains("install"));
         assert!(t.lines().last().unwrap().contains("[ install ]"));
-        // The tab comes back to the wizard.
+        // The button comes back to the wizard.
         a.act(Act::View(View::Install));
         assert_eq!(a.view, View::Install);
         assert_eq!(a.inst.step, Step::Welcome);

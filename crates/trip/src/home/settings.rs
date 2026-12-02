@@ -217,7 +217,16 @@ impl App {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let up = format!("{}apk update", apk::privilege());
-            let _ = Command::new("sh").arg("-c").arg(up).output();
+            let ok = Command::new("sh")
+                .arg("-c")
+                .arg(up)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if !ok {
+                let _ = tx.send(Msg::Update("couldn't check for updates (no network, or no permission)".to_string()));
+                return;
+            }
             let out = Command::new("apk")
                 .args(["version", "-l", "<"])
                 .output()
