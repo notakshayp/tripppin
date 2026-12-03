@@ -1,6 +1,8 @@
 #!/bin/sh
 # Start the invisible compositor on the console. Returns only when the person logs out.
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+# Programs the person built or installed for themselves come first.
+export PATH="$HOME/.local/bin:$PATH"
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=sway
 export LIBSEAT_BACKEND=seatd
