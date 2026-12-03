@@ -1,5 +1,6 @@
 //! `tripppin-desktop`: the shell and the apps. One binary; the first argument picks what to run.
 
+mod files;
 mod kit;
 mod settings;
 mod shot;
@@ -25,6 +26,11 @@ enum What {
         /// The page to open, e.g. appearance.
         page: Option<String>,
     },
+    /// Files.
+    Files {
+        /// The folder to open (default: home).
+        path: Option<String>,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -34,5 +40,6 @@ fn main() -> anyhow::Result<()> {
     }
     match cli.what {
         What::Settings { page } => settings::run(page.as_deref()),
+        What::Files { path } => files::run(path.as_deref()),
     }
 }
