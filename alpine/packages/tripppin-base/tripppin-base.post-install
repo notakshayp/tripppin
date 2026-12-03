@@ -14,7 +14,7 @@ if [ -f /etc/inittab ] && ! grep -q tripppin /etc/inittab; then
 fi
 if command -v rc-update >/dev/null 2>&1; then
     for s in devfs dmesg udev udev-trigger; do rc-update -q add $s sysinit; done
-    for s in modules sysctl hostname bootmisc syslog; do rc-update -q add $s boot; done
+    for s in modules sysctl hostname bootmisc syslog loopback; do rc-update -q add $s boot; done
     for s in trip-runtime seatd dbus iwd bluetooth dhcpcd acpid chronyd tripppin-llm; do rc-update -q add $s default; done
 fi
 exit 0

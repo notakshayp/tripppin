@@ -78,6 +78,7 @@ rc_add sysctl boot
 rc_add hostname boot
 rc_add bootmisc boot
 rc_add syslog boot
+rc_add loopback boot
 
 for s in trip-runtime seatd dbus iwd bluetooth dhcpcd acpid chronyd tripppin-llm; do rc_add $s default; done
 
