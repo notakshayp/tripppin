@@ -1,5 +1,20 @@
 //! Settings: numbered pages down the left, the chosen page on the right.
 
+mod about;
+mod ai;
+mod battery;
+mod bluetooth;
+mod display;
+mod input;
+mod privacy;
+mod sound;
+mod ui;
+mod updates;
+mod voice;
+mod widgets;
+mod wifi;
+mod windows;
+
 use crate::kit::{self, El, Key};
 use crate::theme::{self, Mode, Palette, UI_BOLD};
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
@@ -40,7 +55,21 @@ pub enum Msg {
     Motion(usize),
     Grid,
     Close,
+    Tick,
     Shot(iced::window::Screenshot),
+    Wifi(wifi::Msg),
+    Bluetooth(bluetooth::Msg),
+    Display(display::Msg),
+    Sound(sound::Msg),
+    Windows(windows::Msg),
+    Widgets(widgets::Msg),
+    Ai(ai::Msg),
+    Voice(voice::Msg),
+    Privacy(privacy::Msg),
+    Input(input::Msg),
+    Battery(battery::Msg),
+    Updates(updates::Msg),
+    About(about::Msg),
 }
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize, Default)]
@@ -83,16 +112,79 @@ pub struct Settings {
     page: usize,
     find: String,
     look: Appearance,
+    wifi: wifi::State,
+    bluetooth: bluetooth::State,
+    display: display::State,
+    sound: sound::State,
+    windows: windows::State,
+    widgets: widgets::State,
+    ai: ai::State,
+    voice: voice::State,
+    privacy: privacy::State,
+    input: input::State,
+    battery: battery::State,
+    updates: updates::State,
+    about: about::State,
+}
+
+impl Settings {
+    fn new(page: usize) -> Self {
+        Settings {
+            page,
+            find: String::new(),
+            look: Appearance::load(),
+            wifi: Default::default(),
+            bluetooth: Default::default(),
+            display: Default::default(),
+            sound: Default::default(),
+            windows: Default::default(),
+            widgets: Default::default(),
+            ai: Default::default(),
+            voice: Default::default(),
+            privacy: Default::default(),
+            input: Default::default(),
+            battery: Default::default(),
+            updates: Default::default(),
+            about: Default::default(),
+        }
+    }
+}
+
+/// Reads what a page shows, off the UI thread, when it is opened.
+fn open(page: usize) -> Task<Msg> {
+    match page {
+        0 => wifi::open().map(Msg::Wifi),
+        1 => bluetooth::open().map(Msg::Bluetooth),
+        2 => display::open().map(Msg::Display),
+        3 => sound::open().map(Msg::Sound),
+        6 => widgets::open().map(Msg::Widgets),
+        7 => ai::open().map(Msg::Ai),
+        8 => voice::open().map(Msg::Voice),
+        9 => privacy::open().map(Msg::Privacy),
+        11 => battery::open().map(Msg::Battery),
+        13 => about::open().map(Msg::About),
+        _ => Task::none(),
+    }
+}
+
+fn subscription(s: &Settings) -> iced::Subscription<Msg> {
+    // Downloads and the updater move on their own; redraw while one runs.
+    if s.ai.busy() || s.voice.busy() || s.updates.running() {
+        iced::time::every(std::time::Duration::from_millis(500)).map(|_| Msg::Tick)
+    } else {
+        iced::Subscription::none()
+    }
 }
 
 pub fn run(page: Option<&str>) -> anyhow::Result<()> {
     let start =
         page.and_then(|p| PAGES.iter().position(|n| n.to_lowercase().starts_with(&p.to_lowercase()))).unwrap_or(4);
     iced::application(
-        move || (Settings { page: start, find: String::new(), look: Appearance::load() }, crate::shot::take(Msg::Shot)),
+        move || (Settings::new(start), Task::batch([crate::shot::take(Msg::Shot), open(start)])),
         update,
         view,
     )
+    .subscription(subscription)
     .title("Settings")
     .theme(|s: &Settings| theme::iced_theme(s.look.mode))
     .font(theme::INTER)
@@ -105,7 +197,11 @@ pub fn run(page: Option<&str>) -> anyhow::Result<()> {
 
 fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
     match m {
-        Msg::Page(i) => s.page = i,
+        Msg::Page(i) => {
+            s.page = i;
+            return open(i);
+        }
+        Msg::Tick => {}
         Msg::Find(t) => s.find = t,
         Msg::Theme(mode) => {
             s.look.auto = mode.is_none();
@@ -128,6 +224,19 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
         }
         Msg::Close => return iced::exit(),
         Msg::Shot(s) => return crate::shot::save(s),
+        Msg::Wifi(m) => return wifi::update(&mut s.wifi, m).map(Msg::Wifi),
+        Msg::Bluetooth(m) => return bluetooth::update(&mut s.bluetooth, m).map(Msg::Bluetooth),
+        Msg::Display(m) => return display::update(&mut s.display, m).map(Msg::Display),
+        Msg::Sound(m) => return sound::update(&mut s.sound, m).map(Msg::Sound),
+        Msg::Windows(m) => return windows::update(&mut s.windows, m).map(Msg::Windows),
+        Msg::Widgets(m) => return widgets::update(&mut s.widgets, m).map(Msg::Widgets),
+        Msg::Ai(m) => return ai::update(&mut s.ai, m).map(Msg::Ai),
+        Msg::Voice(m) => return voice::update(&mut s.voice, m).map(Msg::Voice),
+        Msg::Privacy(m) => return privacy::update(&mut s.privacy, m).map(Msg::Privacy),
+        Msg::Input(m) => return input::update(&mut s.input, m).map(Msg::Input),
+        Msg::Battery(m) => return battery::update(&mut s.battery, m).map(Msg::Battery),
+        Msg::Updates(m) => return updates::update(&mut s.updates, m).map(Msg::Updates),
+        Msg::About(m) => return about::update(&mut s.about, m).map(Msg::About),
     }
     Task::none()
 }
@@ -212,8 +321,20 @@ fn page<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
     .align_y(Alignment::End)
     .padding(Padding::from([22, 32]));
     let content: El<'a, Msg> = match s.page {
+        0 => wifi::view(&s.wifi, p).map(Msg::Wifi),
+        1 => bluetooth::view(&s.bluetooth, p).map(Msg::Bluetooth),
+        2 => display::view(&s.display, p).map(Msg::Display),
+        3 => sound::view(&s.sound, p).map(Msg::Sound),
         4 => appearance(s, p),
-        _ => container(kit::label("This page is being built", p)).padding(32).into(),
+        5 => windows::view(&s.windows, p).map(Msg::Windows),
+        6 => widgets::view(&s.widgets, p).map(Msg::Widgets),
+        7 => ai::view(&s.ai, p).map(Msg::Ai),
+        8 => voice::view(&s.voice, p).map(Msg::Voice),
+        9 => privacy::view(&s.privacy, p).map(Msg::Privacy),
+        10 => input::view(&s.input, p).map(Msg::Input),
+        11 => battery::view(&s.battery, p).map(Msg::Battery),
+        12 => updates::view(&s.updates, p).map(Msg::Updates),
+        _ => about::view(&s.about, p).map(Msg::About),
     };
     column![head, kit::rule(p.line), scrollable(content)].width(Length::Fill).into()
 }

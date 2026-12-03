@@ -1,0 +1,125 @@
+//! 14 About: what this machine is and which versions it runs.
+
+use super::ui::{self, work};
+use crate::kit::El;
+use crate::theme::Palette;
+use iced::Task;
+use trip::quiet::{self, Limited};
+use trip::sysx;
+
+#[derive(Clone, Debug, Default)]
+pub struct Data {
+    pub host: String,
+    pub cpu: Option<String>,
+    pub memory: Option<String>,
+    pub gpus: Vec<String>,
+    pub disk: Option<String>,
+    pub kernel: String,
+    pub versions: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct State {
+    data: Data,
+    loaded: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Loaded(Data),
+}
+
+/// `apk info -v trip tripppin-base`: one "name-version" per line.
+pub fn parse_versions(out: &str) -> Vec<String> {
+    out.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("WARNING")).map(str::to_string).collect()
+}
+
+fn load() -> Data {
+    let hw = hwdetect::detect().ok();
+    let (used, total) = sysx::disk();
+    let kernel = quiet::command("uname")
+        .arg("-sr")
+        .out()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+    let mut versions = quiet::command("apk")
+        .args(["info", "-v", "trip", "tripppin-base"])
+        .out()
+        .map(|o| parse_versions(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+    if versions.is_empty() {
+        versions.push(format!("desktop-{}", env!("CARGO_PKG_VERSION")));
+    }
+    Data {
+        host: format!("{}@{}", sysx::user(), sysx::hostname()),
+        cpu: hw.as_ref().map(|h| format!("{} · {} threads", h.cpu.model, h.cpu.threads)),
+        memory: hw.as_ref().map(|h| format!("{:.1} GB", h.memory_gib())),
+        gpus: hw
+            .as_ref()
+            .map(|h| {
+                h.gpus
+                    .iter()
+                    .map(|g| {
+                        let name = g.name.clone().unwrap_or_else(|| format!("{:?} graphics", g.vendor));
+                        match g.vram_bytes {
+                            Some(b) => format!("{name} · {:.0} GB", b as f64 / 1e9),
+                            None => name,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        disk: (total > 0).then(|| format!("{} used of {}", ui::human(used), ui::human(total))),
+        kernel,
+        versions,
+    }
+}
+
+pub fn open() -> Task<Msg> {
+    work(load).map(Msg::Loaded)
+}
+
+pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
+    let Msg::Loaded(d) = m;
+    s.data = d;
+    s.loaded = true;
+    Task::none()
+}
+
+pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
+    let d = &s.data;
+    let unknown = if s.loaded { "unavailable here" } else { "reading..." };
+    let v = |o: &Option<String>| ui::value(o.as_deref().unwrap_or(unknown), p);
+    let gpus: El<'_, Msg> = if d.gpus.is_empty() {
+        ui::value(unknown, p)
+    } else {
+        ui::table(d.gpus.iter().map(|g| ui::value(g, p)).collect(), p)
+    };
+    ui::page(
+        "",
+        vec![
+            ui::spec("Device", ui::value(if s.loaded { d.host.as_str() } else { unknown }, p), p),
+            ui::spec("Processor", v(&d.cpu), p),
+            ui::spec("Memory", v(&d.memory), p),
+            ui::spec("Graphics", gpus, p),
+            ui::spec("Storage", v(&d.disk), p),
+            ui::spec("Kernel", ui::value(if d.kernel.is_empty() { unknown } else { d.kernel.as_str() }, p), p),
+            ui::spec("Versions", ui::table(d.versions.iter().map(|x| ui::value(x, p)).collect(), p), p),
+        ],
+        p,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_package_versions() {
+        assert_eq!(
+            parse_versions("trip-0.9.1-r3\ntripppin-base-0.9.1-r3\n\n"),
+            vec!["trip-0.9.1-r3", "tripppin-base-0.9.1-r3"]
+        );
+        assert!(parse_versions("WARNING: x\n").is_empty());
+    }
+}
