@@ -27,5 +27,6 @@ pub mod term;
 pub mod timex;
 pub mod tools;
 pub mod tui;
+pub mod voice;
 pub mod web;
 pub mod widgets;

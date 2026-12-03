@@ -323,6 +323,9 @@ impl App {
     }
 
     pub fn mic(&mut self) {
+        if !crate::voice::has_model() {
+            return self.voice_needed();
+        }
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe)
                 .arg("dictate")
@@ -401,6 +404,11 @@ impl App {
                 self.go(View::Models);
             }
             Act::LocalAgain => self.use_local(),
+            Act::VoiceRow(i) => self.models.voice_sel = i,
+            Act::VoiceDownload(i) => self.voice_download(i),
+            Act::VoiceUse(i) => self.voice_use(i),
+            Act::VoiceDelete(i) => self.voice_delete(i),
+            Act::VoiceTest => self.mic(),
             Act::ResizeH | Act::ResizeV => {}
             Act::Field(0) => {
                 if let Some(f) = &mut self.models.form {
@@ -814,6 +822,9 @@ impl App {
             Pill::Failed(e) => {
                 self.pill = None;
                 self.levels.clear();
+                if e == dictate::NO_MODEL {
+                    return self.voice_needed();
+                }
                 self.toast(&format!("dictation: {e}"));
             }
         }

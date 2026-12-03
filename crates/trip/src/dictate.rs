@@ -148,13 +148,31 @@ fn threads() -> usize {
     cores.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 2)).max(1)
 }
 
-/// The speech model file: `TRIPPPIN_WHISPER`, else the first ggml file in the image's folder.
+/// What the pill says when there is no speech model; the full-screen interface answers it by
+/// opening the voice models.
+pub const NO_MODEL: &str = "no voice model yet";
+
+/// The speech model file: `TRIPPPIN_WHISPER`, else the one chosen in the models view, else the
+/// first ggml file.
 pub fn model_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("TRIPPPIN_WHISPER").map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(p);
     }
-    for dir in [PathBuf::from(WHISPER_DIR), crate::model::models_dir().join("whisper")] {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+    pick_in(&[crate::voice::dir(), PathBuf::from(WHISPER_DIR)])
+}
+
+/// The file named in a folder's `chosen` if it is there (folders in order), else the first
+/// ggml file of the first folder that has one.
+pub fn pick_in(dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        let name = std::fs::read_to_string(dir.join("chosen")).unwrap_or_default();
+        let f = dir.join(name.trim());
+        if !name.trim().is_empty() && f.is_file() {
+            return Some(f);
+        }
+    }
+    for dir in dirs {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
             .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "bin")).collect())
             .unwrap_or_default();
         files.sort();
@@ -325,7 +343,7 @@ pub fn run(cancel: bool) -> anyhow::Result<()> {
 }
 
 fn session(sink: &mut dyn Sink) -> anyhow::Result<()> {
-    let model = model_path().ok_or_else(|| anyhow::anyhow!("no speech model installed"))?;
+    let model = model_path().ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
     let samples = record(sink)?;
     if control_file("cancel").exists() {
         let _ = std::fs::remove_file(control_file("cancel"));
@@ -416,6 +434,29 @@ mod tests {
         assert_eq!(e.feed(0.0, 100), Some(Stop::Silence));
         let mut e = Endpointer::default();
         assert_eq!((0..1200).filter_map(|_| e.feed(0.5, 100)).next(), Some(Stop::Cap));
+    }
+
+    #[test]
+    fn the_chosen_file_wins_over_the_first() {
+        let root = std::env::temp_dir().join(format!("trip-pick-{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        assert_eq!(pick_in(&[a.clone(), b.clone()]), None);
+        std::fs::write(a.join("ggml-a.bin"), b"x").unwrap();
+        std::fs::write(a.join("ggml-b.bin"), b"x").unwrap();
+        std::fs::write(b.join("ggml-c.bin"), b"x").unwrap();
+        assert_eq!(pick_in(&[a.clone(), b.clone()]), Some(a.join("ggml-a.bin")));
+        std::fs::write(a.join("chosen"), "ggml-b.bin\n").unwrap();
+        assert_eq!(pick_in(&[a.clone(), b.clone()]), Some(a.join("ggml-b.bin")));
+        // A chosen name that isn't there falls back to the first file.
+        std::fs::write(a.join("chosen"), "ggml-gone.bin").unwrap();
+        assert_eq!(pick_in(&[a.clone(), b.clone()]), Some(a.join("ggml-a.bin")));
+        // The first folder's choice beats a later folder's.
+        std::fs::write(b.join("chosen"), "ggml-c.bin").unwrap();
+        assert_eq!(pick_in(&[a, b.clone()]), Some(b.join("ggml-c.bin")));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

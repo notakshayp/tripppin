@@ -198,16 +198,7 @@ impl App {
             }
             Act::UpdateCheck => self.update_check(),
             Act::UpdateRun => self.update_run(),
-            Act::TestDictation => {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = Command::new(exe)
-                        .arg("dictate")
-                        .stdin(std::process::Stdio::null())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
-                }
-            }
+            Act::TestDictation => self.mic(),
             Act::Field(2) => self.settings.key_focus = true,
             _ => {}
         }

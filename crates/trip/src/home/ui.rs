@@ -133,6 +133,11 @@ pub enum Act {
     CopyLink(String),
     Section(super::models::Section),
     LocalAgain,
+    VoiceRow(usize),
+    VoiceDownload(usize),
+    VoiceUse(usize),
+    VoiceDelete(usize),
+    VoiceTest,
     // Home panes: drag the edge between them.
     ResizeH,
     ResizeV,

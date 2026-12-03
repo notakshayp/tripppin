@@ -6,7 +6,7 @@ use super::input::Input;
 use super::ui::*;
 use super::{App, Msg};
 use crate::models::{self, LocalModel, Progress};
-use crate::{model, paths, providers};
+use crate::{model, paths, providers, voice};
 use crossterm::event::{KeyCode, KeyEvent};
 use hwdetect::Hardware;
 use ratatui::layout::Rect;
@@ -22,9 +22,12 @@ pub enum Section {
     #[default]
     Local,
     Cloud,
+    Voice,
 }
 
 pub struct Dl {
+    /// A speech model rather than a chat model.
+    pub voice: bool,
     pub tier_id: String,
     pub name: String,
     pub done: u64,
@@ -70,6 +73,8 @@ pub struct ModelsState {
     pub message: String,
     pub section: Section,
     pub cloud_sel: usize,
+    pub voice: Vec<voice::Row>,
+    pub voice_sel: usize,
 }
 
 fn bench_file() -> std::path::PathBuf {
@@ -158,6 +163,7 @@ impl App {
 
     pub fn models_reload(&mut self) {
         self.models.list = models::list().unwrap_or_default();
+        self.models.voice = voice::list();
         self.models.selected = self.models.selected.min(self.models.list.len().saturating_sub(1));
         self.dirty = true;
     }
@@ -194,6 +200,7 @@ impl App {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.models.dl = Some(Dl {
+            voice: false,
             tier_id: m.tier.id.clone(),
             name: m.tier.model.to_lowercase(),
             done: m.partial.unwrap_or(0),
@@ -228,8 +235,11 @@ impl App {
                 }
             }
             DlEv::Done(r) => {
-                let name = self.models.dl.take().map(|d| d.name).unwrap_or_default();
+                let dl = self.models.dl.take();
+                let voice = dl.as_ref().is_some_and(|d| d.voice);
+                let name = dl.map(|d| d.name).unwrap_or_default();
                 self.models.message = match r {
+                    Ok(()) if voice => format!("{name} is ready: dictation will use it"),
                     Ok(()) => format!("{name} is ready and starting. ask anything"),
                     Err(e) if e == "paused" => format!("{name} paused; download again to resume"),
                     Err(e) => e,
@@ -247,6 +257,66 @@ impl App {
         }
         self.models.message = match models::delete(&m.tier) {
             Ok(()) => format!("deleted {}", m.tier.model.to_lowercase()),
+            Err(e) => format!("{e:#}"),
+        };
+        self.models_reload();
+    }
+
+    /// Dictation was asked for with no speech model: show where to get one.
+    pub fn voice_needed(&mut self) {
+        self.models.section = Section::Voice;
+        self.models.form = None;
+        self.go(View::Models);
+        self.toast("no voice model yet: pick one to download");
+    }
+
+    pub fn voice_download(&mut self, i: usize) {
+        let Some(r) = self.models.voice.get(i).cloned() else { return };
+        if r.installed || self.models.dl.is_some() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.models.dl = Some(Dl {
+            voice: true,
+            tier_id: r.voice.id.to_string(),
+            name: format!("{} speech model", r.voice.label),
+            done: r.partial.unwrap_or(0),
+            total: r.voice.size_bytes,
+            speed: 0.0,
+            checking: false,
+            cancel: cancel.clone(),
+        });
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            // A finished download becomes the model dictation uses.
+            let r = voice::download(r.voice, &cancel, &mut |p| {
+                let _ = tx.send(Msg::Dl(DlEv::Progress(p)));
+            });
+            let r = r.map_err(|e| if e.is::<models::Cancelled>() { "paused".to_string() } else { format!("{e:#}") });
+            let _ = tx.send(Msg::Dl(DlEv::Done(r)));
+        });
+        self.dirty = true;
+    }
+
+    pub fn voice_use(&mut self, i: usize) {
+        let Some(r) = self.models.voice.get(i).cloned() else { return };
+        if !r.installed {
+            return self.voice_download(i);
+        }
+        self.models.message = match voice::choose(r.voice) {
+            Ok(()) => format!("dictation now uses {}", r.voice.label),
+            Err(e) => format!("{e:#}"),
+        };
+        self.models_reload();
+    }
+
+    pub fn voice_delete(&mut self, i: usize) {
+        let Some(r) = self.models.voice.get(i).cloned() else { return };
+        if !r.installed && r.partial.is_none() {
+            return;
+        }
+        self.models.message = match voice::delete(r.voice) {
+            Ok(()) => format!("deleted {}", r.voice.label),
             Err(e) => format!("{e:#}"),
         };
         self.models_reload();
@@ -462,6 +532,29 @@ impl App {
                 KeyCode::Enter => self.provider_open(self.models.cloud_sel),
                 KeyCode::Char('u') => self.cloud_use(self.models.cloud_sel),
                 KeyCode::Char('l') => self.models.section = Section::Local,
+                KeyCode::Char('v') => self.models.section = Section::Voice,
+                _ => {}
+            }
+            self.dirty = true;
+            return;
+        }
+        if self.models.section == Section::Voice {
+            let n = self.models.voice.len();
+            let i = self.models.voice_sel;
+            match k.code {
+                KeyCode::Up => self.models.voice_sel = i.saturating_sub(1),
+                KeyCode::Down => self.models.voice_sel = (i + 1).min(n.saturating_sub(1)),
+                KeyCode::Enter => self.voice_use(i),
+                KeyCode::Char('d') => self.voice_download(i),
+                KeyCode::Char('x') => self.voice_delete(i),
+                KeyCode::Char('t') => self.mic(),
+                KeyCode::Char('p') => {
+                    if let Some(d) = &self.models.dl {
+                        d.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                KeyCode::Char('l') => self.models.section = Section::Local,
+                KeyCode::Char('c') => self.models.section = Section::Cloud,
                 _ => {}
             }
             self.dirty = true;
@@ -480,6 +573,7 @@ impl App {
                 }
             }
             KeyCode::Char('c') => self.models.section = Section::Cloud,
+            KeyCode::Char('v') => self.models.section = Section::Voice,
             _ => {}
         }
         self.dirty = true;
@@ -495,9 +589,10 @@ impl App {
         let Some(inner) = p.pane(area, "models", true, None, Some(Act::View(View::Home)), None, 1.0) else { return };
         let (label, local) = crate::models::model_label();
         let right = |x: u16| inner.x.max(inner.x + inner.width.saturating_sub(x));
-        // Two sections: the models on this computer, and the clouds you can connect.
+        // Three sections: the models on this computer, the clouds you can connect, and the speech
+        // models for dictation.
         let mut x = inner.x;
-        for (s, name) in [(Section::Local, "on this computer"), (Section::Cloud, "cloud")] {
+        for (s, name) in [(Section::Local, "on this computer"), (Section::Cloud, "cloud"), (Section::Voice, "voice")] {
             x += p.button(x, inner.y, name, Act::Section(s), self.models.section == s) + 1;
         }
         let w = p.text(x + 2, inner.y, "in use: ", fg(MUTED));
@@ -513,6 +608,7 @@ impl App {
         match self.models.section {
             Section::Local => self.draw_local(p, body, local),
             Section::Cloud => self.draw_cloud(p, body),
+            Section::Voice => self.draw_voice(p, body),
         }
         let by = body.y + body.height.saturating_sub(3);
         if let Some(d) = &self.models.dl {
@@ -532,7 +628,8 @@ impl App {
             p.text(inner.x, by, &clip(&self.models.message, inner.width as usize), fg(AMBER));
         }
         let hint = match (self.models.section, self.models.form.is_some()) {
-            (Section::Local, _) => "↑↓ choose · enter use · d download · x delete · p pause · c cloud",
+            (Section::Local, _) => "↑↓ choose · enter use · d download · x delete · p pause · c cloud · v voice",
+            (Section::Voice, _) => "↑↓ choose · enter use · d download · x delete · t test · p pause · l local",
             (Section::Cloud, false) => "↑↓ choose · enter set up · u use saved · l local",
             (Section::Cloud, true) => "enter test / use · tab next field · esc back",
         };
@@ -589,7 +686,7 @@ impl App {
             let (btn, act, lit) = match (mm.installed, mm.active && local, &m.dl) {
                 (_, true, _) => ("in use", Act::Noop, true),
                 (true, _, _) => ("use", Act::ModelUse(i), false),
-                (false, _, Some(d)) if d.tier_id == mm.tier.id => ("downloading", Act::ModelPause, false),
+                (false, _, Some(d)) if !d.voice && d.tier_id == mm.tier.id => ("downloading", Act::ModelPause, false),
                 _ if !mm.fits => ("cloud only", Act::Noop, false),
                 _ if mm.partial.is_some() => ("resume", Act::ModelDownload(i), false),
                 _ => ("download", Act::ModelDownload(i), false),
@@ -612,6 +709,71 @@ impl App {
                 Act::Section(Section::Cloud),
                 false,
             );
+        }
+    }
+
+    fn draw_voice(&mut self, p: &mut Painter, body: Rect) {
+        let m = &self.models;
+        let mut y = body.y;
+        p.text(
+            body.x,
+            y,
+            "speech models for dictation (super+m). one is in use; they run on this computer.",
+            fg(MUTED),
+        );
+        y += 2;
+        let hdr = format!("  {:<18}{:<9}{:<14}{}", "model", "size", "language", "about");
+        p.text(body.x, y, &hdr, fg(MUTED));
+        y += 1;
+        let rows_h = (body.height.saturating_sub(9) as usize).max(1);
+        p.scroll_area(Rect::new(body.x, y, body.width, rows_h as u16), ScrollId::Models);
+        let sel = m.voice_sel.min(m.voice.len().saturating_sub(1));
+        let off = sel.saturating_sub(rows_h.saturating_sub(1));
+        for (i, r) in m.voice.iter().enumerate().skip(off).take(rows_h) {
+            p.row(Rect::new(body.x, y, body.width, 1), Act::VoiceRow(i), i == sel);
+            p.text(body.x, y, if r.chosen { "●" } else { " " }, fg(GREEN));
+            p.text(body.x + 2, y, &clip(r.voice.label, 17), fg(BRIGHT));
+            p.text(body.x + 20, y, &format!("{} MB", r.voice.size_bytes / 1_000_000), fg(TEXT));
+            p.text(body.x + 29, y, r.voice.languages, fg(TEXT));
+            let ax = body.x + 43;
+            let state = match (&m.dl, r.installed, r.partial) {
+                (Some(d), false, _) if d.voice && d.tier_id == r.voice.id => "downloading",
+                (_, true, _) if r.chosen => "in use",
+                (_, true, _) => "installed",
+                (_, _, Some(_)) => "partly downloaded",
+                _ => "",
+            };
+            // Buttons from the right edge: delete, then use or download.
+            let mut bx = body.x + body.width;
+            if r.installed || r.partial.is_some() {
+                bx = bx.saturating_sub("delete".len() as u16 + 4);
+                p.button(bx, y, "delete", Act::VoiceDelete(i), false);
+                bx = bx.saturating_sub(1);
+            }
+            let (btn, act, lit) = match (r.installed, r.chosen) {
+                (true, true) => ("in use", Act::Noop, true),
+                (true, false) => ("use", Act::VoiceUse(i), false),
+                _ if state == "downloading" => ("downloading", Act::ModelPause, false),
+                _ if r.partial.is_some() => ("resume", Act::VoiceDownload(i), false),
+                _ => ("download", Act::VoiceDownload(i), false),
+            };
+            bx = bx.saturating_sub(btn.len() as u16 + 4);
+            p.button(bx, y, btn, act, lit);
+            let mut tx = ax;
+            if r.recommended {
+                tx += p.text(tx, y, "recommended ", fg(BLUE));
+            }
+            if !state.is_empty() && state != "downloading" && state != "in use" {
+                tx += p.text(tx, y, &format!("{state} "), fg(GREEN));
+            }
+            let room = bx.saturating_sub(tx + 1) as usize;
+            p.text(tx, y, &clip(r.voice.note, room), fg(MUTED));
+            y += 1;
+        }
+        let ty = body.y + body.height.saturating_sub(5);
+        if ty > y {
+            p.text(body.x, ty, "say something to check it:", fg(MUTED));
+            p.button(body.x + 27, ty, "test", Act::VoiceTest, false);
         }
     }
 
