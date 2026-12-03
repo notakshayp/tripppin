@@ -247,10 +247,9 @@ pub fn listen<T: Send + 'static>(focused: std::sync::Arc<AtomicBool>, tx: Sender
                 Err(_) => continue,
             };
             let mut lines = BufReader::new(stream).lines();
-            if lines.next().is_none() {
-                continue;
-            }
-            let is_focused = focused.load(Ordering::Relaxed);
+            // "?": a shortcut asks whether we're in front; "!": we started it ourselves.
+            let Some(Ok(hello)) = lines.next() else { continue };
+            let is_focused = hello.trim() == "!" || focused.load(Ordering::Relaxed);
             let _ = writeln!(w, "{}", if is_focused { "focused" } else { "away" });
             if !is_focused {
                 continue;
@@ -302,10 +301,10 @@ impl Sink for Typer {
 fn focused_tui(asked: bool) -> Option<Tui> {
     let mut s = UnixStream::connect(socket_path()).ok()?;
     s.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
-    writeln!(s, "?").ok()?;
+    writeln!(s, "{}", if asked { "!" } else { "?" }).ok()?;
     let mut answer = String::new();
     BufReader::new(s.try_clone().ok()?).read_line(&mut answer).ok()?;
-    (asked || answer.trim() == "focused").then_some(Tui(s))
+    (answer.trim() == "focused").then_some(Tui(s))
 }
 
 fn control_file(name: &str) -> PathBuf {

@@ -175,7 +175,8 @@ fn base_tools() -> Value {
             "function": {
                 "name": "reply",
                 "description": "Talk to the person: answer them, report what you did and how you checked it, ask \
-    them a question, or say what's blocking you. This ends your turn; they answer in the chat. Every step of your plan \
+    them a question when their request is unclear (never to ask permission for what they asked), or say what's \
+    blocking you. This ends your turn; they answer in the chat. Every step of your plan \
     must be done or blocked before you report a task finished.",
                 "parameters": {
                     "type": "object",
@@ -835,7 +836,13 @@ or call blocked with {n} and the reason if it can't be done.",
                     }
                     watch.step(ok);
                     session.step_finished(ok, &result);
-                    result
+                    // An app it installed opens as a step of its own, checked by its window.
+                    match &action {
+                        Action::Ext { name, args } if name == "pkg_add" && ok == Some(true) => {
+                            format!("{result}\n{}", open_installed(args, session, ui))
+                        }
+                        _ => result,
+                    }
                 }
                 Err(problem) => {
                     broken = true;
@@ -1377,11 +1384,7 @@ fn perform(action: &Action, cancel: &AtomicBool, ui: &mut dyn Ui) -> String {
         }
         Action::Ext { name, args } => {
             if let Some(command) = crate::tools::to_exec(name, args) {
-                let result = perform(&Action::Exec { command, wait_secs: 900, background: false }, cancel, ui);
-                if name == "pkg_add" && outcome(&result) == Some(true) {
-                    return format!("{result}\n{}", open_installed(args, ui));
-                }
-                return result;
+                return perform(&Action::Exec { command, wait_secs: 900, background: false }, cancel, ui);
             }
             let (label, detail) = crate::tools::describe(name, args);
             show_step(ui, &label, &detail);
@@ -1392,7 +1395,7 @@ fn perform(action: &Action, cancel: &AtomicBool, ui: &mut dyn Ui) -> String {
 }
 
 /// After an install: opens the apps it added, so "install chromium" ends with it on screen.
-fn open_installed(args: &Value, ui: &mut dyn Ui) -> String {
+fn open_installed(args: &Value, session: &mut Session, ui: &mut dyn Ui) -> String {
     let names: Vec<String> = args["names"].as_str().unwrap_or("").split_whitespace().map(String::from).collect();
     let apps = crate::apps::of_packages(&names);
     if apps.is_empty() {
@@ -1402,15 +1405,13 @@ fn open_installed(args: &Value, ui: &mut dyn Ui) -> String {
         .take(1)
         .map(|e| {
             show_step(ui, "open", &e.name);
-            match crate::apps::open(e) {
-                Ok(t) => {
-                    ui.step_done(true);
-                    t
-                }
-                Err(err) => {
-                    ui.step_done(false);
-                    format!("Installed, but opening it failed: {err}")
-                }
+            session.step_started("open", &e.name);
+            let r = crate::apps::open(e);
+            ui.step_done(r.is_ok());
+            session.step_finished(Some(r.is_ok()), r.as_ref().unwrap_or_else(|e| e));
+            match r {
+                Ok(t) => t,
+                Err(err) => format!("Installed, but opening it failed: {err}"),
             }
         })
         .collect()

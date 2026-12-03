@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// How long an app gets to show its first window.
-const WINDOW_WAIT: Duration = Duration::from_secs(30);
+const WINDOW_WAIT: Duration = Duration::from_secs(60);
 
 /// One launchable app.
 #[derive(Clone, Debug, PartialEq)]
