@@ -1,0 +1,181 @@
+//! Hyprland over its IPC sockets: plain text in, JSON out. Requests go to `.socket.sock`
+//! (one connection per request), events arrive as `name>>data` lines on `.socket2.sock`.
+
+use serde_json::Value;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::time::Duration;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Client {
+    pub class: String,
+    pub title: String,
+    pub workspace: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Snapshot {
+    /// Class and title of the focused window, `None` on an empty desktop.
+    pub active: Option<(String, String)>,
+    /// The focused workspace.
+    pub workspace: i64,
+    /// Workspace ids that exist.
+    pub workspaces: Vec<i64>,
+    pub clients: Vec<Client>,
+}
+
+fn socket(name: &str) -> Option<PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    Some(PathBuf::from(dir).join("hypr").join(sig).join(name))
+}
+
+/// Sends one request and returns the reply.
+pub fn request(cmd: &str) -> std::io::Result<String> {
+    let path = socket(".socket.sock").ok_or_else(|| std::io::Error::other("not running under Hyprland"))?;
+    let mut s = UnixStream::connect(path)?;
+    s.set_read_timeout(Some(Duration::from_secs(2)))?;
+    s.write_all(cmd.as_bytes())?;
+    let mut out = String::new();
+    s.read_to_string(&mut out)?;
+    Ok(out)
+}
+
+/// `hyprctl dispatch <args>`.
+pub fn dispatch(args: &str) {
+    let _ = request(&format!("dispatch {args}"));
+}
+
+/// Everything the bar and dock need, in four quick requests.
+pub fn snapshot() -> Option<Snapshot> {
+    Some(Snapshot {
+        active: parse_active(&request("j/activewindow").ok()?),
+        workspace: parse_active_workspace(&request("j/activeworkspace").ok()?),
+        workspaces: parse_workspaces(&request("j/workspaces").ok()?),
+        clients: parse_clients(&request("j/clients").ok()?),
+    })
+}
+
+fn json(s: &str) -> Value {
+    serde_json::from_str(s).unwrap_or(Value::Null)
+}
+
+fn text(v: &Value, k: &str) -> String {
+    v[k].as_str().unwrap_or_default().to_string()
+}
+
+/// `{}` when nothing is focused.
+pub fn parse_active(s: &str) -> Option<(String, String)> {
+    let v = json(s);
+    let class = text(&v, "class");
+    (!class.is_empty()).then(|| (class, text(&v, "title")))
+}
+
+pub fn parse_active_workspace(s: &str) -> i64 {
+    json(s)["id"].as_i64().unwrap_or(1)
+}
+
+/// Ids of the real workspaces (special ones, like the scratchpad, have negative ids).
+pub fn parse_workspaces(s: &str) -> Vec<i64> {
+    let mut ids: Vec<i64> =
+        json(s).as_array().into_iter().flatten().filter_map(|w| w["id"].as_i64()).filter(|id| *id > 0).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Windows that are open and have shown themselves.
+pub fn parse_clients(s: &str) -> Vec<Client> {
+    json(s)
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["mapped"].as_bool().unwrap_or(true))
+        .map(|c| Client {
+            class: text(c, "class"),
+            title: text(c, "title"),
+            workspace: c["workspace"]["id"].as_i64().unwrap_or(0),
+        })
+        .filter(|c| !c.class.is_empty())
+        .collect()
+}
+
+/// Events that change what the bar or dock shows.
+pub fn relevant(line: &str) -> bool {
+    let name = line.split(">>").next().unwrap_or_default();
+    matches!(
+        name,
+        "workspace"
+            | "workspacev2"
+            | "focusedmon"
+            | "activewindow"
+            | "activewindowv2"
+            | "openwindow"
+            | "closewindow"
+            | "movewindow"
+            | "movewindowv2"
+            | "createworkspace"
+            | "destroyworkspace"
+            | "windowtitle"
+            | "windowtitlev2"
+    )
+}
+
+/// Blocks, calling `on` for every relevant event; reconnects when the socket goes away.
+/// Returns when `on` returns false.
+pub fn listen(mut on: impl FnMut() -> bool) {
+    loop {
+        if let Some(path) = socket(".socket2.sock")
+            && let Ok(s) = UnixStream::connect(path)
+        {
+            for line in BufReader::new(s).lines().map_while(Result::ok) {
+                if relevant(&line) && !on() {
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_focused_window() {
+        let w = r#"{"address":"0x1","mapped":true,"class":"firefox","title":"Example - Mozilla Firefox"}"#;
+        assert_eq!(parse_active(w), Some(("firefox".into(), "Example - Mozilla Firefox".into())));
+        assert_eq!(parse_active("{}"), None);
+        assert_eq!(parse_active("Invalid"), None);
+    }
+
+    #[test]
+    fn reads_workspaces_and_skips_special_ones() {
+        let w = r#"[{"id":2,"name":"2"},{"id":-99,"name":"special:magic"},{"id":1,"name":"1"}]"#;
+        assert_eq!(parse_workspaces(w), vec![1, 2]);
+        assert_eq!(parse_active_workspace(r#"{"id":3,"name":"3"}"#), 3);
+        assert_eq!(parse_active_workspace(""), 1);
+    }
+
+    #[test]
+    fn reads_clients_and_skips_unmapped_ones() {
+        let c = r#"[
+            {"mapped":true,"class":"firefox","title":"a","workspace":{"id":1,"name":"1"}},
+            {"mapped":false,"class":"ghost","title":"b","workspace":{"id":1,"name":"1"}},
+            {"mapped":true,"class":"","title":"c","workspace":{"id":2,"name":"2"}},
+            {"mapped":true,"class":"Code","title":"d","workspace":{"id":2,"name":"2"}}
+        ]"#;
+        let got = parse_clients(c);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1], Client { class: "Code".into(), title: "d".into(), workspace: 2 });
+    }
+
+    #[test]
+    fn picks_the_events_that_matter() {
+        assert!(relevant("activewindow>>firefox,Example"));
+        assert!(relevant("openwindow>>80a,1,firefox,Firefox"));
+        assert!(!relevant("submap>>x"));
+        assert!(!relevant("mousemoved>>1,2"));
+    }
+}
