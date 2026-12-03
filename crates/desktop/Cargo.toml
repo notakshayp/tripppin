@@ -19,7 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 trip = { path = "../trip" }
 png = "0.18"
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "svg", "image", "tokio", "advanced", "fira-sans"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "wayland", "crisp", "thread-pool", "svg", "image", "tokio", "advanced", "fira-sans"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 iced_layershell = "0.19"
