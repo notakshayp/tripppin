@@ -43,16 +43,13 @@ jobs:
           ABUILD_KEY: ${{ secrets.ABUILD_PRIVKEY }}
         run: |
           # Sign with the repository's own key, so installed computers can update from it.
-          if [ -n "$ABUILD_KEY" ]; then
-            printf '%s\n' "$ABUILD_KEY" > "$RUNNER_TEMP/tripppin.rsa"
-            export ABUILD_PRIVKEY="$RUNNER_TEMP/tripppin.rsa"
-          fi
+          [ -n "$ABUILD_KEY" ] || { echo "the ABUILD_PRIVKEY secret is missing"; exit 1; }
+          printf '%s\n' "$ABUILD_KEY" > "$RUNNER_TEMP/tripppin.rsa"
+          export ABUILD_PRIVKEY="$RUNNER_TEMP/tripppin.rsa"
           # Every published build is an upgrade of the last one.
           export PKGREL=$(( 100 + ${{ github.run_number }} ))
           alpine/build-packages.sh ${{ matrix.arch }}
-          if [ -n "$ABUILD_KEY" ]; then
-            cmp alpine/out/keys/tripppin.rsa.pub alpine/keys/tripppin.rsa.pub || { echo "signing key doesn't match alpine/keys"; exit 1; }
-          fi
+          cmp alpine/out/keys/tripppin.rsa.pub alpine/keys/tripppin.rsa.pub || { echo "the ABUILD_PRIVKEY secret doesn't match alpine/keys/tripppin.rsa.pub"; exit 1; }
       - name: Build the ISO
         run: alpine/build-iso.sh ${{ matrix.arch }}
       - name: Checksums and signature
