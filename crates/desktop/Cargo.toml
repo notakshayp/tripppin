@@ -1,0 +1,28 @@
+[package]
+name = "desktop"
+description = "The Tripppin desktop: shell (bar, dock, panels, widgets) and its apps (Ask, Settings, Files, Apps)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tripppin-desktop"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+trip = { path = "../trip" }
+png = "0.18"
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "svg", "image", "tokio", "advanced", "fira-sans"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+iced_layershell = "0.19"
+
+[lints]
+workspace = true
