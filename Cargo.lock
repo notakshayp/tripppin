@@ -1082,6 +1082,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "hwdetect",
  "iced",
  "iced_layershell",
  "png 0.18.1",
