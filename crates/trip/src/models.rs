@@ -149,7 +149,7 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
-fn not_allowed(e: std::io::Error, dir: &Path) -> anyhow::Error {
+pub(crate) fn not_allowed(e: std::io::Error, dir: &Path) -> anyhow::Error {
     if e.kind() == ErrorKind::PermissionDenied {
         anyhow::anyhow!("Only an administrator can add or remove models (in {}).", dir.display())
     } else {
@@ -196,7 +196,7 @@ pub fn download(t: &Tier, cancel: &AtomicBool, on_progress: &mut dyn FnMut(Progr
     Ok(())
 }
 
-fn fetch(
+pub(crate) fn fetch(
     url: &str,
     part: &Path,
     have: u64,
@@ -251,7 +251,7 @@ fn fetch(
     Ok(())
 }
 
-fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<String> {
+pub(crate) fn sha256_file(path: &Path, cancel: &AtomicBool) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut file = File::open(path)?;
     let mut buf = vec![0u8; 1 << 20];

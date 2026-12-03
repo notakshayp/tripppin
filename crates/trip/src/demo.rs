@@ -173,8 +173,10 @@ pub fn run() -> anyhow::Result<()> {
                     Thinking => t.thinking(),
                     Waiting(what) => t.waiting(what),
                     Plan(steps) => {
-                        let steps: Vec<PlanStep> =
-                            steps.iter().map(|(text, done)| PlanStep { text: text.to_string(), done: *done }).collect();
+                        let steps: Vec<PlanStep> = steps
+                            .iter()
+                            .map(|(text, done)| PlanStep { text: text.to_string(), done: *done, blocked: None })
+                            .collect();
                         t.plan(&steps);
                     }
                     Step(label, detail) => t.step(label, detail),

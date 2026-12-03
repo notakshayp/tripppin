@@ -249,10 +249,10 @@ fn working_ask(a: &mut App) {
         tool("pkg.add", "python3 py3-pip", Status::Waiting, ""),
     ];
     a.ask.plan = vec![
-        PlanStep { text: "find the best scraping library".into(), done: true },
-        PlanStep { text: "check python is installed".into(), done: true },
-        PlanStep { text: "install python and the library".into(), done: false },
-        PlanStep { text: "make the project folder and a starter script".into(), done: false },
+        PlanStep { text: "find the best scraping library".into(), done: true, blocked: None },
+        PlanStep { text: "check python is installed".into(), done: true, blocked: None },
+        PlanStep { text: "install python and the library".into(), done: false, blocked: None },
+        PlanStep { text: "make the project folder and a starter script".into(), done: false, blocked: None },
     ];
     a.ask.pending = Some(Pending {
         req: Confirm {
@@ -635,4 +635,25 @@ fn panes_resize_by_dragging_and_the_sizes_persist_in_the_layout_file() {
     for (w, h) in [(60, 16), (80, 24), (200, 60)] {
         a.render(w, h);
     }
+}
+
+#[test]
+fn voice_section_lists_the_speech_models_and_opens_when_dictation_has_none() {
+    let mut a = app();
+    // Dictation with no speech model sends you to the voice models instead of failing quietly.
+    a.voice_needed();
+    assert_eq!((a.view, a.models.section), (View::Models, models::Section::Voice));
+    assert!(a.toast.as_ref().is_some_and(|t| t.0.contains("no voice model yet")));
+    a.models.voice = crate::voice::list_in(std::path::Path::new("/nonexistent/whisper"), "base.en");
+    let t = text(&mut a);
+    dump("models-voice.txt", &t);
+    for v in &crate::voice::VOICES {
+        assert!(t.contains(v.label), "missing {}", v.label);
+    }
+    assert!(t.contains("[ download ]") && t.contains("recommended") && t.contains("[ test ]"));
+    assert!(t.contains("English") && t.contains("99 languages"));
+    // The v key reaches it from the local section.
+    a.models.section = models::Section::Local;
+    a.on_msg(Msg::Term(Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE))));
+    assert_eq!(a.models.section, models::Section::Voice);
 }

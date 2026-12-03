@@ -139,12 +139,34 @@ fn run(args: &[&str]) -> String {
 }
 
 /// Search the catalogue by name and description.
+/// Apps people ask for by a name Alpine doesn't use, and the package that is that app here.
+const ALIASES: &[(&str, &str)] = &[
+    ("chrome", "chromium"),
+    ("google chrome", "chromium"),
+    ("google-chrome", "chromium"),
+    ("vscode", "code-oss"),
+    ("vs code", "code-oss"),
+    ("visual studio code", "code-oss"),
+    ("office", "libreoffice"),
+    ("word", "libreoffice"),
+    ("excel", "libreoffice"),
+];
+
 pub fn search(query: &str) -> Vec<Pkg> {
     let q = query.trim();
     if q.is_empty() || q.starts_with('-') {
         return Vec::new();
     }
-    let mut pkgs = parse_search(&run(&["search", "-v", "-d", q]));
+    let lower = q.to_lowercase();
+    let meant = ALIASES.iter().find(|(asked, _)| *asked == lower).map(|(_, pkg)| *pkg);
+    let mut pkgs = parse_search(&run(&["search", "-v", "-d", meant.unwrap_or(q)]));
+    let q = meant.unwrap_or(q);
+    if let Some(pkg) = meant {
+        pkgs.retain(|p| p.name == pkg);
+        for p in &mut pkgs {
+            p.desc = format!("{} (this is {query} on this system)", p.desc);
+        }
+    }
     pkgs.sort_by_key(|p| (!p.name.starts_with(q), !p.name.contains(q), p.name.len()));
     pkgs.truncate(40);
     let have = installed_names();

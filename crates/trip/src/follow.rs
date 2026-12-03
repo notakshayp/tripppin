@@ -302,7 +302,7 @@ mod tests {
             Live::Step { label: "exec".into(), detail: "ls".into() },
             Live::Output { s: "a\"b\n".into() },
             Live::Usage { usage: Usage { prompt: 5, ..Default::default() } },
-            Live::Plan { steps: vec![PlanStep { text: "x".into(), done: true }] },
+            Live::Plan { steps: vec![PlanStep { text: "x".into(), done: true, blocked: None }] },
             Live::End { error: Some("stopped".into()) },
         ];
         for e in &evs {

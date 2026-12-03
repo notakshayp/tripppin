@@ -70,6 +70,9 @@ enum Command {
         /// Throw the recording away instead of typing it.
         #[arg(long)]
         cancel: bool,
+        /// Started by the TUI: report there even if another window is in front.
+        #[arg(long, hide = true)]
+        from_tui: bool,
     },
     /// Show the tripppin logo with a short system summary.
     Logo {
@@ -151,7 +154,7 @@ fn main() -> Result<()> {
             home_dump(&size, &view)
         }
         Command::Home { no_boot, .. } => trip::home::run(no_boot),
-        Command::Dictate { cancel } => trip::dictate::run(cancel),
+        Command::Dictate { cancel, from_tui } => trip::dictate::run(cancel, from_tui),
         Command::Logo { still, bare } => {
             let info = if bare { Vec::new() } else { summary() };
             Ok(logo::show(&info, !still)?)

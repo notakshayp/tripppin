@@ -37,6 +37,14 @@ EOF
 
 # LIVE IMAGE ONLY (this apkovl is never installed): the unprivileged live user may run the
 # installer and restart without a password (doas uses the LAST matching rule, so this file sorts last).
+# The live system installs from the stick first, then from the internet (apps, updates).
+cat > "$tmp"/etc/apk/repositories <<'EOF'
+/media/cdrom/apks
+https://dl-cdn.alpinelinux.org/alpine/v3.24/main
+https://dl-cdn.alpinelinux.org/alpine/v3.24/community
+https://pub-052857967eb340c9b21102c25d478f53.r2.dev/repo/v3.24/tripppin
+EOF
+
 mkdir -p "$tmp"/etc/doas.d
 cat > "$tmp"/etc/doas.d/zz-live-installer.conf <<'EOF'
 permit nopass trip as root cmd /usr/bin/trip-install

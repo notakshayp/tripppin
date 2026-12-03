@@ -241,6 +241,25 @@ impl App {
         self.dirty = true;
     }
 
+    /// Picks up the newest chat from this screen, so a restart doesn't lose the conversation.
+    pub fn ask_resume(&mut self) {
+        let Some(s) = session::list(8).into_iter().find(|s| s.source == "tui").and_then(|s| session::load(&s.id))
+        else {
+            return;
+        };
+        for t in &s.turns {
+            self.ask.items.push(Item::You(t.request.clone()));
+            if !t.answer.is_empty() {
+                self.ask.items.push(Item::Text(t.answer.clone()));
+            } else if !t.error.is_empty() {
+                self.ask.items.push(Item::Error(t.error.clone()));
+            }
+        }
+        self.ask.plan = s.plan.clone();
+        self.ask.session = Some(s);
+    }
+
+    /// `/clear`: a fresh conversation; the old one stays in the history list.
     pub fn ask_new_chat(&mut self) {
         if self.ask.running {
             self.ask.cancel.store(true, Ordering::Relaxed);
@@ -430,10 +449,12 @@ impl App {
                     if last_you == Some(idx) && !a.plan.is_empty() {
                         out.push(Line::plain("", fg(TEXT)));
                         out.push(Line::plain("plan", fg(MUTED)));
-                        let current = a.plan.iter().position(|s| !s.done);
+                        let current = a.plan.iter().position(|s| !s.settled());
                         for (n, s) in a.plan.iter().enumerate() {
                             let (mark, c) = if s.done {
                                 ("[x]", GREEN)
+                            } else if s.blocked.is_some() {
+                                ("[!]", RED)
                             } else if Some(n) == current && a.running {
                                 ("[~]", AMBER)
                             } else {
@@ -443,7 +464,7 @@ impl App {
                                 if a.pending.is_some() && Some(n) == current { "  waiting for you" } else { "" };
                             out.push(Line::new(vec![
                                 (format!("{mark} "), fg(c)),
-                                (s.text.clone(), fg(if s.done { MUTED } else { TEXT })),
+                                (s.text.clone(), fg(if s.settled() { MUTED } else { TEXT })),
                                 (extra.into(), fg(MUTED)),
                             ]));
                         }

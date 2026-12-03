@@ -148,13 +148,31 @@ fn threads() -> usize {
     cores.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 2)).max(1)
 }
 
-/// The speech model file: `TRIPPPIN_WHISPER`, else the first ggml file in the image's folder.
+/// What the pill says when there is no speech model; the full-screen interface answers it by
+/// opening the voice models.
+pub const NO_MODEL: &str = "no voice model yet";
+
+/// The speech model file: `TRIPPPIN_WHISPER`, else the one chosen in the models view, else the
+/// first ggml file.
 pub fn model_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("TRIPPPIN_WHISPER").map(PathBuf::from).filter(|p| p.is_file()) {
         return Some(p);
     }
-    for dir in [PathBuf::from(WHISPER_DIR), crate::model::models_dir().join("whisper")] {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+    pick_in(&[crate::voice::dir(), PathBuf::from(WHISPER_DIR)])
+}
+
+/// The file named in a folder's `chosen` if it is there (folders in order), else the first
+/// ggml file of the first folder that has one.
+pub fn pick_in(dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        let name = std::fs::read_to_string(dir.join("chosen")).unwrap_or_default();
+        let f = dir.join(name.trim());
+        if !name.trim().is_empty() && f.is_file() {
+            return Some(f);
+        }
+    }
+    for dir in dirs {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
             .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "bin")).collect())
             .unwrap_or_default();
         files.sort();
@@ -229,10 +247,9 @@ pub fn listen<T: Send + 'static>(focused: std::sync::Arc<AtomicBool>, tx: Sender
                 Err(_) => continue,
             };
             let mut lines = BufReader::new(stream).lines();
-            if lines.next().is_none() {
-                continue;
-            }
-            let is_focused = focused.load(Ordering::Relaxed);
+            // "?": a shortcut asks whether we're in front; "!": we started it ourselves.
+            let Some(Ok(hello)) = lines.next() else { continue };
+            let is_focused = hello.trim() == "!" || focused.load(Ordering::Relaxed);
             let _ = writeln!(w, "{}", if is_focused { "focused" } else { "away" });
             if !is_focused {
                 continue;
@@ -280,10 +297,11 @@ impl Sink for Typer {
 }
 
 /// Connects to the interface if it's running and focused.
-fn focused_tui() -> Option<Tui> {
+/// The TUI, when it's in front (or, with `asked`, whenever it's running: it started this).
+fn focused_tui(asked: bool) -> Option<Tui> {
     let mut s = UnixStream::connect(socket_path()).ok()?;
     s.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
-    writeln!(s, "?").ok()?;
+    writeln!(s, "{}", if asked { "!" } else { "?" }).ok()?;
     let mut answer = String::new();
     BufReader::new(s.try_clone().ok()?).read_line(&mut answer).ok()?;
     (answer.trim() == "focused").then_some(Tui(s))
@@ -298,7 +316,7 @@ fn alive(pid: &str) -> bool {
 }
 
 /// The command: starts recording, or finishes (or with `cancel`, drops) the one that is.
-pub fn run(cancel: bool) -> anyhow::Result<()> {
+pub fn run(cancel: bool, from_tui: bool) -> anyhow::Result<()> {
     let pid_file = control_file("pid");
     if let Ok(pid) = std::fs::read_to_string(&pid_file)
         && alive(&pid)
@@ -312,7 +330,7 @@ pub fn run(cancel: bool) -> anyhow::Result<()> {
     std::fs::write(&pid_file, std::process::id().to_string())?;
     let _ = std::fs::remove_file(control_file("stop"));
     let _ = std::fs::remove_file(control_file("cancel"));
-    let mut sink: Box<dyn Sink> = match focused_tui() {
+    let mut sink: Box<dyn Sink> = match focused_tui(from_tui) {
         Some(t) => Box::new(t),
         None => Box::new(Typer),
     };
@@ -325,7 +343,7 @@ pub fn run(cancel: bool) -> anyhow::Result<()> {
 }
 
 fn session(sink: &mut dyn Sink) -> anyhow::Result<()> {
-    let model = model_path().ok_or_else(|| anyhow::anyhow!("no speech model installed"))?;
+    let model = model_path().ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
     let samples = record(sink)?;
     if control_file("cancel").exists() {
         let _ = std::fs::remove_file(control_file("cancel"));
@@ -368,8 +386,13 @@ fn record(sink: &mut dyn Sink) -> anyhow::Result<Vec<i16>> {
         }
     }
     let _ = child.kill();
-    let _ = child.wait();
+    let status = child.wait();
     let _ = std::fs::remove_file(control_file("stop"));
+    // Not one chunk: the recorder had no microphone to read (it stops straight away).
+    if samples.is_empty() {
+        let how = status.map(|s| s.to_string()).unwrap_or_default();
+        anyhow::bail!("no sound came in: is a microphone connected and switched on? (the recorder {how})");
+    }
     Ok(samples)
 }
 
@@ -416,6 +439,29 @@ mod tests {
         assert_eq!(e.feed(0.0, 100), Some(Stop::Silence));
         let mut e = Endpointer::default();
         assert_eq!((0..1200).filter_map(|_| e.feed(0.5, 100)).next(), Some(Stop::Cap));
+    }
+
+    #[test]
+    fn the_chosen_file_wins_over_the_first() {
+        let root = std::env::temp_dir().join(format!("trip-pick-{}", std::process::id()));
+        let (a, b) = (root.join("a"), root.join("b"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        assert_eq!(pick_in(&[a.clone(), b.clone()]), None);
+        std::fs::write(a.join("ggml-a.bin"), b"x").unwrap();
+        std::fs::write(a.join("ggml-b.bin"), b"x").unwrap();
+        std::fs::write(b.join("ggml-c.bin"), b"x").unwrap();
+        assert_eq!(pick_in(&[a.clone(), b.clone()]), Some(a.join("ggml-a.bin")));
+        std::fs::write(a.join("chosen"), "ggml-b.bin\n").unwrap();
+        assert_eq!(pick_in(&[a.clone(), b.clone()]), Some(a.join("ggml-b.bin")));
+        // A chosen name that isn't there falls back to the first file.
+        std::fs::write(a.join("chosen"), "ggml-gone.bin").unwrap();
+        assert_eq!(pick_in(&[a.clone(), b.clone()]), Some(a.join("ggml-a.bin")));
+        // The first folder's choice beats a later folder's.
+        std::fs::write(b.join("chosen"), "ggml-c.bin").unwrap();
+        assert_eq!(pick_in(&[a, b.clone()]), Some(b.join("ggml-c.bin")));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
