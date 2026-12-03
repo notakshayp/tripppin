@@ -1,9 +1,13 @@
 //! `tripppin-desktop`: the shell and the apps. One binary; the first argument picks what to run.
 
+mod ask;
+#[allow(dead_code)] // shared with the shell and apps still to come
 mod kit;
 mod settings;
 mod shot;
+#[allow(dead_code)] // shared with the shell and apps still to come
 mod spring;
+#[allow(dead_code)] // shared with the shell and apps still to come
 mod theme;
 
 use clap::{Parser, Subcommand};
@@ -20,6 +24,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum What {
+    /// Ask: chats with the AI, in tabs.
+    Ask {
+        /// Open a new chat with this request and send it.
+        #[arg(long)]
+        prompt: Option<String>,
+    },
     /// Settings.
     Settings {
         /// The page to open, e.g. appearance.
@@ -33,6 +43,7 @@ fn main() -> anyhow::Result<()> {
         shot::set(path);
     }
     match cli.what {
+        What::Ask { prompt } => ask::run(prompt),
         What::Settings { page } => settings::run(page.as_deref()),
     }
 }
