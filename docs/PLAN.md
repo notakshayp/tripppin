@@ -195,3 +195,10 @@ Owner decision: Tripppin becomes a minimal Alpine Linux distribution with no des
 - [x] Models view has two sections (on this computer, cloud). Cloud: provider list with free tier / needs billing tags, a pane with numbered steps and full links (OSC 8 where supported, [ copy link ] via wl-copy), masked key field with instant format check, [ test ] (model list plus a one-word chat), model picker, [ use this ]; keys kept 0600, one click to switch between connected clouds and local (models view, status line). Providers: Anthropic, OpenAI, Gemini, OpenRouter, Hugging Face, Groq, Mistral, DeepSeek, xAI, Together, Sarvam, any OpenAI-compatible URL. Facts and sources in `docs/CLOUD.md`
 - [x] Home panes: drag a title to swap (existing), drag the [ ⇔ ] gap or the [ ⇕ ] bottom edge to resize; sizes saved in `home-layout`
 - [ ] Verify Mistral, Groq, Together, Hugging Face and xAI key prefixes and billing rules on live accounts (see `docs/CLOUD.md`); Anthropic workspace header for org-scoped keys
+
+## Real hardware fixes (branch `real-hw`)
+- [x] Early KMS: `kms` in the ISO `initfs_features` and in the installed `mkinitfs.conf`; the session waits (up to 20 s, polling `/sys/class/drm`, plus `udevadm settle`) for a non-simpledrm card, restarts sway on any non-zero exit (vulkan, then pixman, with backoff) and shows the reason only after repeated failures; `console=ttyS0 console=tty1` on x86
+- [x] Local models on Alpine: `/var/lib/tripppin/models` is `root:wheel 2775`; `tripppin-llm` OpenRC service runs `trip model serve` (127.0.0.1:8086); `loopback` is now started at boot (127.0.0.1 was down)
+- [x] `trip home` on the Linux console: no mouse/focus/paste modes, half-block logo, ASCII glyphs, one-line hint; a failed draw no longer ends the program
+- [x] Pointer: Adwaita cursor theme (`seat * xcursor_theme`, `XCURSOR_*`), libinput
+- [ ] Verify on a real laptop (amdgpu/i915/xe handoff, touchpad, Vulkan offload of the model)
