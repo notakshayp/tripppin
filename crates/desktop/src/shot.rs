@@ -20,12 +20,19 @@ pub fn take<M: Send + 'static>(done: fn(window::Screenshot) -> M) -> Task<M> {
     if target().is_none() {
         return Task::none();
     }
-    Task::future(async { std::thread::sleep(std::time::Duration::from_millis(900)) }).then(|_| window::latest()).then(
-        move |id| match id {
-            Some(id) => window::screenshot(id).map(done),
-            None => Task::none(),
-        },
-    )
+    Task::future(async {
+        let (tx, rx) = iced::futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let _ = tx.send(());
+        });
+        let _ = rx.await;
+    })
+    .then(|_| window::latest())
+    .then(move |id| match id {
+        Some(id) => window::screenshot(id).map(done),
+        None => Task::none(),
+    })
 }
 
 /// Saves the capture and ends the program.
