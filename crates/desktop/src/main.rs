@@ -1,11 +1,15 @@
 //! `tripppin-desktop`: the shell and the apps. One binary; the first argument picks what to run.
 
-mod files;
 mod apps;
+mod ask;
+mod files;
+#[allow(dead_code)] // shared with the shell, still to come
 mod kit;
 mod settings;
 mod shot;
+#[allow(dead_code)] // shared with the shell, still to come
 mod spring;
+#[allow(dead_code)] // shared with the shell, still to come
 mod theme;
 
 use clap::{Parser, Subcommand};
@@ -22,10 +26,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum What {
-    /// Settings.
-    Settings {
-        /// The page to open, e.g. appearance.
-        page: Option<String>,
+    /// Ask: chats with the AI, in tabs.
+    Ask {
+        /// Open a new chat with this request and send it.
+        #[arg(long)]
+        prompt: Option<String>,
     },
     /// Files.
     Files {
@@ -37,6 +42,11 @@ enum What {
         /// What to search for.
         query: Option<String>,
     },
+    /// Settings.
+    Settings {
+        /// The page to open, e.g. appearance.
+        page: Option<String>,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -45,8 +55,9 @@ fn main() -> anyhow::Result<()> {
         shot::set(path);
     }
     match cli.what {
-        What::Settings { page } => settings::run(page.as_deref()),
+        What::Ask { prompt } => ask::run(prompt),
         What::Files { path } => files::run(path.as_deref()),
         What::Apps { query } => apps::run(query),
+        What::Settings { page } => settings::run(page.as_deref()),
     }
 }

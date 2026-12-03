@@ -1,0 +1,1163 @@
+//! Ask: chats in numbered tabs. Each tab is its own conversation with its own agent thread, so
+//! several can work at once; a square light on the tab says which one needs you.
+
+use crate::kit::{self, El, Key};
+use crate::spring::Spring;
+use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI};
+use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use iced::futures::{SinkExt, StreamExt};
+use iced::widget::{Space, button, column, container, row, scrollable, svg, text, text_input};
+use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, keyboard, window};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use trip::agent::{self, Ui};
+use trip::model::{PlanStep, Usage};
+use trip::session::{self, Session};
+use trip::tools::{Confirm, Decision};
+
+/// Chats reopened on start.
+const REOPEN: usize = 4;
+/// Where the agent starts summarising old turns (see `COMPACT_AT_PERCENT` in the agent).
+const SUMMARISES_AT: usize = 85;
+const MEMORY_CELLS: usize = 20;
+/// Output lines shown under an opened row.
+const OUTPUT_LINES: usize = 14;
+const COMPOSER: &str = "composer";
+
+const MIC: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><rect x="9" y="3" width="6" height="11"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>"##;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Status {
+    /// Waiting for the person's ok.
+    Waiting,
+    Running,
+    Ok,
+    Fail,
+}
+
+#[derive(Clone, Debug)]
+struct ToolRow {
+    label: String,
+    detail: String,
+    full: String,
+    status: Status,
+    output: String,
+    expanded: bool,
+}
+
+#[derive(Clone, Debug)]
+enum Kind {
+    You(String),
+    Text(String),
+    Tool(ToolRow),
+    Note(String),
+    Error(String),
+}
+
+/// A line of the conversation; `born` drives its fade-and-slide in.
+struct Item {
+    kind: Kind,
+    born: Spring,
+}
+
+impl Item {
+    fn new(kind: Kind) -> Self {
+        let mut born = Spring::new(0.0);
+        born.to(1.0);
+        Item { kind, born }
+    }
+    /// One that was already there (a reopened chat): no entrance.
+    fn old(kind: Kind) -> Self {
+        Item { kind, born: Spring::new(1.0) }
+    }
+}
+
+/// What an agent thread tells its tab.
+#[derive(Clone, Debug)]
+pub enum Ev {
+    Text(String),
+    Step { label: String, detail: String, full: String },
+    Output(String),
+    Note(String),
+    StepDone(bool),
+    Waiting(String),
+    Usage(Usage),
+    Plan(Vec<PlanStep>),
+    Confirm { label: String, detail: String, req: Confirm },
+    Result(String),
+}
+
+struct Tab {
+    id: u64,
+    session: Option<Session>,
+    items: Vec<Item>,
+    plan: Vec<PlanStep>,
+    usage: Usage,
+    title: String,
+    draft: String,
+    running: bool,
+    /// The last request finished well.
+    done: bool,
+    waiting: String,
+    cancel: Arc<AtomicBool>,
+    reply: Option<Sender<Decision>>,
+    pending: Option<Confirm>,
+    born: Spring,
+}
+
+impl Tab {
+    fn new(id: u64) -> Self {
+        let mut born = Spring::new(0.0);
+        born.to(1.0);
+        Tab {
+            id,
+            session: None,
+            items: Vec::new(),
+            plan: Vec::new(),
+            usage: Usage::default(),
+            title: String::new(),
+            draft: String::new(),
+            running: false,
+            done: false,
+            waiting: String::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            reply: None,
+            pending: None,
+            born,
+        }
+    }
+
+    /// A tab showing a saved chat: every turn with its steps.
+    fn resume(id: u64, s: Session) -> Self {
+        let mut t = Tab::new(id);
+        t.born = Spring::new(1.0);
+        for turn in &s.turns {
+            t.items.push(Item::old(Kind::You(turn.request.clone())));
+            for st in &turn.steps {
+                t.items.push(Item::old(Kind::Tool(ToolRow {
+                    label: st.tool.clone(),
+                    detail: first_line(&st.detail),
+                    full: st.detail.clone(),
+                    status: match st.ok {
+                        Some(true) => Status::Ok,
+                        _ => Status::Fail,
+                    },
+                    output: st.output.clone(),
+                    expanded: false,
+                })));
+            }
+            if !turn.answer.is_empty() {
+                t.items.push(Item::old(Kind::Text(turn.answer.clone())));
+            } else if !turn.error.is_empty() {
+                t.items.push(Item::old(Kind::Error(turn.error.clone())));
+            }
+        }
+        t.title = s.title().to_string();
+        t.plan = s.plan.clone();
+        t.done = s.turns.last().is_some_and(|x| x.ok == Some(true));
+        t.session = Some(s);
+        t
+    }
+
+    fn led(&self, p: &Palette) -> Color {
+        if self.pending.is_some() {
+            p.signal
+        } else if self.running {
+            p.text
+        } else if self.done {
+            p.spark
+        } else {
+            p.line_strong
+        }
+    }
+
+    fn moving(&self) -> bool {
+        self.born.moving() || self.items.iter().any(|i| i.born.moving())
+    }
+
+    fn tick(&mut self, now: Instant) {
+        if self.born.moving() {
+            self.born.tick(now);
+        }
+        for i in self.items.iter_mut().filter(|i| i.born.moving()) {
+            i.born.tick(now);
+        }
+    }
+
+    fn last_tool(&mut self) -> Option<&mut ToolRow> {
+        self.items.iter_mut().rev().find_map(|i| match &mut i.kind {
+            Kind::Tool(t) => Some(t),
+            _ => None,
+        })
+    }
+
+    fn apply(&mut self, ev: Ev) {
+        match ev {
+            Ev::Text(piece) => match self.items.last_mut().map(|i| &mut i.kind) {
+                Some(Kind::Text(t)) => t.push_str(&piece),
+                _ => {
+                    if !piece.trim().is_empty() {
+                        self.items.push(Item::new(Kind::Text(piece.trim_start().to_string())));
+                    }
+                }
+            },
+            Ev::Step { label, detail, full } => {
+                // The plan lives in the sidebar, not the table.
+                if matches!(label.as_str(), "plan" | "done") {
+                    return;
+                }
+                // A call that asked first already has its row; the answer reuses it.
+                if let Some(Item { kind: Kind::Tool(t), .. }) = self.items.last_mut()
+                    && t.status == Status::Waiting
+                {
+                    t.status = Status::Running;
+                    if !full.is_empty() {
+                        t.full = full;
+                    }
+                    return;
+                }
+                self.items.push(Item::new(Kind::Tool(ToolRow {
+                    label,
+                    full: if full.is_empty() { detail.clone() } else { full },
+                    detail,
+                    status: Status::Running,
+                    output: String::new(),
+                    expanded: false,
+                })));
+            }
+            Ev::Output(line) => {
+                if let Some(t) = self.last_tool()
+                    && t.output.len() < 20_000
+                {
+                    t.output.push_str(&line);
+                    t.output.push('\n');
+                }
+            }
+            Ev::Note(text) => self.items.push(Item::new(Kind::Note(text))),
+            Ev::StepDone(ok) => {
+                if let Some(t) = self.last_tool() {
+                    t.status = if ok { Status::Ok } else { Status::Fail };
+                }
+            }
+            Ev::Waiting(w) => self.waiting = w,
+            Ev::Usage(u) => self.usage = u,
+            Ev::Plan(p) => self.plan = p,
+            Ev::Confirm { label, detail, req } => {
+                self.items.push(Item::new(Kind::Tool(ToolRow {
+                    label,
+                    full: detail.clone(),
+                    detail,
+                    status: Status::Waiting,
+                    output: String::new(),
+                    expanded: false,
+                })));
+                self.pending = Some(req);
+            }
+            Ev::Result(text) => {
+                if let Some(t) = self.last_tool() {
+                    t.output = text;
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, session: Session, result: Result<String, String>) {
+        self.running = false;
+        self.pending = None;
+        self.reply = None;
+        self.waiting.clear();
+        self.session = Some(session);
+        for i in self.items.iter_mut() {
+            if let Kind::Tool(t) = &mut i.kind
+                && matches!(t.status, Status::Running | Status::Waiting)
+            {
+                t.status = Status::Fail;
+            }
+        }
+        self.done = result.is_ok();
+        match result {
+            Ok(answer) => {
+                // Answers normally stream in as text; add it when nothing did.
+                let streamed = self
+                    .items
+                    .iter()
+                    .rev()
+                    .take_while(|i| !matches!(i.kind, Kind::You(_)))
+                    .any(|i| matches!(i.kind, Kind::Text(_)));
+                if !streamed && !answer.trim().is_empty() {
+                    self.items.push(Item::new(Kind::Text(answer)));
+                }
+            }
+            Err(e) if e == "stopped" => {}
+            Err(e) => self.items.push(Item::new(Kind::Error(e))),
+        }
+    }
+}
+
+fn first_line(s: &str) -> String {
+    s.lines().next().unwrap_or("").to_string()
+}
+
+/// A tab's name: the first request, cut short.
+fn short_title(s: &str) -> String {
+    let t: String = s.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase();
+    if t.chars().count() > 18 { format!("{}…", t.chars().take(17).collect::<String>().trim_end()) } else { t }
+}
+
+/// How many of the memory cells are lit, and the share of the context used.
+fn memory(u: &Usage) -> (usize, usize) {
+    if u.context == 0 {
+        return (0, 0);
+    }
+    let pct = ((u.prompt * 100 + u.context / 2) / u.context).min(100);
+    ((pct * MEMORY_CELLS).div_ceil(100), pct)
+}
+
+/// `a` with `b` laid over it at `t`; used where a see-through fill renders too strong.
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color::from_rgb(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t)
+}
+
+fn fade(c: Color, v: f32) -> Color {
+    Color { a: c.a * v.clamp(0.0, 1.0), ..c }
+}
+
+// --- the bridge from agent threads to the window ---
+
+struct Bus {
+    tx: UnboundedSender<Msg>,
+    rx: Mutex<Option<UnboundedReceiver<Msg>>>,
+}
+
+fn bus() -> &'static Bus {
+    static BUS: OnceLock<Bus> = OnceLock::new();
+    BUS.get_or_init(|| {
+        let (tx, rx) = unbounded();
+        Bus { tx, rx: Mutex::new(Some(rx)) }
+    })
+}
+
+fn bus_stream() -> impl iced::futures::Stream<Item = Msg> {
+    iced::stream::channel(64, async |mut out| {
+        let rx = bus().rx.lock().ok().and_then(|mut r| r.take());
+        if let Some(mut rx) = rx {
+            while let Some(m) = rx.next().await {
+                if out.send(m).await.is_err() {
+                    break;
+                }
+            }
+        }
+    })
+}
+
+struct AgentUi {
+    tab: u64,
+    answers: Receiver<Decision>,
+    cancel: Arc<AtomicBool>,
+    full: String,
+}
+
+impl AgentUi {
+    fn send(&self, ev: Ev) {
+        let _ = bus().tx.unbounded_send(Msg::Agent(self.tab, ev));
+    }
+}
+
+impl Ui for AgentUi {
+    fn text(&mut self, piece: &str) {
+        self.send(Ev::Text(piece.to_string()));
+    }
+    fn step(&mut self, label: &str, detail: &str) {
+        let full = std::mem::take(&mut self.full);
+        self.send(Ev::Step { label: label.to_string(), detail: detail.to_string(), full });
+    }
+    fn output(&mut self, line: &str) {
+        self.send(Ev::Output(line.to_string()));
+    }
+    fn note(&mut self, text: &str) {
+        self.send(Ev::Note(text.to_string()));
+    }
+    fn step_done(&mut self, ok: bool) {
+        self.send(Ev::StepDone(ok));
+    }
+    fn thinking(&mut self) {
+        self.send(Ev::Waiting("thinking".into()));
+    }
+    fn waiting(&mut self, what: &str) {
+        self.send(Ev::Waiting(what.to_string()));
+    }
+    fn usage(&mut self, usage: &Usage) {
+        self.send(Ev::Usage(usage.clone()));
+    }
+    fn plan(&mut self, steps: &[PlanStep]) {
+        self.send(Ev::Plan(steps.to_vec()));
+    }
+    fn full_detail(&mut self, full: &str) {
+        self.full = full.to_string();
+    }
+    fn confirm(&mut self, label: &str, detail: &str, req: &Confirm) -> Decision {
+        self.send(Ev::Confirm { label: label.to_string(), detail: detail.to_string(), req: req.clone() });
+        // Blocks until the person answers; closing the tab cancels, which denies.
+        loop {
+            match self.answers.recv_timeout(Duration::from_millis(200)) {
+                Ok(d) => return d,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if self.cancel.load(Ordering::Relaxed) {
+                        return Decision::Deny;
+                    }
+                }
+                Err(_) => return Decision::Deny,
+            }
+        }
+    }
+    fn result(&mut self, text: &str) {
+        self.send(Ev::Result(text.to_string()));
+    }
+}
+
+// --- the app ---
+
+#[derive(Clone, Debug)]
+pub enum Msg {
+    Select(usize),
+    New,
+    Close(usize),
+    CloseActive,
+    Next,
+    Draft(String),
+    Send,
+    Stop,
+    Decide(Decision),
+    Toggle(usize),
+    Agent(u64, Ev),
+    Done(u64, Box<Session>, Result<String, String>),
+    Frame(Instant),
+    Dictate,
+    ModelSettings,
+    Shot(window::Screenshot),
+}
+
+pub struct Ask {
+    mode: Mode,
+    tabs: Vec<Tab>,
+    active: usize,
+    next_id: u64,
+    /// (label, runs on this computer), refreshed when a request starts or ends.
+    model: (String, bool),
+    has_model: bool,
+}
+
+pub fn run(prompt: Option<String>) -> anyhow::Result<()> {
+    let prompt = std::cell::RefCell::new(prompt);
+    iced::application(
+        move || {
+            let mut a = Ask::start();
+            let mut tasks = vec![iced::widget::operation::focus(COMPOSER), crate::shot::take(Msg::Shot)];
+            if let Some(text) = prompt.borrow_mut().take() {
+                a.new_tab();
+                a.tabs[a.active].draft = text;
+                tasks.push(a.send());
+            }
+            (a, Task::batch(tasks))
+        },
+        update,
+        view,
+    )
+    .title("Ask")
+    .theme(|a: &Ask| theme::iced_theme(a.mode))
+    .subscription(subscription)
+    .font(theme::INTER)
+    .font(theme::MONO)
+    .default_font(theme::UI)
+    .window_size((1424.0, 740.0))
+    .run()?;
+    Ok(())
+}
+
+impl Ask {
+    fn start() -> Self {
+        let mut a = Ask {
+            mode: Mode::load(),
+            tabs: Vec::new(),
+            active: 0,
+            next_id: 1,
+            model: trip::models::model_label(),
+            has_model: trip::models::has_model(),
+        };
+        if std::env::var_os("TRIPPPIN_ASK_DEMO").is_some() {
+            a.demo();
+            return a;
+        }
+        // Newest first from `list`; tabs read oldest to newest.
+        let mut saved: Vec<Session> = session::list(40)
+            .into_iter()
+            .filter(|s| s.source == "gui" && s.turns > 0)
+            .take(REOPEN)
+            .filter_map(|s| session::load(&s.id))
+            .collect();
+        saved.reverse();
+        for s in saved {
+            let id = a.id();
+            a.tabs.push(Tab::resume(id, s));
+        }
+        if a.tabs.is_empty() {
+            a.new_tab();
+        }
+        a.active = a.tabs.len() - 1;
+        a
+    }
+
+    fn id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    fn new_tab(&mut self) {
+        let id = self.id();
+        self.tabs.push(Tab::new(id));
+        self.active = self.tabs.len() - 1;
+    }
+
+    fn close(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        // Cancelling also denies a question the agent is blocked on.
+        self.tabs[i].cancel.store(true, Ordering::Relaxed);
+        self.tabs.remove(i);
+        if self.tabs.is_empty() {
+            self.new_tab();
+        }
+        if i < self.active {
+            self.active -= 1;
+        }
+        self.active = self.active.min(self.tabs.len() - 1);
+    }
+
+    /// Sends the active tab's draft: a slash command, or a request for the agent.
+    fn send(&mut self) -> Task<Msg> {
+        let text = self.tabs[self.active].draft.trim().to_string();
+        if text.is_empty() {
+            return Task::none();
+        }
+        if let Some(cmd) = text.strip_prefix('/') {
+            self.tabs[self.active].draft.clear();
+            match cmd.trim() {
+                "clear" => {
+                    let id = self.tabs[self.active].id;
+                    self.tabs[self.active].cancel.store(true, Ordering::Relaxed);
+                    self.tabs[self.active] = Tab::new(id);
+                }
+                "new" => self.new_tab(),
+                other => self.tabs[self.active]
+                    .items
+                    .push(Item::new(Kind::Note(format!("No command /{other}. Try /clear or /new.")))),
+            }
+            return iced::widget::operation::focus(COMPOSER);
+        }
+        self.has_model = trip::models::has_model();
+        // Nothing could answer: keep what was typed, the notice says why.
+        if self.tabs[self.active].running || !self.has_model {
+            return Task::none();
+        }
+        let t = &mut self.tabs[self.active];
+        t.draft.clear();
+        let mut session = t.session.take().unwrap_or_else(|| Session::new("gui"));
+        session.ask(&text);
+        if t.title.is_empty() {
+            t.title = text.clone();
+        }
+        t.items.push(Item::new(Kind::You(text)));
+        t.running = true;
+        t.done = false;
+        t.waiting = "thinking".into();
+        t.cancel = Arc::new(AtomicBool::new(false));
+        let (reply_tx, reply_rx) = channel();
+        t.reply = Some(reply_tx);
+        let (id, cancel) = (t.id, t.cancel.clone());
+        let mut ui = AgentUi { tab: id, answers: reply_rx, cancel: cancel.clone(), full: String::new() };
+        std::thread::spawn(move || {
+            let r =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent::run(&mut session, &cancel, &mut ui)))
+                    .unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!(
+                            "Something went wrong inside. The details are in ~/.cache/tripppin/trip.log"
+                        ))
+                    });
+            let r = r.map(|d| d.answer).map_err(|e| format!("{e:#}"));
+            let _ = bus().tx.unbounded_send(Msg::Done(id, Box::new(session), r));
+        });
+        Task::none()
+    }
+
+    fn animating(&self) -> bool {
+        self.tabs.iter().any(Tab::moving)
+    }
+
+    /// Fills the window with the mock's chats, for screenshots (`TRIPPPIN_ASK_DEMO=1`).
+    fn demo(&mut self) {
+        let mut chats: Vec<Tab> = ["Apps setup", "Python project", "Fix Wi-Fi", "Plan my week"]
+            .iter()
+            .map(|n| {
+                let id = self.id();
+                let mut t = Tab::new(id);
+                t.born = Spring::new(1.0);
+                t.title = n.to_string();
+                t
+            })
+            .collect();
+        chats[1].done = true;
+        chats[2].running = true;
+        let t = &mut chats[0];
+        let step = |l: &str, d: &str, s| {
+            Item::old(Kind::Tool(ToolRow {
+                label: l.into(),
+                detail: d.into(),
+                full: d.into(),
+                status: s,
+                output: String::new(),
+                expanded: false,
+            }))
+        };
+        let ask = "Install Bitwarden and Chrome, sign Bitwarden in, and pin both to the dock.";
+        t.items.push(Item::old(Kind::You(ask.into())));
+        t.items.push(step("plan", "install bitwarden, chromium · sign in · pin", Status::Ok));
+        t.items.push(step("pkg.add", "bitwarden chromium", Status::Ok));
+        t.items.push(step("open", "Bitwarden · window on screen", Status::Ok));
+        t.items.push(step("open", "Google Chrome → Chromium · window on screen", Status::Ok));
+        t.items.push(step("dock.pin", "bitwarden, chromium", Status::Ok));
+        t.items.push(step("ask", "sign in to Bitwarden", Status::Waiting));
+        t.pending = Some(Confirm {
+            kind: "settings",
+            title:
+                "Sign in to Bitwarden as ann@trippp.in. Your master password is typed by you, never seen by the model."
+                    .into(),
+            lines: Vec::new(),
+        });
+        let plan = ["Install both", "Open both and check", "Pin to the dock", "Sign in to Bitwarden"];
+        t.plan = plan
+            .iter()
+            .enumerate()
+            .map(|(i, s)| PlanStep { text: s.to_string(), done: i < 3, blocked: None })
+            .collect();
+        t.usage = Usage { prompt: 5570, context: 16384, ..Default::default() };
+        self.tabs = chats;
+        self.active = 0;
+        self.model = ("qwen3.5 4b".into(), true);
+        self.has_model = true;
+    }
+}
+
+fn update(a: &mut Ask, m: Msg) -> Task<Msg> {
+    match m {
+        Msg::Select(i) if i < a.tabs.len() => {
+            a.active = i;
+            return iced::widget::operation::focus(COMPOSER);
+        }
+        Msg::Select(_) => {}
+        Msg::New => {
+            a.new_tab();
+            return iced::widget::operation::focus(COMPOSER);
+        }
+        Msg::Close(i) => a.close(i),
+        Msg::CloseActive => a.close(a.active),
+        Msg::Next => {
+            a.active = (a.active + 1) % a.tabs.len();
+            return iced::widget::operation::focus(COMPOSER);
+        }
+        Msg::Draft(s) => a.tabs[a.active].draft = s,
+        Msg::Send => return a.send(),
+        Msg::Stop => {
+            let t = &mut a.tabs[a.active];
+            if t.running {
+                t.cancel.store(true, Ordering::Relaxed);
+                t.waiting = "stopping".into();
+            }
+        }
+        Msg::Decide(d) => {
+            let t = &mut a.tabs[a.active];
+            if t.pending.take().is_some()
+                && let Some(tx) = &t.reply
+            {
+                let _ = tx.send(d);
+            }
+        }
+        Msg::Toggle(i) => {
+            if let Some(Kind::Tool(t)) = a.tabs[a.active].items.get_mut(i).map(|x| &mut x.kind) {
+                t.expanded = !t.expanded;
+            }
+        }
+        Msg::Agent(id, ev) => {
+            if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id) {
+                t.apply(ev);
+            }
+        }
+        Msg::Done(id, session, result) => {
+            if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id) {
+                t.finish(*session, result);
+            }
+            a.model = trip::models::model_label();
+            a.has_model = trip::models::has_model();
+        }
+        Msg::Frame(now) => a.tabs.iter_mut().for_each(|t| t.tick(now)),
+        Msg::Dictate => {
+            // The recording finishes and the words arrive through the clipboard/typing path,
+            // so they land in this box like anything typed; nothing to read back here.
+            let _ = std::process::Command::new("trip").arg("dictate").spawn();
+            return iced::widget::operation::focus(COMPOSER);
+        }
+        Msg::ModelSettings => {
+            if let Ok(me) = std::env::current_exe() {
+                let _ = std::process::Command::new(me).args(["settings", "AI and models"]).spawn();
+            }
+        }
+        Msg::Shot(s) => return crate::shot::save(s),
+    }
+    Task::none()
+}
+
+fn subscription(a: &Ask) -> Subscription<Msg> {
+    let keys = iced::event::listen_with(|e, _, _| match e {
+        iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) if modifiers.control() => {
+            match key.as_ref() {
+                keyboard::Key::Character("t") => Some(Msg::New),
+                keyboard::Key::Character("w") => Some(Msg::CloseActive),
+                keyboard::Key::Named(keyboard::key::Named::Tab) => Some(Msg::Next),
+                _ => None,
+            }
+        }
+        _ => None,
+    });
+    let mut subs = vec![Subscription::run(bus_stream), keys];
+    if a.animating() {
+        subs.push(window::frames().map(Msg::Frame));
+    }
+    Subscription::batch(subs)
+}
+
+// --- drawing ---
+
+fn view(a: &Ask) -> El<'_, Msg> {
+    let p = a.mode.palette();
+    let t = &a.tabs[a.active];
+    let main = column![conversation(t, p), notice_and_composer(a, p)]
+        .spacing(16)
+        .padding(Padding { top: 24.0, right: 32.0, bottom: 16.0, left: 32.0 })
+        .width(Length::Fill);
+    let body = row![main, kit::vrule(p.line_strong), sidebar(t, p)].height(Length::Fill);
+    container(column![tab_bar(a, p), kit::rule(p.line_strong), body])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(p.panel)),
+            border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn tab_bar<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
+    let mut r = row![].height(36).align_y(Alignment::Center);
+    for (i, t) in a.tabs.iter().enumerate() {
+        let on = i == a.active;
+        let v = t.born.value;
+        let name = if t.title.is_empty() { "NEW CHAT".to_string() } else { short_title(&t.title) };
+        let fg = fade(if on { p.text } else { p.muted }, v);
+        let face = button(
+            container(
+                row![
+                    kit::led(fade(t.led(p), v), 6.0),
+                    text(format!("{:02} {name}", i + 1)).font(LABEL).size(11.5).color(fg),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .center_y(Length::Fill),
+        )
+        .padding(Padding { top: 0.0, right: 6.0, bottom: 0.0, left: 16.0 })
+        .height(Length::Fill)
+        .style(|_, _| button::Style::default())
+        .on_press(Msg::Select(i));
+        let close = button(container(text("×").font(LABEL).size(11.5).color(p.dim)).center_y(Length::Fill))
+            .padding(Padding { top: 0.0, right: 16.0, bottom: 0.0, left: 6.0 })
+            .height(Length::Fill)
+            .style(move |_, s| button::Style {
+                text_color: if matches!(s, button::Status::Hovered) { p.signal } else { p.dim },
+                ..Default::default()
+            })
+            .on_press(Msg::Close(i));
+        let cell = container(row![face, close].align_y(Alignment::Center)).height(Length::Fill).style(move |_| {
+            container::Style {
+                background: Some(Background::Color(if on { p.panel } else { Color::TRANSPARENT })),
+                ..Default::default()
+            }
+        });
+        r = r.push(cell).push(kit::vrule(p.line_strong));
+    }
+    let plus = button(container(text("+").font(LABEL).size(13).color(p.text)).center(Length::Fill))
+        .width(40)
+        .height(Length::Fill)
+        .style(move |_, s| button::Style {
+            background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
+            text_color: p.text,
+            ..Default::default()
+        })
+        .on_press(Msg::New);
+    let hint = container(kit::mono("CTRL T NEW · CTRL W CLOSE · /CLEAR", 11.5, p.dim))
+        .padding(Padding::from([0, 14]))
+        .center_y(Length::Fill)
+        .align_right(Length::Fill);
+    container(r.push(plus).push(kit::vrule(p.line_strong)).push(hint))
+        .height(36)
+        .style(move |_| container::Style { background: Some(Background::Color(p.inset)), ..Default::default() })
+        .into()
+}
+
+fn state_label(s: Status) -> &'static str {
+    match s {
+        Status::Waiting => "WAIT",
+        Status::Running => "RUN",
+        Status::Ok => "OK",
+        Status::Fail => "FAIL",
+    }
+}
+
+fn conversation<'a>(t: &'a Tab, p: &'static Palette) -> El<'a, Msg> {
+    let mut col = column![].spacing(16).width(Length::Fill);
+    if t.items.is_empty() && !t.running {
+        col = col.push(kit::label("Say what you want done. Trip shows each step and asks before anything risky.", p));
+    }
+    // "TRIP" labels the first thing after a request; later pieces line up under it.
+    let mut after_you = false;
+    let mut i = 0;
+    while i < t.items.len() {
+        let item = &t.items[i];
+        let v = item.born.value;
+        let shift = ((1.0 - v) * 14.0).max(0.0);
+        match &item.kind {
+            Kind::You(s) => {
+                let body = container(text(s.as_str()).font(UI).size(16).line_height(1.5).color(fade(p.text, v)))
+                    .max_width(760);
+                col = col.push(who("YOU", p.signal, body.into(), shift, v));
+                after_you = true;
+            }
+            Kind::Text(s) => {
+                let body = container(text(s.as_str()).font(UI).size(16).line_height(1.5).color(fade(p.text, v)))
+                    .max_width(760);
+                col = col.push(who(if after_you { "TRIP" } else { "" }, p.spark, body.into(), shift, v));
+                after_you = false;
+            }
+            Kind::Note(s) => {
+                col = col.push(who("", p.spark, kit::mono(s, 11.5, fade(p.muted, v)), shift, v));
+            }
+            Kind::Error(s) => {
+                col = col.push(who("", p.spark, kit::mono(s, 12.0, fade(p.signal, v)), shift, v));
+            }
+            Kind::Tool(_) => {
+                // A run of steps is one bordered table.
+                let start = i;
+                while i + 1 < t.items.len() && matches!(t.items[i + 1].kind, Kind::Tool(_)) {
+                    i += 1;
+                }
+                let mut table = column![];
+                let mut n = 0;
+                for (j, it) in t.items.iter().enumerate().take(i + 1).skip(start) {
+                    if let Kind::Tool(tool) = &it.kind {
+                        n += 1;
+                        table = table.push(step_row(j, n, tool, it.born.value, p));
+                    }
+                }
+                let table = container(table).max_width(860).style(move |_| container::Style {
+                    border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
+                    ..Default::default()
+                });
+                col = col.push(who(if after_you { "TRIP" } else { "" }, p.spark, table.into(), shift, v));
+                after_you = false;
+            }
+        }
+        i += 1;
+    }
+    if let Some(req) = &t.pending {
+        col = col.push(ok_box(req, p));
+    } else if t.running {
+        let w = format!("{}…", t.waiting);
+        col = col.push(who("", p.spark, kit::mono(w.to_uppercase(), 11.0, p.muted), 0.0, 1.0));
+    }
+    scrollable(col).anchor_bottom().height(Length::Fill).width(Length::Fill).into()
+}
+
+fn who<'a>(name: &'static str, c: Color, body: El<'a, Msg>, shift: f32, v: f32) -> El<'a, Msg> {
+    let tag = container(text(name).font(LABEL).size(11).color(fade(c, v)))
+        .width(40)
+        .padding(Padding { top: 3.0, ..Padding::ZERO });
+    row![tag, body].spacing(14).padding(Padding { left: shift, ..Padding::ZERO }).into()
+}
+
+fn step_row<'a>(index: usize, n: usize, t: &'a ToolRow, v: f32, p: &'static Palette) -> El<'a, Msg> {
+    let c = fade(if t.status == Status::Ok { p.spark } else { p.signal }, v);
+    let detail = if t.expanded { t.full.as_str() } else { t.detail.as_str() };
+    let wrap = if t.expanded { text::Wrapping::Word } else { text::Wrapping::None };
+    let head = row![
+        text(format!("{n:02}")).font(LABEL).size(11.5).color(fade(p.dim, v)).width(34),
+        text(t.label.to_uppercase()).font(LABEL).size(11.5).color(c).width(100),
+        container(text(detail).font(LABEL).size(11.5).color(fade(p.text, v * 0.85)).wrapping(wrap))
+            .width(Length::Fill)
+            .clip(true),
+        text(state_label(t.status)).font(LABEL).size(11.5).color(c).width(60).align_x(Alignment::End),
+    ]
+    .align_y(Alignment::Center);
+    let line = container(head).padding(Padding { top: 10.0, right: 10.0, bottom: 10.0, left: 10.0 });
+    let mut col = column![
+        button(line)
+            .padding(0)
+            .width(Length::Fill)
+            .style(move |_, s| button::Style {
+                background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
+                ..Default::default()
+            })
+            .on_press(Msg::Toggle(index))
+    ];
+    if t.expanded && !t.output.trim().is_empty() {
+        let lines: Vec<&str> = t.output.lines().collect();
+        let tail = lines[lines.len().saturating_sub(OUTPUT_LINES)..].join("\n");
+        col = col.push(container(kit::mono(tail, 11.0, p.muted)).padding(Padding {
+            top: 4.0,
+            right: 10.0,
+            bottom: 10.0,
+            left: 144.0,
+        }));
+    }
+    column![col, kit::rule(p.line)].into()
+}
+
+fn ok_box<'a>(req: &'a Confirm, p: &'static Palette) -> El<'a, Msg> {
+    let mut words = column![
+        kit::label_c("Needs your ok", p.signal),
+        text(req.title.as_str()).font(UI).size(14).line_height(1.5).color(p.text),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+    for (k, v) in &req.lines {
+        words = words.push(row![kit::mono(k.to_uppercase(), 11.0, p.muted), kit::mono(v, 11.5, p.text)].spacing(10));
+    }
+    let keys = row![
+        kit::key("Allow", Key::Solid, Some(Msg::Decide(Decision::Allow)), p),
+        kit::key("Allow always", Key::Ghost, Some(Msg::Decide(Decision::AllowAlways)), p),
+        kit::key("Skip", Key::Ghost, Some(Msg::Decide(Decision::Deny)), p),
+    ]
+    .spacing(8);
+    let boxed = container(row![words, keys].spacing(16).align_y(Alignment::Center))
+        .padding(Padding::from([14, 16]))
+        .max_width(806)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(mix(p.panel, p.signal, 0.06))),
+            border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
+            ..Default::default()
+        });
+    row![Space::new().width(54), boxed].into()
+}
+
+fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
+    let t = &a.tabs[a.active];
+    let mut col = column![].spacing(12);
+    if !a.has_model {
+        let words = text("Download one or connect a cloud to start asking.").font(UI).size(13).color(p.muted);
+        col = col.push(
+            container(
+                row![
+                    kit::label_c("No model yet", p.signal),
+                    container(words).width(Length::Fill),
+                    kit::key("Set up AI", Key::Signal, Some(Msg::ModelSettings), p),
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center),
+            )
+            .padding(Padding::from([8, 12]))
+            .style(move |_| container::Style {
+                border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
+                ..Default::default()
+            }),
+        );
+    }
+    let hover = move |s: button::Status| matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised));
+    let prompt = container(kit::mono(">", 12.0, p.spark)).padding(Padding::from([0, 14])).center_y(Length::Fill);
+    let hint = if t.items.is_empty() { "Ask anything, or / for commands" } else { "Reply, or / for commands" };
+    let input = text_input(hint, &t.draft)
+        .id(COMPOSER)
+        .on_input(Msg::Draft)
+        .on_submit(Msg::Send)
+        .size(15)
+        .padding(Padding::from([0, 14]))
+        .width(Length::Fill)
+        .style(move |_, _| text_input::Style {
+            background: Background::Color(Color::TRANSPARENT),
+            border: Border::default(),
+            icon: p.muted,
+            placeholder: p.dim,
+            value: p.text,
+            selection: Color { a: 0.35, ..p.signal },
+        });
+    let label = if a.has_model {
+        format!("{} · {}", a.model.0, if a.model.1 { "local" } else { "cloud" }).to_uppercase()
+    } else {
+        "NO MODEL".into()
+    };
+    let model = button(container(kit::mono(label, 11.0, p.muted)).center_y(Length::Fill))
+        .padding(Padding::from([0, 14]))
+        .height(Length::Fill)
+        .style(move |_, s| button::Style { background: hover(s), ..Default::default() })
+        .on_press(Msg::ModelSettings);
+    let icon = svg(svg::Handle::from_memory(MIC.as_bytes()))
+        .width(16)
+        .height(16)
+        .style(move |_, _| svg::Style { color: Some(p.text) });
+    let mic = button(container(icon).center(Length::Fill))
+        .width(52)
+        .height(Length::Fill)
+        .padding(0)
+        .style(move |_, s| button::Style { background: hover(s), ..Default::default() })
+        .on_press(Msg::Dictate);
+    let (glyph, msg) = if t.running { ("■", Msg::Stop) } else { ("↑", Msg::Send) };
+    let send = button(container(text(glyph).font(LABEL_BOLD).size(18)).center(Length::Fill))
+        .width(52)
+        .height(Length::Fill)
+        .style(move |_, s| button::Style {
+            background: Some(Background::Color(if matches!(s, button::Status::Hovered) { p.text } else { p.signal })),
+            text_color: p.on_signal,
+            ..Default::default()
+        })
+        .on_press(msg);
+    let composer = container(
+        row![
+            prompt,
+            kit::vrule(p.line_strong),
+            input,
+            kit::vrule(p.line_strong),
+            model,
+            kit::vrule(p.line_strong),
+            mic,
+            send,
+        ]
+        .align_y(Alignment::Center),
+    )
+    .height(52)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(p.inset)),
+        border: Border { color: p.text, width: 1.0, radius: 0.0.into() },
+        ..Default::default()
+    });
+    col.push(composer).into()
+}
+
+fn sidebar<'a>(t: &'a Tab, p: &'static Palette) -> El<'a, Msg> {
+    let head = |s: String| {
+        column![
+            container(kit::label(s, p)).padding(Padding::from([12, 16])).width(Length::Fill),
+            kit::rule(p.line_strong)
+        ]
+    };
+    let settled = t.plan.iter().filter(|s| s.settled()).count();
+    let mut plan = column![head(format!("Plan · {settled} / {}", t.plan.len()))];
+    let current = t.plan.iter().position(|s| !s.settled());
+    for (i, s) in t.plan.iter().enumerate() {
+        let (c, fill, mark) = if s.done {
+            (p.spark, p.spark, "")
+        } else if s.blocked.is_some() {
+            (p.signal, Color { a: 0.25, ..p.signal }, "×")
+        } else if Some(i) == current {
+            (p.signal, Color::TRANSPARENT, "")
+        } else {
+            (p.dim, Color::TRANSPARENT, "")
+        };
+        let glyph = text(mark).font(LABEL_BOLD).size(9).color(p.signal).align_x(Alignment::Center);
+        let boxed = container(glyph).width(12).height(12).style(move |_| container::Style {
+            background: Some(Background::Color(fill)),
+            border: Border { color: c, width: 1.0, radius: 0.0.into() },
+            ..Default::default()
+        });
+        let line = row![
+            container(boxed).padding(Padding { top: 2.0, ..Padding::ZERO }),
+            text(s.text.as_str()).font(LABEL).size(11.5).color(c),
+        ]
+        .spacing(10)
+        .padding(Padding::from([10, 16]));
+        plan = plan.push(column![line, kit::rule(p.line)]);
+    }
+    let (lit, pct) = memory(&t.usage);
+    let caption = if t.usage.context == 0 {
+        "NOTHING READ YET".to_string()
+    } else {
+        format!("{pct}% OF {}K · SUMMARISES AT {SUMMARISES_AT}%", t.usage.context / 1024)
+    };
+    let memory_box = column![
+        head("Memory".into()),
+        column![kit::cells(MEMORY_CELLS, lit, p.text, p), kit::mono(caption, 11.5, p.muted)]
+            .spacing(8)
+            .padding(Padding::from([12, 16])),
+    ];
+    container(column![plan, Space::new().height(18), memory_box]).width(300).height(Length::Fill).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn step(label: &str) -> Ev {
+        Ev::Step { label: label.into(), detail: "d".into(), full: String::new() }
+    }
+
+    #[test]
+    fn titles_are_short_and_upper() {
+        assert_eq!(short_title("fix  wi-fi"), "FIX WI-FI");
+        assert!(short_title("install bitwarden and chrome please").ends_with('…'));
+    }
+
+    #[test]
+    fn memory_follows_the_context() {
+        let u = Usage { prompt: 5570, context: 16384, ..Default::default() };
+        assert_eq!(memory(&u), (7, 34));
+        assert_eq!(memory(&Usage::default()), (0, 0));
+    }
+
+    #[test]
+    fn steps_fill_in_as_events_arrive() {
+        let mut t = Tab::new(1);
+        t.apply(step("exec"));
+        t.apply(Ev::Output("hello".into()));
+        t.apply(Ev::StepDone(true));
+        let Kind::Tool(row) = &t.items[0].kind else { panic!() };
+        assert_eq!((row.status, row.output.as_str()), (Status::Ok, "hello\n"));
+        // The plan and done calls live in the sidebar.
+        t.apply(step("plan"));
+        assert_eq!(t.items.len(), 1);
+    }
+
+    #[test]
+    fn a_confirmed_call_reuses_its_waiting_row() {
+        let mut t = Tab::new(1);
+        let req = Confirm { kind: "installs", title: "x".into(), lines: vec![] };
+        t.apply(Ev::Confirm { label: "pkg.add".into(), detail: "vlc".into(), req });
+        assert!(t.pending.is_some());
+        t.apply(step("pkg.add"));
+        assert_eq!(t.items.len(), 1);
+        let Kind::Tool(row) = &t.items[0].kind else { panic!() };
+        assert_eq!(row.status, Status::Running);
+    }
+
+    #[test]
+    fn closing_the_last_tab_leaves_a_fresh_one() {
+        let mut a = Ask {
+            mode: Mode::Dark,
+            tabs: vec![Tab::new(1)],
+            active: 0,
+            next_id: 1,
+            model: (String::new(), true),
+            has_model: true,
+        };
+        a.close(0);
+        assert_eq!(a.tabs.len(), 1);
+        assert_ne!(a.tabs[0].id, 1);
+    }
+}
