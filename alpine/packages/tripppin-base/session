@@ -46,6 +46,28 @@ settle
 wait_for real_kms 40 || wait_for any_card 20
 settle
 
+# The desktop (Hyprland and the Tripppin shell) unless the person chose the classic text
+# screen, or this machine can't run it: three quick failures in a row fall back for this boot.
+desktop() {
+    [ "$(cat "$HOME/.config/tripppin/session" 2>/dev/null)" != classic ] || return 1
+    command -v Hyprland >/dev/null && command -v tripppin-desktop >/dev/null || return 1
+    mkdir -p "$HOME/.config/tripppin"
+    [ -f "$HOME/.config/tripppin/hyprland.conf" ] || : >"$HOME/.config/tripppin/hyprland.conf"
+    tries=0
+    while [ "$tries" -lt 3 ]; do
+        start=$(date +%s)
+        XDG_CURRENT_DESKTOP=Hyprland dbus-run-session Hyprland -c /etc/tripppin/hyprland.conf \
+            >"$XDG_RUNTIME_DIR/hyprland.log" 2>&1
+        [ $? -eq 0 ] && exit 0
+        if [ $(( $(date +%s) - start )) -gt 30 ]; then tries=0; else tries=$((tries + 1)); fi
+        settle
+        wait_for any_card 20
+    done
+    echo "tripppin: the desktop wouldn't start here; using the classic screen. Log: $XDG_RUNTIME_DIR/hyprland.log"
+    return 1
+}
+desktop
+
 cfg=/etc/tripppin/sway.conf
 [ -f "$HOME/.config/tripppin/sway.conf" ] && cfg="$HOME/.config/tripppin/sway.conf"
 # Vulkan renderer on real GPUs; if the compositor dies, the next try uses pixman.
