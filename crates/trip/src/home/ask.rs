@@ -198,6 +198,10 @@ impl App {
         if text.is_empty() || self.ask.running {
             return;
         }
+        if let Some(cmd) = text.strip_prefix('/') {
+            self.command(cmd);
+            return;
+        }
         // Nothing could answer: don't send a request that will only fail. Keep what was typed.
         if !crate::models::has_model() {
             let keep = super::input::Input::new(text);

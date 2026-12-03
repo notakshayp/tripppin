@@ -53,6 +53,9 @@ pub enum Msg {
     Provider(Result<models::Checked, String>),
     Wifi(Vec<Network>, Option<bool>, Option<String>),
     Update(String),
+    Toast(String),
+    /// A browser finished installing: open this link in it.
+    Browser(Result<String, String>),
     Pkgs(u64, Vec<Pkg>),
     PkgJob(packages::Job, bool, String),
     Widget(String, String, String),
@@ -104,6 +107,8 @@ pub struct App {
     pub pill: Option<Pill>,
     pub levels: VecDeque<f32>,
     pub toast: Option<(String, Instant)>,
+    /// A link waiting for a browser to be installed.
+    pub browser_offer: Option<String>,
     pub focused: Arc<AtomicBool>,
     pub boot: Option<Instant>,
     pub size: (u16, u16),
@@ -155,6 +160,7 @@ impl App {
             pill: None,
             levels: VecDeque::new(),
             toast: None,
+            browser_offer: None,
             focused: Arc::new(AtomicBool::new(true)),
             boot: None,
             size,
@@ -217,6 +223,82 @@ impl App {
         self.dirty = true;
     }
 
+    /// A `/command` typed in an ask bar.
+    pub fn command(&mut self, cmd: &str) {
+        match cmd.split_whitespace().next().unwrap_or("") {
+            "terminal" | "term" | "shell" => self.open_terminal(),
+            "setup" | "models" | "model" => self.go(View::Models),
+            "settings" | "wifi" => self.go(View::Settings),
+            "files" => self.go(View::Files),
+            "packages" | "apps" => self.go(View::Packages),
+            "home" => self.go(View::Home),
+            "new" | "chat" => self.ask_new_chat(),
+            "install" if self.live => self.go(View::Install),
+            "help" | "" => self.toast(COMMANDS),
+            other => self.toast(&format!("no /{other} here. {COMMANDS}")),
+        }
+    }
+
+    /// A plain shell, full screen. `exit` (or Super+Esc) comes back here.
+    pub fn open_terminal(&mut self) {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            self.toast("for a terminal here, press Ctrl+Alt+F2 and log in; Ctrl+Alt+F1 comes back");
+            return;
+        }
+        let spawned = std::process::Command::new("foot")
+            .args(["-c", "/etc/tripppin/foot.ini"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(_) => self.toast("terminal opened. type exit (or press Super+Esc) to come back"),
+            Err(e) => self.toast(&format!("couldn't open a terminal: {e}")),
+        }
+    }
+
+    /// Opens `url` in the installed browser. With none yet, offers to install one.
+    pub fn open_link(&mut self, url: &str) {
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            self.copy_link(url);
+            return;
+        }
+        let Some(browser) = browser() else {
+            self.browser_offer = Some(url.to_string());
+            self.toast("no browser yet: click [ install firefox ] below, or /packages for another");
+            return;
+        };
+        let spawned = std::process::Command::new(&browser)
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        match spawned {
+            Ok(_) => self.toast("opened in the browser. Super+Esc comes back here"),
+            Err(e) => self.toast(&format!("couldn't open {browser}: {e}")),
+        }
+    }
+
+    /// Installs Firefox, then opens `url` in it.
+    pub fn install_browser(&mut self, url: String) {
+        self.browser_offer = None;
+        self.toast("installing firefox (about 70 MB)…");
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let out = crate::quiet::run(
+                crate::quiet::command("doas").args(["-n", "apk", "add", "firefox"]),
+                Duration::from_secs(900),
+            );
+            let r = match out {
+                Ok(o) if o.status.success() => Ok(url),
+                Ok(o) => Err(String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("apk failed").to_string()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Msg::Browser(r));
+        });
+    }
+
     pub fn mic(&mut self) {
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe)
@@ -240,6 +322,9 @@ impl App {
             Act::AddPane => self.home.add_open = !self.home.add_open,
             Act::PickPane(i) => self.add_pane(i),
             Act::Mic => self.mic(),
+            Act::Terminal => self.open_terminal(),
+            Act::Open(u) => self.open_link(&u),
+            Act::InstallBrowser(u) => self.install_browser(u),
             Act::Send => {
                 if self.view == View::Home {
                     self.home_send();
@@ -613,6 +698,9 @@ impl App {
             Msg::Bench(r) => self.bench_done(r),
             Msg::Provider(r) => self.provider_done(r),
             Msg::Wifi(n, on, cur) => self.wifi_done(n, on, cur),
+            Msg::Toast(t) => self.toast(&t),
+            Msg::Browser(Ok(url)) => self.open_link(&url),
+            Msg::Browser(Err(e)) => self.toast(&format!("couldn't install a browser: {e}")),
             Msg::Update(t) => {
                 self.settings.updating = false;
                 self.settings.message = t;
@@ -897,6 +985,12 @@ impl App {
         x += p.text(x, y, self.view.name(), on(MUTED, BAR)) + 2;
         if self.live && self.view != View::Install {
             x += p.link(x, y, "[ install ]", Act::View(View::Install), on(AMBER, BAR)) + 2;
+        }
+        if self.view != View::Install {
+            x += p.link(x, y, "[ terminal ]", Act::Terminal, on(TEXT, BAR)) + 2;
+        }
+        if let Some(u) = self.browser_offer.clone() {
+            x += p.link(x, y, "[ install firefox ]", Act::InstallBrowser(u), on(AMBER, BAR)) + 2;
         }
         if CONSOLE.load(Ordering::Relaxed) {
             x += p.text(x, y, "keyboard only here, the mouse works in the full-screen session", on(MUTED, BAR)) + 2;
@@ -1240,6 +1334,32 @@ pub fn run(skip_boot: bool) -> Result<()> {
 }
 
 /// The last panic's message and place, for the in-TUI error line.
+/// The first web browser installed, if any.
+fn browser() -> Option<String> {
+    if let Ok(b) = std::env::var("BROWSER")
+        && !b.is_empty()
+    {
+        return Some(b);
+    }
+    [
+        "firefox",
+        "firefox-esr",
+        "chromium",
+        "chromium-browser",
+        "google-chrome",
+        "brave",
+        "librewolf",
+        "falkon",
+        "epiphany",
+    ]
+    .iter()
+    .map(|b| format!("/usr/bin/{b}"))
+    .find(|p| std::path::Path::new(p).exists())
+}
+
+/// What `/help` says.
+const COMMANDS: &str = "commands: /terminal /models /settings /files /packages /new /home";
+
 static LAST_PANIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// Set while the main loop runs a step it can recover from (see `guarded`).
 static GUARDED: AtomicBool = AtomicBool::new(false);

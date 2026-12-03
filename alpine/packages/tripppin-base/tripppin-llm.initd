@@ -28,6 +28,8 @@ start() {
 stop() {
 	ebegin "Stopping $RC_SVCNAME"
 	start-stop-daemon --stop --pidfile "$pidfile" --retry TERM/15/KILL/5 >/dev/null 2>&1
+	# trip keeps llama-server as a child when it tries the GPU first; stop that too.
+	pkill -x llama-server >/dev/null 2>&1
 	rm -f "$pidfile"
 	eend 0
 }

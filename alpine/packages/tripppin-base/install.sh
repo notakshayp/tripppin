@@ -154,8 +154,7 @@ fi
 cat > /mnt/etc/apk/repositories <<'REPOS'
 https://dl-cdn.alpinelinux.org/alpine/v3.24/main
 https://dl-cdn.alpinelinux.org/alpine/v3.24/community
-# Tripppin repository (trip update runs apk upgrade against this):
-#https://pkgs.trippp.in/v3.24/tripppin
+https://pub-052857967eb340c9b21102c25d478f53.r2.dev/repo/v3.24/tripppin
 REPOS
 prog 86
 

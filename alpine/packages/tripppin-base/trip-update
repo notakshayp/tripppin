@@ -1,0 +1,21 @@
+#!/bin/sh
+# Updates Tripppin from the internet: our packages and Alpine's. Safe to run any time.
+# The first time, it also points this computer at the Tripppin repository and trusts its key.
+#   doas trip-update        or, on a computer that doesn't have it yet:
+#   wget -qO- https://trippp.in/update | doas sh
+set -eu
+repo=https://pub-052857967eb340c9b21102c25d478f53.r2.dev/repo
+[ "$(id -u)" = 0 ] || { echo "run it as root: doas trip-update"; exit 1; }
+echo "tripppin: fetching the repository key"
+wget -qO /etc/apk/keys/tripppin.rsa.pub.new "$repo/tripppin.rsa.pub"
+mv /etc/apk/keys/tripppin.rsa.pub.new /etc/apk/keys/tripppin.rsa.pub
+if ! grep -qx "$repo/v3.24/tripppin" /etc/apk/repositories; then
+	sed -i '\|pkgs.trippp.in|d' /etc/apk/repositories
+	echo "$repo/v3.24/tripppin" >> /etc/apk/repositories
+fi
+echo "tripppin: updating"
+apk update
+apk upgrade -a
+# The model service picks up a new version when it restarts.
+rc-service tripppin-llm restart >/dev/null 2>&1 || true
+echo "tripppin: up to date. restart the computer to use everything new."

@@ -106,6 +106,9 @@ pub enum Act {
     PickPane(usize),
     Title(Pane),
     Mic,
+    Terminal,
+    Open(String),
+    InstallBrowser(String),
     Send,
     FocusInput,
     // Ask

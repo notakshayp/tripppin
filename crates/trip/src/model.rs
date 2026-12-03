@@ -351,8 +351,14 @@ fn sha256_file(path: &Path) -> Result<String> {
 /// How to run `tier` on this machine: placement, context and caches sized from its memory
 /// and GPU and from the model file's own shape (see `hwdetect::serving`).
 pub fn serve_plan(tier: &Tier, model_path: &Path) -> ServePlan {
+    plan_for(tier, model_path, true)
+}
+
+/// `serve_plan`, or with `gpu` false the plan for the processor alone.
+fn plan_for(tier: &Tier, model_path: &Path, gpu: bool) -> ServePlan {
     let (memory, accel) = match hwdetect::detect() {
-        Ok(hw) => (hw.memory_bytes, Accel::from_hardware(&hw, hwdetect::igpu_pool_bytes())),
+        Ok(hw) if gpu => (hw.memory_bytes, Accel::from_hardware(&hw, hwdetect::igpu_pool_bytes())),
+        Ok(hw) => (hw.memory_bytes, Accel::None),
         // Off Linux (tests, a Mac): assume a 16 GB machine without a GPU.
         Err(_) => (16 << 30, Accel::None),
     };
@@ -437,10 +443,23 @@ pub fn serve() -> Result<()> {
     let tier = active_tier(&catalog, &dir).context("no model is installed yet. Run: trip model pull")?;
     let path = dir.join(&tier.file);
     let plan = serve_plan(tier, &path);
-    let args = server_args(&path, &plan);
     let bin = std::env::var("TRIPPPIN_LLAMA_SERVER").unwrap_or_else(|_| LLAMA_SERVER.to_string());
     eprintln!("starting {} with {}: {}", bin, tier.model, plan.why);
-    exec(&bin, &args)
+    if matches!(plan.placement, Placement::Cpu) {
+        return exec(&bin, &server_args(&path, &plan));
+    }
+    // A GPU driver that can't run it (missing Vulkan, an old card) must not leave the person
+    // without a model: when the GPU run fails, run on the processor instead.
+    let status = std::process::Command::new(&bin)
+        .args(server_args(&path, &plan))
+        .status()
+        .with_context(|| format!("starting {bin}"))?;
+    if status.success() {
+        return Ok(());
+    }
+    let cpu = plan_for(tier, &path, false);
+    eprintln!("the GPU run stopped ({status}); starting on the processor instead: {}", cpu.why);
+    exec(&bin, &server_args(&path, &cpu))
 }
 
 #[cfg(unix)]
@@ -632,14 +651,72 @@ impl Reply {
     }
 }
 
-/// Explains why the model can't be reached, and what to do about it.
-fn unavailable() -> anyhow::Error {
+const SERVICE_LOG: &str = "/var/log/tripppin-llm.log";
+const SERVICE_PID: &str = "/run/tripppin-llm.pid";
+
+/// The local model isn't answering: start its service and wait until it answers (a big model
+/// takes a while to load). When it can't start, says why, from the service's log.
+fn start_local(cancel: &AtomicBool) -> Result<()> {
     let installed = Catalog::builtin().ok().is_some_and(|c| active_tier(&c, &models_dir()).is_some());
-    if installed {
-        anyhow::anyhow!("the model service isn't running yet. type /setup to start it.")
-    } else {
-        anyhow::anyhow!("no model is downloaded yet. type /setup to download the right one for this machine.")
+    if !installed {
+        bail!("no model is downloaded yet. open models (bottom bar) to download one, or connect a cloud.");
     }
+    crate::quiet::log("the local model isn't answering; starting its service");
+    crate::models::restart_service().context("couldn't start the model")?;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(300) {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        if health() == Some(200) {
+            return Ok(());
+        }
+        // The service runs while its pid is alive; once it's gone, waiting won't help.
+        if started.elapsed() > Duration::from_secs(5) && !service_alive() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    bail!("the model couldn't start. {}", log_tail(SERVICE_LOG, 3))
+}
+
+/// Waits for the local server to finish loading its model.
+fn wait_loaded(cancel: &AtomicBool) -> Result<()> {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(300) {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        match health() {
+            Some(200) => return Ok(()),
+            None if !service_alive() => bail!("the model stopped while loading. {}", log_tail(SERVICE_LOG, 3)),
+            _ => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+    bail!("the model is taking too long to load. {}", log_tail(SERVICE_LOG, 3))
+}
+
+/// The local server's `/health` status, or `None` when nothing listens.
+fn health() -> Option<u16> {
+    let url = format!("http://127.0.0.1:{PORT}/health");
+    let req = http().get(&url).config().timeout_global(Some(Duration::from_secs(2))).http_status_as_error(false);
+    req.build().call().ok().map(|r| r.status().as_u16())
+}
+
+fn service_alive() -> bool {
+    let pid = fs::read_to_string(SERVICE_PID).unwrap_or_default();
+    let pid = pid.trim();
+    !pid.is_empty() && Path::new("/proc").join(pid).exists()
+}
+
+/// The last `n` lines of a log, joined, for an error message.
+fn log_tail(path: &str, n: usize) -> String {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if lines.is_empty() {
+        return format!("(nothing in {path})");
+    }
+    format!("from {path}: {}", lines[lines.len().saturating_sub(n)..].join(" / "))
 }
 
 /// The most tokens one reply may take; the agent keeps this much of the context free.
@@ -692,14 +769,27 @@ pub fn stream(
         }
         None => format!("http://127.0.0.1:{PORT}/v1/chat/completions"),
     };
-    let start = Instant::now();
-    let mut request = http().post(&url).config().http_status_as_error(false).build();
-    if let Some(e) = remote.as_ref().filter(|e| !e.key.is_empty()) {
-        request = request.header("Authorization", &format!("Bearer {}", e.key));
+    let send = || {
+        let mut request = http().post(&url).config().http_status_as_error(false).build();
+        if let Some(e) = remote.as_ref().filter(|e| !e.key.is_empty()) {
+            request = request.header("Authorization", &format!("Bearer {}", e.key));
+        }
+        request.header("Content-Type", "application/json").send(body.to_string())
+    };
+    let mut start = Instant::now();
+    let mut sent = send();
+    if remote.is_none() && matches!(sent, Err(ureq::Error::Io(_)) | Err(ureq::Error::ConnectionFailed)) {
+        start_local(cancel)?;
+        start = Instant::now();
+        sent = send();
+    } else if remote.is_none() && sent.as_ref().is_ok_and(|r| r.status().as_u16() == 503) {
+        // Still loading (just started, or waking from idle): wait for it instead of failing.
+        wait_loaded(cancel)?;
+        start = Instant::now();
+        sent = send();
     }
-    let mut resp = match request.header("Content-Type", "application/json").send(body.to_string()) {
+    let mut resp = match sent {
         Ok(r) => r,
-        Err(ureq::Error::Io(_)) | Err(ureq::Error::ConnectionFailed) if remote.is_none() => return Err(unavailable()),
         Err(e) => return Err(e).context("couldn't reach the model"),
     };
     match resp.status().as_u16() {

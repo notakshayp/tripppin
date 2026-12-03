@@ -202,3 +202,10 @@ Owner decision: Tripppin becomes a minimal Alpine Linux distribution with no des
 - [x] `trip home` on the Linux console: no mouse/focus/paste modes, half-block logo, ASCII glyphs, one-line hint; a failed draw no longer ends the program
 - [x] Pointer: Adwaita cursor theme (`seat * xcursor_theme`, `XCURSOR_*`), libinput
 - [ ] Verify on a real laptop (amdgpu/i915/xe handoff, touchpad, Vulkan offload of the model)
+
+## Works without commands (branch `real-hw`)
+
+- A finished model download becomes the model in use and starts; chat starts the model itself when it isn't running, waits while it loads, and shows the service log's reason when it can't. A GPU run that fails falls back to the processor.
+- `[ terminal ]` on the bottom bar, and `/terminal`, `/models`, `/settings`, `/files`, `/packages`, `/new`, `/help` in any ask bar.
+- Links (cloud key pages) open in the installed browser; with none, one click installs Firefox and opens it.
+- Updates from the internet: CI signs packages with a fixed key (`alpine/keys/tripppin.rsa.pub`, secret `ABUILD_PRIVKEY`), numbers them by run, and publishes the repository to R2 (`/repo/v3.24/tripppin/<arch>`). `doas trip-update` (or Settings → update) upgrades everything; a computer installed before this runs `wget -qO- https://trippp.in/update | doas sh` once.
