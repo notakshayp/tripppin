@@ -447,25 +447,16 @@ pub fn serve() -> Result<()> {
     let dir = models_dir();
     let tier = active_tier(&catalog, &dir).context("no model is installed yet. Run: trip model pull")?;
     let path = dir.join(&tier.file);
-    let plan = serve_plan(tier, &path);
+    // A GPU that couldn't run a model before (the service notes it) runs it on the processor.
+    let plan = plan_for(tier, &path, !dir.join(GPU_FAILED).exists());
     let bin = std::env::var("TRIPPPIN_LLAMA_SERVER").unwrap_or_else(|_| LLAMA_SERVER.to_string());
     eprintln!("starting {} with {}: {}", bin, tier.model, plan.why);
-    if matches!(plan.placement, Placement::Cpu) {
-        return exec(&bin, &server_args(&path, &plan));
-    }
-    // A GPU driver that can't run it (missing Vulkan, an old card) must not leave the person
-    // without a model: when the GPU run fails, run on the processor instead.
-    let status = std::process::Command::new(&bin)
-        .args(server_args(&path, &plan))
-        .status()
-        .with_context(|| format!("starting {bin}"))?;
-    if status.success() {
-        return Ok(());
-    }
-    let cpu = plan_for(tier, &path, false);
-    eprintln!("the GPU run stopped ({status}); starting on the processor instead: {}", cpu.why);
-    exec(&bin, &server_args(&path, &cpu))
+    // Replaced by the server itself, so the service watches (and stops) the real process.
+    exec(&bin, &server_args(&path, &plan))
 }
+
+/// In the models folder when the GPU run failed: `tripppin-llm` writes it, `serve` reads it.
+pub const GPU_FAILED: &str = ".gpu-failed";
 
 #[cfg(unix)]
 fn exec(bin: &str, args: &[String]) -> Result<()> {
