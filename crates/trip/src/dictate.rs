@@ -386,8 +386,13 @@ fn record(sink: &mut dyn Sink) -> anyhow::Result<Vec<i16>> {
         }
     }
     let _ = child.kill();
-    let _ = child.wait();
+    let status = child.wait();
     let _ = std::fs::remove_file(control_file("stop"));
+    // Not one chunk: the recorder had no microphone to read (it stops straight away).
+    if samples.is_empty() {
+        let how = status.map(|s| s.to_string()).unwrap_or_default();
+        anyhow::bail!("no sound came in: is a microphone connected and switched on? (the recorder {how})");
+    }
     Ok(samples)
 }
 

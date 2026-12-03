@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// How long an app gets to show its first window.
-const WINDOW_WAIT: Duration = Duration::from_secs(60);
+/// How long an app gets to show its first window before it counts as still starting.
+const WINDOW_WAIT: Duration = Duration::from_secs(120);
 
 /// One launchable app.
 #[derive(Clone, Debug, PartialEq)]
@@ -139,27 +139,56 @@ pub fn open(e: &Entry) -> Result<String, String> {
     if std::env::var_os("SWAYSOCK").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
         return Err("there's no screen session here (this is a text console), so apps can't open.".into());
     }
+    use std::os::unix::process::CommandExt;
     let before = window_pids().unwrap_or_default();
-    // sway starts it, so it gets the session's environment and doesn't belong to trip.
-    let out = crate::quiet::run(crate::quiet::command("swaymsg").args(["exec", &e.exec]), Duration::from_secs(10))
-        .map_err(|err| format!("couldn't ask sway to open {}: {err:#}", e.name))?;
-    if !out.status.success() {
-        return Err(format!("sway refused to open {}: {}", e.name, String::from_utf8_lossy(&out.stdout).trim()));
-    }
+    // Its messages go to a log (a pipe nobody reads would stall a chatty app).
+    let log_dir = crate::paths::cache_dir().join("apps");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join(format!("{}.log", e.id));
+    let log = std::fs::File::create(&log_path).map_err(|err| format!("couldn't start {}: {err}", e.name))?;
+    // Its own process group, so it outlives trip; the session's environment comes with it.
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", &format!("exec {}", e.exec)])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(log)
+        .process_group(0)
+        .spawn()
+        .map_err(|err| format!("couldn't start {}: {err}", e.name))?;
     let start = Instant::now();
-    while start.elapsed() < WINDOW_WAIT {
+    let mut launcher_done = false;
+    let outcome = loop {
         std::thread::sleep(Duration::from_millis(500));
         if window_pids().is_some_and(|now| now.difference(&before).next().is_some()) {
-            return Ok(format!("{} is open on screen (its window appeared).", e.name));
+            break Ok(format!("{} is open on screen (its window appeared).", e.name));
         }
-    }
-    Err(format!(
-        "{} was started (`{}`) but no window appeared within {} seconds. It may still be loading, or it may need \
-something missing; running the command with exec shows its error.",
-        e.name,
-        e.exec,
-        WINDOW_WAIT.as_secs()
-    ))
+        if !launcher_done && let Ok(Some(status)) = child.try_wait() {
+            if !status.success() {
+                let err = std::fs::read_to_string(&log_path).unwrap_or_default();
+                let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+                break Err(format!(
+                    "{} stopped straight away ({status}){}",
+                    e.name,
+                    if last.is_empty() { String::new() } else { format!(": {last}") }
+                ));
+            }
+            // A launcher script that started the real program and left: keep watching.
+            launcher_done = true;
+        }
+        if start.elapsed() >= WINDOW_WAIT {
+            break if launcher_done {
+                Err(format!("{} started but no window appeared in {} seconds.", e.name, WINDOW_WAIT.as_secs()))
+            } else {
+                // Still running: a slow first start, not a failure.
+                Ok(format!("{} is running but still starting; its window will appear.", e.name))
+            };
+        }
+    };
+    // Reap it whenever it ends, without holding anything up.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    outcome
 }
 
 /// The process ids of every window sway shows.
