@@ -249,10 +249,10 @@ fn working_ask(a: &mut App) {
         tool("pkg.add", "python3 py3-pip", Status::Waiting, ""),
     ];
     a.ask.plan = vec![
-        PlanStep { text: "find the best scraping library".into(), done: true },
-        PlanStep { text: "check python is installed".into(), done: true },
-        PlanStep { text: "install python and the library".into(), done: false },
-        PlanStep { text: "make the project folder and a starter script".into(), done: false },
+        PlanStep { text: "find the best scraping library".into(), done: true, blocked: None },
+        PlanStep { text: "check python is installed".into(), done: true, blocked: None },
+        PlanStep { text: "install python and the library".into(), done: false, blocked: None },
+        PlanStep { text: "make the project folder and a starter script".into(), done: false, blocked: None },
     ];
     a.ask.pending = Some(Pending {
         req: Confirm {

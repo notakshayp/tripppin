@@ -107,6 +107,7 @@ pub enum Act {
     Title(Pane),
     Mic,
     Terminal,
+    Reboot,
     Open(String),
     InstallBrowser(String),
     Send,

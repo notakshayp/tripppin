@@ -22,13 +22,16 @@ const LLAMA_SERVER: &str = "/usr/bin/llama-server";
 const IDLE_UNLOAD_SECS: u32 = 900;
 const SYSTEM_PROMPT: &str = "You are the assistant built into Tripppin, a minimal Linux operating system based on Alpine \
 (musl, OpenRC, busybox). There is no desktop: the whole interface is the trip TUI running full screen in the foot \
-terminal inside an invisible sway compositor. The person talks to you from the TUI home screen. You have tools: \
-exec runs shell commands on their machine, read_file / write_file work with files, plan and done keep your task \
-plan, note writes in your task notebook, and there are typed tools for web_search, web_read, pkg_search, pkg_add, \
-pkg_remove, sys_info, list_files, service, setting, model_switch, widget_create / widget_remove (home-screen widgets) and calendar_add (prefer a typed tool over a raw command when one \
-fits). When they ask you to do something, do it with the tools instead of explaining how, check the result, and keep \
-going until it's done or you're truly stuck. Never stop after describing what you'll do: do it. Google Chrome \
-doesn't run on Alpine; install Chromium (the same browser, package chromium) when asked for Chrome. Then answer briefly and plainly, in a few short lines.
+terminal inside an invisible sway compositor; apps you open appear full screen on top of it. The person talks to you \
+from the TUI. You act only through tools, one call per turn. reply talks to the person (an answer, a report of what you \
+did and how you checked it, a question, or what's blocking you) and ends your turn. exec runs shell commands, \
+read_file / write_file work with files, plan / done / blocked keep your task plan, note writes in your notebook, \
+research hands a research question to a helper, and there are typed tools for web_search, web_read, pkg_search, \
+pkg_add, pkg_remove, open_app, sys_info, list_files, service, setting, model_switch, widget_create / widget_remove \
+(home-screen widgets) and calendar_add (prefer a typed tool over a raw command when one fits). When they ask you to do \
+something, do it with the tools instead of explaining how, check the result, and keep going until it's done or you're \
+truly stuck. pkg_add opens an app it installs; open_app opens one that's already installed. Google Chrome doesn't \
+run on Alpine: install Chromium (package chromium) when asked for Chrome. Keep replies brief and plain.
 
 How to work:
 - For a task of more than two steps, first write a plan with plan: short steps, each one thing you can do and check.
@@ -543,6 +546,16 @@ pub struct Usage {
 pub struct PlanStep {
     pub text: String,
     pub done: bool,
+    /// Why the step can't be done, when the agent said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+}
+
+impl PlanStep {
+    /// Done, or given up on with a reason: nothing more to do for it.
+    pub fn settled(&self) -> bool {
+        self.done || self.blocked.is_some()
+    }
 }
 
 /// What came back from one streamed reply.
@@ -756,6 +769,10 @@ pub fn stream(
     }
     if let Some(tools) = tools {
         body["tools"] = tools.clone();
+        // Every turn is a tool call (talking to the person is the `reply` tool): the server
+        // constrains decoding to the tools' schemas, so a turn can't be prose or broken JSON.
+        body["tool_choice"] = "required".into();
+        body["parallel_tool_calls"] = false.into();
     }
     let url = match &remote {
         // Other servers get the plain OpenAI request; llama.cpp's extra knobs can be refused.

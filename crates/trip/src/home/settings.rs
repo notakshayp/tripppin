@@ -5,7 +5,7 @@ use super::input::Input;
 use super::ui::*;
 use super::{App, Msg};
 use crate::sysx::{self, Network};
-use crate::{apk, dictate, tools, web};
+use crate::{dictate, tools, web};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
@@ -46,6 +46,23 @@ pub fn wifi_powered(dev: &str) -> Option<bool> {
     let o = Command::new("iwctl").args(["device", dev, "show"]).output().ok()?;
     let text = sysx::strip_ansi(&String::from_utf8_lossy(&o.stdout));
     text.lines().find(|l| l.trim_start().starts_with("Powered")).map(|l| l.contains(" on"))
+}
+
+/// How many installed packages have a newer version, after refreshing the indexes; `None`
+/// when that couldn't be checked (offline, or no permission).
+pub fn count_updates() -> Option<usize> {
+    let refreshed = crate::quiet::run(crate::quiet::root("apk").arg("update"), std::time::Duration::from_secs(120))
+        .is_ok_and(|o| o.status.success());
+    if !refreshed {
+        return None;
+    }
+    let out = crate::quiet::run(
+        crate::quiet::command("apk").args(["upgrade", "--simulate", "--available", "--quiet"]),
+        std::time::Duration::from_secs(60),
+    )
+    .ok()?;
+    // One line per package apk would change.
+    Some(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.trim().is_empty()).count())
 }
 
 impl App {
@@ -207,11 +224,12 @@ impl App {
     }
 
     /// Updates everything from the internet (`trip-update`), without asking the model.
-    fn update_run(&mut self) {
+    pub fn update_run(&mut self) {
         if self.settings.updating {
             return;
         }
         self.settings.updating = true;
+        self.upgrading = true;
         self.settings.message = "updating… this can take a few minutes".into();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -219,15 +237,14 @@ impl App {
                 crate::quiet::command("doas").args(["-n", "trip-update"]),
                 std::time::Duration::from_secs(1800),
             );
-            let msg = match out {
-                Ok(o) if o.status.success() => "updated. restart the computer to use everything new".to_string(),
-                Ok(o) => format!(
-                    "update failed: {}",
-                    String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("no reason given")
-                ),
-                Err(e) => format!("update failed: {e:#}"),
+            let r = match out {
+                Ok(o) if o.status.success() => Ok(()),
+                Ok(o) => {
+                    Err(String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("no reason given").to_string())
+                }
+                Err(e) => Err(format!("{e:#}")),
             };
-            let _ = tx.send(Msg::Update(msg));
+            let _ = tx.send(Msg::Updated(r));
         });
     }
 
@@ -239,28 +256,7 @@ impl App {
         self.settings.message = "checking…".into();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let up = format!("{}apk update", apk::privilege());
-            let ok = Command::new("sh")
-                .arg("-c")
-                .arg(up)
-                .stdin(std::process::Stdio::null())
-                .output()
-                .is_ok_and(|o| o.status.success());
-            if !ok {
-                let _ = tx.send(Msg::Update("couldn't check for updates (no network, or no permission)".to_string()));
-                return;
-            }
-            let out = Command::new("apk")
-                .args(["version", "-l", "<"])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                .unwrap_or_default();
-            let n = out.lines().filter(|l| l.contains(" < ")).count();
-            let _ = tx.send(Msg::Update(match n {
-                0 => "everything is up to date".to_string(),
-                1 => "1 package can be updated".to_string(),
-                n => format!("{n} packages can be updated"),
-            }));
+            let _ = tx.send(Msg::Updates(count_updates()));
         });
     }
 

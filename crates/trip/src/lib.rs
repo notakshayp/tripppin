@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod apk;
+pub mod apps;
 pub mod braille;
 pub mod dictate;
 pub mod follow;

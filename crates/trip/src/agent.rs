@@ -157,6 +157,50 @@ fn base_tools() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "blocked",
+                "description": "Mark a plan step as one that can't be done, with the reason. Use it instead of \
+    pretending a step worked; then go on, or reply to the person about it.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "step": { "type": "integer", "description": "The step's number in the plan." },
+                        "reason": { "type": "string", "description": "Why it can't be done, in one line." }
+                    },
+                    "required": ["step", "reason"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "reply",
+                "description": "Talk to the person: answer them, report what you did and how you checked it, ask \
+    them a question, or say what's blocking you. This ends your turn; they answer in the chat. Every step of your plan \
+    must be done or blocked before you report a task finished.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "message": { "type": "string", "description": "What to tell them, briefly." } },
+                    "required": ["message"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "research",
+                "description": "Hand a research question to a helper that searches the web and reads pages in its \
+    own memory, and get back a short answer with sources. Use it for anything you'd need several searches or \
+    long pages for, so they don't fill your memory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "question": { "type": "string", "description": "The question, self-contained." } },
+                    "required": ["question"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "note",
                 "description": "Write a short note in your task notebook: a fact you found, what worked or what \
     failed. The notebook is shown to you at every step, even after old messages are dropped, so note anything \
@@ -225,7 +269,7 @@ fn base_tools() -> Value {
     ])
 }
 
-const TOOL_NAMES: &str = "exec, job_wait, job_output, job_stop, plan, done, note, store_search, store_install, \
+const TOOL_NAMES: &str = "reply, exec, job_wait, job_output, job_stop, plan, done, blocked, research, note, store_search, store_install, \
 read_file, write_file, web_search, web_read, pkg_search, pkg_add, pkg_remove, sys_info, list_files, service, \
 widget_create, widget_remove, calendar_add, setting and model_switch";
 
@@ -256,6 +300,18 @@ pub enum Action {
     },
     Note {
         text: String,
+    },
+    Blocked {
+        step: usize,
+        reason: String,
+    },
+    /// Talk to the person; ends the turn.
+    Reply {
+        message: String,
+    },
+    /// A question for a helper with its own context.
+    Research {
+        question: String,
     },
     StoreSearch {
         query: String,
@@ -392,11 +448,11 @@ pub fn verify(call: &ToolCall) -> Result<Action, String> {
         "job_output" => Ok(Action::JobOutput { job: job()? }),
         "job_stop" => Ok(Action::JobStop { job: job()? }),
         "plan" => Ok(Action::Plan { steps: plan_steps(args.get("steps"))? }),
-        "done" => {
+        "done" | "blocked" => {
             let bad =
-                |what: &str| format!("\"step\" for done must be the step's number in the plan, but you sent {what}.");
+                |what: &str| format!("\"step\" for {name} must be the step's number in the plan, but you sent {what}.");
             let step = match args.get("step") {
-                None => return Err(format!("done needs a \"step\" field. For example: {}.", example("done"))),
+                None => return Err(format!("{name} needs a \"step\" field. For example: {}.", example(name))),
                 Some(Value::Number(n)) => {
                     n.as_u64().filter(|&n| n > 0).map(|n| n as usize).ok_or_else(|| bad("that number"))?
                 }
@@ -405,8 +461,14 @@ pub fn verify(call: &ToolCall) -> Result<Action, String> {
                 }
                 Some(other) => return Err(bad(kind(other))),
             };
-            Ok(Action::Done { step, check: text("check", false)? })
+            if name == "done" {
+                Ok(Action::Done { step, check: text("check", false)? })
+            } else {
+                Ok(Action::Blocked { step, reason: text("reason", false)? })
+            }
         }
+        "reply" => Ok(Action::Reply { message: text("message", false)? }),
+        "research" => Ok(Action::Research { question: text("question", false)? }),
         "note" => Ok(Action::Note { text: text("text", false)? }),
         "store_search" => Ok(Action::StoreSearch { query: text("query", false)? }),
         "store_install" => {
@@ -432,7 +494,10 @@ fn example(tool: &str) -> &'static str {
         "job_wait" | "job_output" | "job_stop" => r#"{"job": 1}"#,
         "note" => r#"{"text": "the theme is set in ~/.config/gtk-4.0/settings.ini"}"#,
         "plan" => r#"{"steps": ["find the package", "install it", "check it runs"]}"#,
-        "done" => r#"{"step": 1, "check": "flatpak list shows org.videolan.VLC"}"#,
+        "done" => r#"{"step": 1, "check": "apk info -e chromium printed chromium"}"#,
+        "blocked" => r#"{"step": 2, "reason": "there's no internet connection"}"#,
+        "reply" => r#"{"message": "Chromium is installed and open."}"#,
+        "research" => r#"{"question": "which Alpine package provides the Chromium browser?"}"#,
         _ => r#"{"command": "ls -la ~"}"#,
     }
 }
@@ -447,15 +512,6 @@ fn kind(v: &Value) -> &'static str {
         Value::Object(_) => "an object",
     }
 }
-
-/// A reply that tried to call a tool but wrote the call as plain text, so llama.cpp couldn't parse it.
-fn looks_like_text_call(text: &str) -> bool {
-    let t = text.trim_start();
-    t.contains("<tool_call>") || t.contains("<function=") || (t.starts_with('{') && t.contains("\"name\""))
-}
-
-const FIX_TEXT_CALL: &str = "Your last reply looks like a tool call written as text, so nothing ran. \
-Call the tool through the tool interface with valid JSON arguments, or answer in plain words if you're done.";
 
 /// Where the agent's progress goes: the terminal, or the orb's window.
 pub trait Ui {
@@ -501,7 +557,7 @@ pub struct Done {
 /// session records every step and is saved as it goes; a request that fails leaves no
 /// half-finished tool turns in the conversation.
 pub fn run(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui) -> Result<Done> {
-    let result = work(session, cancel, ui);
+    let result = work(session, cancel, ui, &Profile::main());
     match &result {
         Ok(done) => session.finish(Ok(&done.answer)),
         Err(e) => {
@@ -513,19 +569,89 @@ pub fn run(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui) -> Resul
     result
 }
 
-fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui) -> Result<Done> {
-    let tools = tools();
+/// What a loop may use: the main agent has every tool and may hand work to a helper; a helper
+/// has a few and a short leash.
+struct Profile {
+    tools: Value,
+    max_steps: usize,
+    helpers: bool,
+}
+
+impl Profile {
+    fn main() -> Self {
+        Profile { tools: tools(), max_steps: MAX_STEPS, helpers: true }
+    }
+
+    fn research() -> Self {
+        let keep = ["web_search", "web_read", "note", "reply"];
+        let tools = tools()
+            .as_array()
+            .map(|all| {
+                all.iter().filter(|t| keep.contains(&t["function"]["name"].as_str().unwrap_or(""))).cloned().collect()
+            })
+            .unwrap_or_default();
+        Profile { tools: Value::Array(tools), max_steps: RESEARCH_STEPS, helpers: false }
+    }
+}
+
+/// Steps a research helper may take before it has to answer.
+const RESEARCH_STEPS: usize = 10;
+
+/// Times one turn's reply may be refused because the plan isn't finished.
+const GATES: usize = 2;
+
+/// A sub-agent: the same loop in a fresh session of its own, with web tools only. Its pages
+/// never enter the main conversation; only its short answer does.
+fn research(question: &str, cancel: &AtomicBool, ui: &mut dyn Ui) -> Result<String> {
+    let mut sub = Session::new("research");
+    sub.ephemeral = true;
+    sub.ask(&format!(
+        "Research this and reply with a short answer (under 120 words) and the URLs you used: {question}"
+    ));
+    let mut quiet = Muted { inner: ui };
+    let done = work(&mut sub, cancel, &mut quiet, &Profile::research())?;
+    Ok(format!("Research answer: {}", done.answer))
+}
+
+/// A helper's progress shows as steps; its words go back to the main agent, not the screen.
+struct Muted<'a> {
+    inner: &'a mut dyn Ui,
+}
+
+impl Ui for Muted<'_> {
+    fn text(&mut self, _piece: &str) {}
+    fn step(&mut self, label: &str, detail: &str) {
+        self.inner.step(&format!("research: {label}"), detail);
+    }
+    fn output(&mut self, _line: &str) {}
+    fn note(&mut self, _text: &str) {}
+    fn step_done(&mut self, ok: bool) {
+        self.inner.step_done(ok);
+    }
+    fn waiting(&mut self, what: &str) {
+        self.inner.waiting(&format!("researching: {what}"));
+    }
+    fn confirm(&mut self, label: &str, detail: &str, req: &crate::tools::Confirm) -> crate::tools::Decision {
+        self.inner.confirm(label, detail, req)
+    }
+}
+
+fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &Profile) -> Result<Done> {
+    let tools = &profile.tools;
+    let reply_only = Value::Array(
+        tools.as_array().into_iter().flatten().filter(|t| t["function"]["name"] == "reply").cloned().collect(),
+    );
     let tools_chars = tools.to_string().len();
     let mut budget = Budget::new(model::server_info().context);
     let mut watch = Watch::default();
     let mut runs: HashMap<String, usize> = HashMap::new();
     let mut retries = 0;
-    let mut pushes = 0;
+    let mut gates = 0;
     if !session.plan.is_empty() {
         ui.plan(&session.plan);
     }
     let mut step = 0;
-    while step < max_steps(session) {
+    while step < max_steps(session).min(profile.max_steps.max(MAX_STEPS * usize::from(profile.helpers))) {
         step += 1;
         let answer_now = watch.must_answer();
         if answer_now && !watch.told_to_stop {
@@ -533,7 +659,8 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui) -> Result<D
             ui.note("the model seems stuck; asking it to say where it got to");
         }
         let hints = watch.hints(session);
-        let offered = (!answer_now).then_some(&tools);
+        // Near the limit, or stuck: the only move left is to tell the person where it got to.
+        let offered = Some(if answer_now { &reply_only } else { tools });
         let fixed = prompt_chars(&prompt(session, &hints)) - prompt_chars(&session.history)
             + offered.map_or(0, |_| tools_chars);
         let estimate = budget.tokens(prompt_chars(&session.history) + fixed);
@@ -567,31 +694,17 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui) -> Result<D
             // A runaway reply; its half-written tool calls can't be trusted.
             bail!("the model's reply ran on too long, so it was cut off. try asking again, more specifically.");
         }
+        let reply_stats = reply.stats();
         let history = &mut session.history;
-        if reply.calls.is_empty() {
-            history.push(Message::assistant(&reply.text));
-            if looks_like_text_call(&reply.text) && !answer_now {
-                retries += 1;
-                if retries > MAX_RETRIES {
-                    bail!("the model kept writing tool calls it couldn't send properly. try rephrasing.");
-                }
-                ui.note(&format!(
-                    "that tool call came out malformed; asking for a fixed one ({retries}/{MAX_RETRIES})"
-                ));
-                history.push(Message::user(FIX_TEXT_CALL));
-                continue;
-            }
-            // Small models write "now I'll install it" and stop. With plan steps left, that isn't
-            // the end: send them back to the next step (twice at most, then they must answer).
-            if let Some(next) = keep_going(session, &reply.text, answer_now, pushes) {
-                pushes += 1;
-                ui.note("continuing with the plan");
-                session.history.push(Message::user(&next));
-                continue;
-            }
-            return Ok(Done { stats: reply.stats(), answer: reply.text });
-        }
         let mut calls = reply.calls;
+        if calls.is_empty() {
+            // A server that ignored tool_choice (some cloud APIs) sent prose: that is a reply.
+            calls.push(model::ToolCall {
+                id: String::new(),
+                name: "reply".into(),
+                arguments: json!({ "message": reply.text.trim() }).to_string(),
+            });
+        }
         for (i, call) in calls.iter_mut().enumerate() {
             if call.id.is_empty() {
                 call.id = format!("call_{step}_{i}");
@@ -599,6 +712,7 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui) -> Result<D
         }
         history.push(Message::assistant_calls(&reply.text, &calls));
         let mut broken = false;
+        let mut answer: Option<String> = None;
         for call in &calls {
             let result = match verify(call) {
                 Ok(Action::Exec { command, .. }) if bump(&mut runs, &command) > MAX_REPEATS => {
@@ -652,6 +766,51 @@ with {n}.",
                         Err(problem) => format!("Error: {problem}"),
                     }
                 }
+                Ok(Action::Reply { message }) => match session.current_step() {
+                    // The plan is the task's state: it can't be reported finished while a step
+                    // is still to do. The model is told which one; after GATES refusals it may
+                    // reply anyway (it's then told to say what's left), so it can never loop.
+                    Some((n, s)) if gates < GATES && !answer_now => {
+                        gates += 1;
+                        ui.note(&format!("step {n} isn't done yet; carrying on"));
+                        format!(
+                            "Not sent: step {n} of your plan ({}) isn't done. Do it now, then call done with {n}; \
+or call blocked with {n} and the reason if it can't be done.",
+                            s.text
+                        )
+                    }
+                    _ => {
+                        answer = Some(message.clone());
+                        "Sent.".into()
+                    }
+                },
+                Ok(Action::Blocked { step: n, reason }) => {
+                    show_step(ui, "blocked", &format!("step {n}: {reason}"));
+                    session.step_started("blocked", &format!("step {n}: {reason}"));
+                    let result = session.block_step(n, &reason);
+                    session.step_finished(Some(result.is_ok()), result.as_ref().err().map_or("", |e| e.as_str()));
+                    ui.step_done(result.is_ok());
+                    match result {
+                        Ok(next) => {
+                            watch.progress();
+                            ui.plan(&session.plan);
+                            next
+                        }
+                        Err(problem) => format!("Error: {problem}"),
+                    }
+                }
+                Ok(Action::Research { question }) if profile.helpers => {
+                    show_step(ui, "research", &question);
+                    session.step_started("research", &question);
+                    let found = research(&question, cancel, ui);
+                    let ok = found.is_ok();
+                    let text = found.unwrap_or_else(|e| format!("Error: the research didn't finish: {e:#}"));
+                    session.step_finished(Some(ok), &text);
+                    ui.step_done(ok);
+                    watch.step(Some(ok));
+                    text
+                }
+                Ok(Action::Research { .. }) => "Error: you are the research helper; search and read yourself.".into(),
                 Ok(Action::Note { text }) => {
                     show_step(ui, "note", &text);
                     session.step_started("note", &text);
@@ -690,6 +849,10 @@ with {n}.",
                 bail!("stopped");
             }
         }
+        if let Some(message) = answer {
+            ui.text(&message);
+            return Ok(Done { stats: reply_stats, answer: message });
+        }
         if broken {
             retries += 1;
             if retries > MAX_RETRIES {
@@ -702,35 +865,6 @@ with {n}.",
     }
     bail!("stopped after {step} steps without finishing. ask again to keep going.")
 }
-
-/// When a reply ends with no tool call but the task isn't finished, what to tell the model.
-fn keep_going(session: &Session, text: &str, answer_now: bool, pushes: usize) -> Option<String> {
-    if answer_now || pushes >= MAX_PUSHES {
-        return None;
-    }
-    let lower = text.to_lowercase();
-    // It's asking the person something, or saying it's stuck: that's an answer.
-    if text.trim_end().ends_with('?')
-        || ["can't", "cannot", "unable", "blocked", "stuck"].iter().any(|w| lower.contains(w))
-    {
-        return None;
-    }
-    if let Some((n, s)) = session.current_step() {
-        return Some(format!(
-            "Step {n} ({}) isn't done yet. Do it now with a tool call; don't describe it. If it can't be done, \
-say why in one line.",
-            s.text
-        ));
-    }
-    let announces = ["i'll ", "i will ", "let me ", "now i", "next, i", "i am going to", "i'm going to"];
-    if session.plan.is_empty() && announces.iter().any(|a| lower.contains(a)) {
-        return Some("Don't describe what you'll do: do it now with a tool call.".into());
-    }
-    None
-}
-
-/// How many times one request may be sent back to finish its plan.
-const MAX_PUSHES: usize = 3;
 
 /// Steps one request may take: 40, or more for a long plan (12 a step, up to 150).
 fn max_steps(session: &Session) -> usize {
@@ -1149,6 +1283,9 @@ fn describe_action(action: &Action) -> (String, String) {
         Action::JobStop { job } => (format!("stopping job {job}"), jobs::command(*job).unwrap_or_default()),
         Action::Note { text } => ("note".into(), text.clone()),
         Action::Plan { steps } => ("plan".into(), steps.join("; ")),
+        Action::Blocked { step, reason } => ("blocked".into(), format!("step {step}: {reason}")),
+        Action::Reply { message } => ("reply".into(), message.clone()),
+        Action::Research { question } => ("research".into(), question.clone()),
         Action::Done { step, check } => ("done".into(), format!("step {step}: {check}")),
         Action::StoreSearch { query } => ("store search".into(), query.clone()),
         Action::StoreInstall { id } => ("store install".into(), id.clone()),
@@ -1185,7 +1322,12 @@ and ask what they'd like instead."
 fn perform(action: &Action, cancel: &AtomicBool, ui: &mut dyn Ui) -> String {
     match action {
         // Handled by the agent loop itself, which keeps the notebook.
-        Action::Note { .. } | Action::Plan { .. } | Action::Done { .. } => "Noted.".into(),
+        Action::Note { .. }
+        | Action::Plan { .. }
+        | Action::Done { .. }
+        | Action::Blocked { .. }
+        | Action::Reply { .. }
+        | Action::Research { .. } => "Noted.".into(),
         Action::Exec { command, wait_secs, background } => {
             show_step(ui, if *background { "exec in the background" } else { "exec" }, command);
             ui.waiting(&format!("running {}", one_line(command)));
@@ -1233,7 +1375,11 @@ fn perform(action: &Action, cancel: &AtomicBool, ui: &mut dyn Ui) -> String {
         }
         Action::Ext { name, args } => {
             if let Some(command) = crate::tools::to_exec(name, args) {
-                return perform(&Action::Exec { command, wait_secs: 300, background: false }, cancel, ui);
+                let result = perform(&Action::Exec { command, wait_secs: 900, background: false }, cancel, ui);
+                if name == "pkg_add" && outcome(&result) == Some(true) {
+                    return format!("{result}\n{}", open_installed(args, ui));
+                }
+                return result;
             }
             let (label, detail) = crate::tools::describe(name, args);
             show_step(ui, &label, &detail);
@@ -1241,6 +1387,31 @@ fn perform(action: &Action, cancel: &AtomicBool, ui: &mut dyn Ui) -> String {
             crate::tools::run(name, args, cancel, ui)
         }
     }
+}
+
+/// After an install: opens the apps it added, so "install chromium" ends with it on screen.
+fn open_installed(args: &Value, ui: &mut dyn Ui) -> String {
+    let names: Vec<String> = args["names"].as_str().unwrap_or("").split_whitespace().map(String::from).collect();
+    let apps = crate::apps::of_packages(&names);
+    if apps.is_empty() {
+        return "No app with a window came with it (it's a command-line program or a library).".into();
+    }
+    apps.iter()
+        .take(1)
+        .map(|e| {
+            show_step(ui, "open", &e.name);
+            match crate::apps::open(e) {
+                Ok(t) => {
+                    ui.step_done(true);
+                    t
+                }
+                Err(err) => {
+                    ui.step_done(false);
+                    format!("Installed, but opening it failed: {err}")
+                }
+            }
+        })
+        .collect()
 }
 
 fn store_search(query: &str) -> String {
@@ -1578,13 +1749,6 @@ mod tests {
     }
 
     #[test]
-    fn spots_tool_calls_written_as_text() {
-        assert!(looks_like_text_call("<tool_call>\n{\"name\": \"exec\"}"));
-        assert!(looks_like_text_call(r#"{"name": "exec", "arguments": {"command": "ls"}}"#));
-        assert!(!looks_like_text_call("firefox is installed."));
-    }
-
-    #[test]
     fn clips_long_output_from_the_middle() {
         let long = format!("start{}end", "x".repeat(MAX_RESULT_CHARS * 2));
         let clipped = clip(&long);
@@ -1602,19 +1766,5 @@ mod tests {
         assert_eq!(read_file(path), "hello");
         assert!(read_file(dir.to_str().unwrap()).contains("is a folder"));
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn a_plan_with_steps_left_isnt_the_end() {
-        let mut s = Session::new("test");
-        assert_eq!(keep_going(&s, "Hello!", false, 0), None);
-        assert!(keep_going(&s, "I'll install chromium now.", false, 0).is_some());
-        s.set_plan(&["find the package".into(), "install it".into()]);
-        let next = keep_going(&s, "Next I install it.", false, 0).unwrap();
-        assert!(next.contains("Step 1 (find the package)"));
-        assert_eq!(keep_going(&s, "Which browser do you want?", false, 0), None);
-        assert_eq!(keep_going(&s, "I can't reach the internet.", false, 0), None);
-        assert_eq!(keep_going(&s, "Next I install it.", false, MAX_PUSHES), None);
-        assert_eq!(keep_going(&s, "Next I install it.", true, 0), None);
     }
 }

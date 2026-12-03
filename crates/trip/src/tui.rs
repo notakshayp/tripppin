@@ -1043,8 +1043,8 @@ mod tests {
     fn plans_show_as_checklists_when_they_change() {
         let (mut t, buf) = terminal(Mode::PLAIN, 80);
         let plan = vec![
-            PlanStep { text: "find big folders".into(), done: true },
-            PlanStep { text: "clear caches".into(), done: false },
+            PlanStep { text: "find big folders".into(), done: true, blocked: None },
+            PlanStep { text: "clear caches".into(), done: false, blocked: None },
         ];
         t.plan(&plan);
         t.plan(&plan);
@@ -1057,9 +1057,9 @@ mod tests {
 
     fn three() -> Vec<PlanStep> {
         vec![
-            PlanStep { text: "Found 14 invoices".into(), done: true },
-            PlanStep { text: "Moving files".into(), done: false },
-            PlanStep { text: "Summarise".into(), done: false },
+            PlanStep { text: "Found 14 invoices".into(), done: true, blocked: None },
+            PlanStep { text: "Moving files".into(), done: false, blocked: None },
+            PlanStep { text: "Summarise".into(), done: false, blocked: None },
         ]
     }
 

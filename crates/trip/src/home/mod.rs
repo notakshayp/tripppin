@@ -53,6 +53,10 @@ pub enum Msg {
     Provider(Result<models::Checked, String>),
     Wifi(Vec<Network>, Option<bool>, Option<String>),
     Update(String),
+    /// The background check: packages with a newer version (`None`: couldn't check).
+    Updates(Option<usize>),
+    /// `trip-update` finished.
+    Updated(Result<(), String>),
     Toast(String),
     /// A browser finished installing: open this link in it.
     Browser(Result<String, String>),
@@ -109,6 +113,12 @@ pub struct App {
     pub toast: Option<(String, Instant)>,
     /// A link waiting for a browser to be installed.
     pub browser_offer: Option<String>,
+    /// Packages with a newer version, from the background check.
+    pub updates: usize,
+    /// An update finished; a restart uses it.
+    pub restart_needed: bool,
+    /// `trip-update` is running.
+    pub upgrading: bool,
     pub focused: Arc<AtomicBool>,
     pub boot: Option<Instant>,
     pub size: (u16, u16),
@@ -161,6 +171,9 @@ impl App {
             levels: VecDeque::new(),
             toast: None,
             browser_offer: None,
+            updates: 0,
+            restart_needed: false,
+            upgrading: false,
             focused: Arc::new(AtomicBool::new(true)),
             boot: None,
             size,
@@ -232,11 +245,21 @@ impl App {
             "files" => self.go(View::Files),
             "packages" | "apps" => self.go(View::Packages),
             "home" => self.go(View::Home),
-            "new" | "chat" => self.ask_new_chat(),
+            "new" | "chat" | "clear" => {
+                self.ask_new_chat();
+                self.toast("new chat: the model starts with a clean memory");
+            }
+            "update" => self.go_update(),
             "install" if self.live => self.go(View::Install),
             "help" | "" => self.toast(COMMANDS),
             other => self.toast(&format!("no /{other} here. {COMMANDS}")),
         }
+    }
+
+    /// `/update`: everything from the internet, shown on the bottom bar.
+    pub fn go_update(&mut self) {
+        self.update_run();
+        self.toast("updating; it shows on the bottom bar, and says when it's done");
     }
 
     /// A plain shell, full screen. `exit` (or Super+Esc) comes back here.
@@ -323,6 +346,12 @@ impl App {
             Act::PickPane(i) => self.add_pane(i),
             Act::Mic => self.mic(),
             Act::Terminal => self.open_terminal(),
+            Act::Reboot => {
+                std::thread::spawn(|| {
+                    let _ = crate::quiet::run(&mut crate::quiet::root("/sbin/reboot"), Duration::from_secs(30));
+                });
+                self.toast("restarting…");
+            }
             Act::Open(u) => self.open_link(&u),
             Act::InstallBrowser(u) => self.install_browser(u),
             Act::Send => {
@@ -699,6 +728,28 @@ impl App {
             Msg::Provider(r) => self.provider_done(r),
             Msg::Wifi(n, on, cur) => self.wifi_done(n, on, cur),
             Msg::Toast(t) => self.toast(&t),
+            Msg::Updates(n) => {
+                self.settings.updating = false;
+                self.updates = n.unwrap_or(0);
+                self.settings.message = match n {
+                    None => "couldn't check for updates (no network, or no permission)".into(),
+                    Some(0) => "everything is up to date".into(),
+                    Some(1) => "1 package can be updated".into(),
+                    Some(n) => format!("{n} packages can be updated"),
+                };
+            }
+            Msg::Updated(r) => {
+                self.settings.updating = false;
+                self.upgrading = false;
+                self.updates = 0;
+                self.settings.message = match &r {
+                    Ok(()) => "updated. restart to use everything new".into(),
+                    Err(e) => format!("update failed: {e}"),
+                };
+                self.restart_needed |= r.is_ok();
+                let m = self.settings.message.clone();
+                self.toast(&m);
+            }
             Msg::Browser(Ok(url)) => self.open_link(&url),
             Msg::Browser(Err(e)) => self.toast(&format!("couldn't install a browser: {e}")),
             Msg::Update(t) => {
@@ -989,6 +1040,19 @@ impl App {
         if self.view != View::Install {
             x += p.link(x, y, "[ terminal ]", Act::Terminal, on(TEXT, BAR)) + 2;
         }
+        if self.upgrading {
+            x += p.link(
+                x,
+                y,
+                &format!("{} updating", spinner(self.started.elapsed().as_millis())),
+                Act::SetTab(0),
+                on(AMBER, BAR),
+            ) + 2;
+        } else if self.restart_needed {
+            x += p.link(x, y, "[ restart to finish updating ]", Act::Reboot, on(AMBER, BAR)) + 2;
+        } else if self.updates > 0 {
+            x += p.link(x, y, &format!("[ update ({}) ]", self.updates), Act::UpdateRun, on(AMBER, BAR)) + 2;
+        }
         if let Some(u) = self.browser_offer.clone() {
             x += p.link(x, y, "[ install firefox ]", Act::InstallBrowser(u), on(AMBER, BAR)) + 2;
         }
@@ -1240,6 +1304,19 @@ pub fn run(skip_boot: bool) -> Result<()> {
     let mut app = App::new(tx.clone(), size);
     if app.live {
         app.go(View::Install);
+    } else {
+        app.ask_resume();
+        // Updates: checked a minute after start, then every six hours.
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(60));
+            loop {
+                if tx.send(Msg::Updates(settings::count_updates())).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(6 * 3600));
+            }
+        });
     }
     if !skip_boot {
         app.boot = Some(Instant::now());
@@ -1358,7 +1435,7 @@ fn browser() -> Option<String> {
 }
 
 /// What `/help` says.
-const COMMANDS: &str = "commands: /terminal /models /settings /files /packages /new /home";
+const COMMANDS: &str = "commands: /clear /terminal /update /models /settings /files /packages /home";
 
 static LAST_PANIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// Set while the main loop runs a step it can recover from (see `guarded`).

@@ -149,7 +149,7 @@ mod tests {
     use crate::term::{strip_ansi, width};
 
     fn plan(done: usize, total: usize) -> Vec<PlanStep> {
-        (0..total).map(|i| PlanStep { text: format!("Step number {}", i + 1), done: i < done }).collect()
+        (0..total).map(|i| PlanStep { text: format!("Step number {}", i + 1), done: i < done, blocked: None }).collect()
     }
 
     #[test]
@@ -169,7 +169,7 @@ mod tests {
                 assert_eq!(width(r), 30, "{:?}", strip_ansi(r));
             }
         }
-        let long = vec![PlanStep { text: "x".repeat(80), done: false }];
+        let long = vec![PlanStep { text: "x".repeat(80), done: false, blocked: None }];
         for r in blocks(&long, 0, 30, 40, "", true, true) {
             assert_eq!(width(&r), 30);
         }

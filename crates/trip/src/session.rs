@@ -68,6 +68,9 @@ pub struct Session {
     /// of steps ("keep going" carries on from it) and is cleared once every step is done.
     #[serde(default)]
     pub plan: Vec<PlanStep>,
+    /// A helper's scratch session: never written to disk or listed.
+    #[serde(skip)]
+    pub ephemeral: bool,
     /// What each compaction dropped from the conversation.
     #[serde(default)]
     pub dropped: Vec<Dropped>,
@@ -142,16 +145,38 @@ impl Session {
     /// Starts a new request in this session. A finished plan is cleared; an unfinished one
     /// stays, so "keep going" carries on where the last request stopped.
     pub fn ask(&mut self, request: &str) {
-        if self.plan.iter().all(|s| s.done) {
+        if self.plan.iter().all(PlanStep::settled) {
             self.plan.clear();
         }
         self.history.push(Message::user(request));
         self.turns.push(Turn { request: request.into(), start: self.history.len() - 1, ..Default::default() });
     }
 
-    /// The first step of the plan that isn't done, with its number (from 1).
+    /// The first step of the plan that isn't done or blocked, with its number (from 1).
     pub fn current_step(&self) -> Option<(usize, &PlanStep)> {
-        self.plan.iter().enumerate().find(|(_, s)| !s.done).map(|(i, s)| (i + 1, s))
+        self.plan.iter().enumerate().find(|(_, s)| !s.settled()).map(|(i, s)| (i + 1, s))
+    }
+
+    /// Marks step `n` (from 1) as one that can't be done. The message is for the model.
+    pub fn block_step(&mut self, n: usize, reason: &str) -> Result<String, String> {
+        let len = self.plan.len();
+        let Some(step) = n.checked_sub(1).and_then(|i| self.plan.get_mut(i)) else {
+            return Err(if len == 0 {
+                "There's no plan yet.".into()
+            } else {
+                format!("There's no step {n}; the plan has steps 1 to {len}.")
+            });
+        };
+        if step.settled() {
+            return Err(format!("Step {n} is already {}.", if step.done { "done" } else { "blocked" }));
+        }
+        step.blocked = Some(reason.to_string());
+        let text = step.text.clone();
+        self.notes.push(format!("step {n} blocked ({text}): {reason}"));
+        Ok(match self.current_step() {
+            Some((next, s)) => format!("Step {n} is marked blocked. Now step {next}: {}", s.text),
+            None => "No steps are left. Reply to the person: what's done, and what's blocked and why.".into(),
+        })
     }
 
     /// Writes (or rewrites) the plan. Steps kept word for word stay done. Returns whether
@@ -163,6 +188,7 @@ impl Session {
             .map(|text| PlanStep {
                 text: text.clone(),
                 done: self.plan.iter().any(|old| old.done && old.text.eq_ignore_ascii_case(text)),
+                blocked: None,
             })
             .collect();
         let changed = new != self.plan;
@@ -180,15 +206,18 @@ impl Session {
         let Some(step) = n.checked_sub(1).and_then(|i| self.plan.get_mut(i)) else {
             return Err(format!("There's no step {n}; the plan has steps 1 to {len}."));
         };
-        if step.done {
-            return Err(format!("Step {n} is already done. Work on the next one."));
+        if step.settled() {
+            return Err(format!(
+                "Step {n} is already {}. Work on the next one.",
+                if step.done { "done" } else { "blocked" }
+            ));
         }
         step.done = true;
         let text = step.text.clone();
         self.notes.push(format!("step {n} done ({text}): {check}"));
         Ok(match self.current_step() {
             Some((next, s)) => format!("Step {n} is done. Now step {next}: {}", s.text),
-            None => "Every step is done. Check the whole result once, then answer the person briefly.".into(),
+            None => "Every step is settled. Check the whole result once, then reply to the person briefly.".into(),
         })
     }
 
@@ -270,6 +299,8 @@ impl Session {
                 let n = i + 1;
                 let mark = if s.done {
                     "[done]"
+                } else if s.blocked.is_some() {
+                    "[blocked]"
                 } else if Some(n) == current {
                     "[now] "
                 } else {
@@ -282,7 +313,7 @@ impl Session {
                     "Work only on step {n} ({}). When it's done and you've checked it worked, call done.\n",
                     s.text
                 )),
-                None => out.push_str("Every step is done: check the result, then answer.\n"),
+                None => out.push_str("Every step is settled: check the result, then reply.\n"),
             }
         }
         if !self.notes.is_empty() {
@@ -362,6 +393,9 @@ impl Session {
     }
 
     pub fn save(&self) {
+        if self.ephemeral {
+            return;
+        }
         let dir = dir();
         if std::fs::create_dir_all(&dir).is_err() {
             return;

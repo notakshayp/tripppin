@@ -91,8 +91,14 @@ pub fn schemas() -> Vec<Value> {
         ),
         t("pkg_search", "Search installable packages.", &[("query", "string", "Name or what it does.")], &["query"]),
         t(
+            "open_app",
+            "Open an installed app (a browser, an editor…) full screen, and check its window appeared.",
+            &[("name", "string", "The app's name, like chromium or firefox.")],
+            &["name"],
+        ),
+        t(
             "pkg_add",
-            "Install packages (asks first).",
+            "Install packages (asks first). An app it installs is opened and checked on screen.",
             &[("names", "string", "Package names, space separated.")],
             &["names"],
         ),
@@ -156,6 +162,7 @@ pub const NAMES: &[&str] = &[
     "pkg_search",
     "pkg_add",
     "pkg_remove",
+    "open_app",
     "sys_info",
     "list_files",
     "service",
@@ -176,6 +183,7 @@ pub fn example(name: &str) -> &'static str {
         "web_read" => r#"{"url": "https://example.com/docs"}"#,
         "pkg_search" => r#"{"query": "browser"}"#,
         "pkg_add" | "pkg_remove" => r#"{"names": "python3 py3-pip"}"#,
+        "open_app" => r#"{"name": "chromium"}"#,
         "list_files" => r#"{"path": "~/Downloads"}"#,
         "service" => r#"{"name": "sshd", "action": "status"}"#,
         "widget_create" => r#"{"name": "uptime", "command": "uptime -p", "every_secs": 60}"#,
@@ -219,6 +227,7 @@ pub fn check(name: &str, args: &Map<String, Value>) -> Result<Value, String> {
             json!({"url": url})
         }
         "pkg_search" => json!({"query": text("query")?}),
+        "open_app" => json!({"name": text("name")?}),
         "pkg_add" | "pkg_remove" => {
             let names = text("names")?.replace(',', " ");
             let list: Vec<&str> = names.split_whitespace().collect();
@@ -278,7 +287,7 @@ pub fn describe(name: &str, a: &Value) -> (String, String) {
         "list_files" => s(a, "path").to_string(),
         "service" => format!("{} {}", s(a, "name"), s(a, "action")),
         "widget_create" => format!("{} every {}s: {}", s(a, "name"), a["every_secs"], s(a, "command")),
-        "widget_remove" | "model_switch" => s(a, "name").to_string(),
+        "widget_remove" | "model_switch" | "open_app" => s(a, "name").to_string(),
         "calendar_add" => format!("{} at {}", s(a, "title"), s(a, "when")),
         "setting" => format!("{} {}", s(a, "name"), s(a, "value")),
         _ => String::new(),
@@ -456,6 +465,10 @@ pub fn run(name: &str, a: &Value, _cancel: &AtomicBool, _ui: &mut dyn Ui) -> Str
         "calendar_add" => widgets::add_event(s(a, "title"), s(a, "when"), a["minutes"].as_u64().unwrap_or(60) as u32)
             .unwrap_or_else(|e| format!("Error: {e}")),
         "setting" => setting(a),
+        "open_app" => match crate::apps::find(s(a, "name")).and_then(|e| crate::apps::open(&e)) {
+            Ok(t) => t,
+            Err(e) => format!("Error: {e}"),
+        },
         "model_switch" => model_switch(s(a, "name")),
         _ => format!("Error: no tool called {name}."),
     }
