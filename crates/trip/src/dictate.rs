@@ -298,13 +298,14 @@ impl Sink for Typer {
 }
 
 /// Connects to the interface if it's running and focused.
-fn focused_tui() -> Option<Tui> {
+/// The TUI, when it's in front (or, with `asked`, whenever it's running: it started this).
+fn focused_tui(asked: bool) -> Option<Tui> {
     let mut s = UnixStream::connect(socket_path()).ok()?;
     s.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
     writeln!(s, "?").ok()?;
     let mut answer = String::new();
     BufReader::new(s.try_clone().ok()?).read_line(&mut answer).ok()?;
-    (answer.trim() == "focused").then_some(Tui(s))
+    (asked || answer.trim() == "focused").then_some(Tui(s))
 }
 
 fn control_file(name: &str) -> PathBuf {
@@ -316,7 +317,7 @@ fn alive(pid: &str) -> bool {
 }
 
 /// The command: starts recording, or finishes (or with `cancel`, drops) the one that is.
-pub fn run(cancel: bool) -> anyhow::Result<()> {
+pub fn run(cancel: bool, from_tui: bool) -> anyhow::Result<()> {
     let pid_file = control_file("pid");
     if let Ok(pid) = std::fs::read_to_string(&pid_file)
         && alive(&pid)
@@ -330,7 +331,7 @@ pub fn run(cancel: bool) -> anyhow::Result<()> {
     std::fs::write(&pid_file, std::process::id().to_string())?;
     let _ = std::fs::remove_file(control_file("stop"));
     let _ = std::fs::remove_file(control_file("cancel"));
-    let mut sink: Box<dyn Sink> = match focused_tui() {
+    let mut sink: Box<dyn Sink> = match focused_tui(from_tui) {
         Some(t) => Box::new(t),
         None => Box::new(Typer),
     };

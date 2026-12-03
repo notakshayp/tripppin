@@ -328,7 +328,7 @@ impl App {
         }
         if let Ok(exe) = std::env::current_exe() {
             let _ = std::process::Command::new(exe)
-                .arg("dictate")
+                .args(["dictate", "--from-tui"])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -1313,10 +1313,10 @@ pub fn run(skip_boot: bool) -> Result<()> {
     let size = crossterm::terminal::size().unwrap_or((100, 30));
     let (tx, rx) = channel::<Msg>();
     let mut app = App::new(tx.clone(), size);
+    app.ask_resume();
     if app.live {
         app.go(View::Install);
     } else {
-        app.ask_resume();
         // Updates: checked a minute after start, then every six hours.
         let tx = tx.clone();
         std::thread::spawn(move || {

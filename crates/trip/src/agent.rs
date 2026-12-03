@@ -1098,7 +1098,9 @@ fn ask(
             });
         }
         model::Event::Writing => ui.waiting("writing"),
-        model::Event::Text(piece) => ui.text(piece),
+        // The person hears from the model only through `reply`; text it writes beside a tool
+        // call is its own working, kept in the conversation but not shown.
+        model::Event::Text(_) => {}
     })?;
     if reply.usage.prompt > 0 {
         budget.learn(chars, reply.usage.prompt);
