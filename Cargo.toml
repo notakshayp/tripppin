@@ -37,3 +37,8 @@ all = { level = "warn", priority = -1 }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# iced_exdevtools 0.19.1 (pulled in by iced_layershell) misses a match arm for the winit-core
+# beta that iced 0.14 resolves to, so it doesn't build on Linux; this copy adds the arm.
+[patch.crates-io]
+iced_exdevtools = { path = "vendor/iced_exdevtools" }
