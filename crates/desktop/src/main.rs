@@ -3,13 +3,15 @@
 mod apps;
 mod ask;
 mod files;
-#[allow(dead_code)] // shared with the shell, still to come
+// The toolkit is shared by every screen; each uses part of it.
+#[allow(dead_code)]
 mod kit;
 mod settings;
+mod shell;
 mod shot;
-#[allow(dead_code)] // shared with the shell, still to come
+#[allow(dead_code)]
 mod spring;
-#[allow(dead_code)] // shared with the shell, still to come
+#[allow(dead_code)]
 mod theme;
 
 use clap::{Parser, Subcommand};
@@ -42,6 +44,8 @@ enum What {
         /// What to search for.
         query: Option<String>,
     },
+    /// The desktop shell: top bar, dock, quick settings and the notification log (Wayland).
+    Shell,
     /// Settings.
     Settings {
         /// The page to open, e.g. appearance.
@@ -58,6 +62,7 @@ fn main() -> anyhow::Result<()> {
         What::Ask { prompt } => ask::run(prompt),
         What::Files { path } => files::run(path.as_deref()),
         What::Apps { query } => apps::run(query),
+        What::Shell => shell::run(),
         What::Settings { page } => settings::run(page.as_deref()),
     }
 }

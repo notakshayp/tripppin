@@ -1,0 +1,1073 @@
+//! The shell's surfaces and what they show: the bar (the first surface), the dock, and, while
+//! open, quick settings with the log under it, or the Tripppin menu, each over a catcher
+//! surface that closes them on an outside click.
+
+use super::notify::{self, Note};
+use super::{dock, hypr, short_date, status};
+use crate::kit::{self, El};
+use crate::spring::Spring;
+use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI};
+use iced::futures::{SinkExt, StreamExt};
+use iced::widget::{Space, button, column, container, image, mouse_area, row, stack, svg, text};
+use iced::window::Id;
+use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, event, keyboard, window};
+use iced_layershell::build_pattern::daemon;
+use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer, NewLayerShellSettings};
+use iced_layershell::settings::{LayerShellSettings, Settings, StartMode};
+use iced_layershell::to_layer_message;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime};
+use trip::timex::{Clock, Local};
+
+const BAR_H: u32 = 40;
+const DOCK_W: u32 = 720;
+const DOCK_H: u32 = 92;
+/// The dock's surface: the keys, a 4 px frame, room below.
+const DOCK_SURFACE: (u32, u32) = (DOCK_W + 16, 104);
+const KEY_W: f32 = 78.0;
+
+const PANEL_W: f32 = 440.0;
+const PANEL_H: u32 = 340;
+/// The row POWER opens under the panel (a rule and a 40 px row).
+const POWER_ROW: u32 = 41;
+/// Room on the right of a panel for the gap to the screen edge, and the hard shadow.
+const GAP: u32 = 8;
+const SHADOW: u32 = 10;
+const PANEL_TOP: i32 = 48;
+const FADER_CELLS: usize = 30;
+const NOTE_H: f32 = 128.0;
+const LOG_SHOWN: usize = 3;
+const MENU_W: u32 = 200;
+const MENU_ROW: u32 = 36;
+const MENU_ITEMS: usize = 5;
+
+/// How long a tick is: the bar's clock, the files it polls and the status all hang off it.
+const TICK: std::time::Duration = std::time::Duration::from_secs(2);
+const STATUS_EVERY: u32 = 5;
+const MINUTE: u32 = 30;
+/// Updates are looked for a minute after start, then every six hours.
+const UPDATES_EVERY: u32 = 360;
+
+pub fn run() -> anyhow::Result<()> {
+    super::notify::serve();
+    daemon(Shell::new, || "tripppin-bar".to_string(), update, view)
+        .subscription(subscription)
+        .theme(|s: &Shell, _| Some(theme::iced_theme(s.mode)))
+        .style(|s: &Shell, _| iced::theme::Style { background_color: Color::TRANSPARENT, text_color: s.p().text })
+        .settings(Settings {
+            layer_settings: LayerShellSettings {
+                anchor: Anchor::Top | Anchor::Left | Anchor::Right,
+                layer: Layer::Top,
+                exclusive_zone: BAR_H as i32,
+                size: Some((0, BAR_H)),
+                keyboard_interactivity: KeyboardInteractivity::None,
+                start_mode: StartMode::Active,
+                ..Default::default()
+            },
+            default_font: theme::UI,
+            ..Default::default()
+        })
+        .font(theme::INTER)
+        .font(theme::MONO)
+        .run()?;
+    Ok(())
+}
+
+// ---- state ------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Dock,
+    /// Fills the screen under an open panel and closes it when clicked.
+    Catcher,
+    Quick,
+    Log,
+    Menu,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Switch {
+    Wifi,
+    Bluetooth,
+    Dark,
+    Mic,
+    Saver,
+}
+
+/// Which panel is open, and its surfaces.
+struct Open {
+    ids: Vec<Id>,
+    quick: Id,
+    log: Id,
+}
+
+struct Shell {
+    mode: Mode,
+    look_mtime: Option<SystemTime>,
+    clock: Clock,
+    now: Local,
+    unix: i64,
+    ticks: u32,
+
+    snap: hypr::Snapshot,
+    snap_busy: bool,
+    snap_again: bool,
+    pins: Vec<dock::Pin>,
+    keys: Vec<dock::Key>,
+    /// Icon file per window class (lower case), looked up once.
+    icons: HashMap<String, Option<PathBuf>>,
+    hover: Option<usize>,
+    scales: Vec<Spring>,
+
+    st: status::Status,
+    updates: usize,
+    notified: usize,
+    notes: Vec<Note>,
+    tail: notify::Tail,
+
+    surfaces: HashMap<Id, Kind>,
+    open: Option<Open>,
+    power: bool,
+}
+
+impl Shell {
+    fn new() -> (Self, Task<Msg>) {
+        let mut clock = Clock::new();
+        let now = clock.now();
+        let mut tail = notify::Tail::default();
+        let mut notes = tail.poll();
+        notes.reverse();
+        notes.truncate(notify::KEEP);
+        let dock_id = Id::unique();
+        let mut s = Shell {
+            mode: Mode::load(),
+            look_mtime: look_mtime(),
+            clock,
+            now,
+            unix: trip::timex::unix_now(),
+            ticks: 0,
+            snap: hypr::Snapshot::default(),
+            snap_busy: true,
+            snap_again: false,
+            pins: dock::load_pins(),
+            keys: Vec::new(),
+            icons: HashMap::new(),
+            hover: None,
+            scales: vec![Spring::new(1.0); dock::MAX],
+            st: status::Status::default(),
+            updates: 0,
+            notified: 0,
+            notes,
+            tail,
+            surfaces: HashMap::from([(dock_id, Kind::Dock)]),
+            open: None,
+            power: false,
+        };
+        s.rebuild_keys();
+        let dock = Task::done(Msg::NewLayerShell {
+            settings: NewLayerShellSettings {
+                size: Some(DOCK_SURFACE),
+                layer: Layer::Top,
+                anchor: Anchor::Bottom,
+                exclusive_zone: Some(DOCK_SURFACE.1 as i32),
+                keyboard_interactivity: KeyboardInteractivity::None,
+                namespace: Some("tripppin-dock".into()),
+                ..Default::default()
+            },
+            id: dock_id,
+        });
+        let snapshot = Task::perform(async { hypr::snapshot() }, Msg::Hypr);
+        let st = Task::perform(async { status::read(&status::Status::default(), true) }, Msg::Status);
+        (s, Task::batch([dock, snapshot, st]))
+    }
+
+    fn p(&self) -> &'static Palette {
+        self.mode.palette()
+    }
+
+    /// The dock's keys from the pins and the open windows, with icons for any new class.
+    fn rebuild_keys(&mut self) {
+        let focused = self.snap.active.as_ref().map_or("", |a| a.0.as_str());
+        self.keys = dock::merge(&self.pins, &self.snap.clients, focused);
+        for k in self.keys.iter().filter(|k| k.glyph.is_none()) {
+            self.icons.entry(k.class.to_lowercase()).or_insert_with(|| {
+                let name = dock::icon_name(&k.class, &k.exec).unwrap_or_else(|| k.class.to_lowercase());
+                dock::find_icon(&name)
+            });
+        }
+    }
+
+    fn app_name(&self) -> String {
+        match &self.snap.active {
+            Some((class, _)) => self
+                .keys
+                .iter()
+                .find(|k| k.class.eq_ignore_ascii_case(class))
+                .map_or_else(|| class.clone(), |k| k.name.clone()),
+            None => "Desktop".into(),
+        }
+        .to_uppercase()
+    }
+
+    fn open_panel(&mut self, menu: bool) -> Task<Msg> {
+        let (catcher, quick, log) = (Id::unique(), Id::unique(), Id::unique());
+        let mut ids = vec![catcher];
+        let new = |settings, id| Task::done(Msg::NewLayerShell { settings, id });
+        let layer = |size, anchor, margin, kb, ns: &str| NewLayerShellSettings {
+            size: Some(size),
+            layer: Layer::Overlay,
+            anchor,
+            exclusive_zone: Some(-1),
+            margin: Some(margin),
+            keyboard_interactivity: kb,
+            namespace: Some(ns.into()),
+            ..Default::default()
+        };
+        self.surfaces.insert(catcher, Kind::Catcher);
+        let mut tasks = vec![new(
+            layer((0, 0), Anchor::all(), (0, 0, 0, 0), KeyboardInteractivity::Exclusive, "tripppin-catcher"),
+            catcher,
+        )];
+        if menu {
+            self.surfaces.insert(quick, Kind::Menu);
+            ids.push(quick);
+            let size = (MENU_W + SHADOW, MENU_ROW * MENU_ITEMS as u32 + MENU_ITEMS as u32 + SHADOW);
+            tasks.push(new(
+                layer(
+                    size,
+                    Anchor::Top | Anchor::Left,
+                    (BAR_H as i32, 0, 0, 0),
+                    KeyboardInteractivity::None,
+                    "tripppin-menu",
+                ),
+                quick,
+            ));
+        } else {
+            self.power = false;
+            self.surfaces.insert(quick, Kind::Quick);
+            self.surfaces.insert(log, Kind::Log);
+            ids.extend([quick, log]);
+            tasks.push(new(
+                layer(
+                    (PANEL_W as u32 + GAP + SHADOW, PANEL_H + SHADOW),
+                    Anchor::Top | Anchor::Right,
+                    (PANEL_TOP, 0, 0, 0),
+                    KeyboardInteractivity::None,
+                    "tripppin-quick",
+                ),
+                quick,
+            ));
+            tasks.push(new(
+                layer(
+                    (PANEL_W as u32 + GAP + SHADOW, self.log_height()),
+                    Anchor::Top | Anchor::Right,
+                    (self.log_top(), 0, 0, 0),
+                    KeyboardInteractivity::None,
+                    "tripppin-log",
+                ),
+                log,
+            ));
+        }
+        self.open = Some(Open { ids, quick, log });
+        let mut chain = Task::none();
+        for t in tasks {
+            chain = chain.chain(t);
+        }
+        if menu {
+            chain
+        } else {
+            let prev = self.st.clone();
+            chain.chain(Task::perform(async move { status::read(&prev, true) }, Msg::Status))
+        }
+    }
+
+    fn close_panel(&mut self) -> Task<Msg> {
+        self.power = false;
+        let Some(open) = self.open.take() else { return Task::none() };
+        Task::batch(open.ids.into_iter().rev().map(window::close))
+    }
+
+    fn quick_height(&self) -> u32 {
+        PANEL_H + if self.power { POWER_ROW } else { 0 }
+    }
+
+    fn log_top(&self) -> i32 {
+        PANEL_TOP + (self.quick_height() + SHADOW) as i32
+    }
+
+    fn log_height(&self) -> u32 {
+        let shown = self.notes.len().clamp(1, LOG_SHOWN);
+        1 + 40 + shown as u32 * NOTE_H as u32 + SHADOW
+    }
+}
+
+fn look_mtime() -> Option<SystemTime> {
+    std::fs::metadata(trip::paths::config_dir().join("appearance.json")).and_then(|m| m.modified()).ok()
+}
+
+/// Runs a shell command detached, with `tripppin-desktop` meaning this very program.
+fn spawn(cmd: &str) {
+    let cmd = match (cmd.strip_prefix("tripppin-desktop"), std::env::current_exe()) {
+        (Some(rest), Ok(exe)) => format!("{}{rest}", exe.display()),
+        _ => cmd.to_string(),
+    };
+    std::thread::spawn(move || {
+        let child = std::process::Command::new("sh")
+            .args(["-c", &cmd])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if let Ok(mut c) = child {
+            let _ = c.wait();
+        }
+    });
+}
+
+// ---- messages ---------------------------------------------------------------------------
+
+#[to_layer_message(multi)]
+#[derive(Debug, Clone)]
+enum Msg {
+    Tick,
+    Frame(Instant),
+    Hypr(Option<hypr::Snapshot>),
+    HyprEvent,
+    Status(status::Status),
+    Updates(Option<usize>),
+    Noop,
+    WindowClosed(Id),
+    OpenQuick,
+    OpenMenu,
+    ClosePanel,
+    Hover(Option<usize>),
+    DockClick(usize),
+    Workspace(i64),
+    /// Run a command (and close whatever panel is open).
+    Run(String),
+    Toggle(Switch),
+    Bright(u8),
+    Volume(u8),
+    PowerRow,
+    ClearLog,
+}
+
+fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
+    match m {
+        Msg::Tick => return tick(s),
+        Msg::Frame(now) => {
+            for sp in &mut s.scales {
+                sp.tick(now);
+            }
+        }
+        Msg::Hypr(snap) => {
+            if let Some(snap) = snap {
+                s.snap = snap;
+            }
+            s.rebuild_keys();
+            s.snap_busy = false;
+            if std::mem::take(&mut s.snap_again) {
+                s.snap_busy = true;
+                return Task::perform(async { hypr::snapshot() }, Msg::Hypr);
+            }
+        }
+        Msg::HyprEvent => {
+            if s.snap_busy {
+                s.snap_again = true;
+            } else {
+                s.snap_busy = true;
+                return Task::perform(async { hypr::snapshot() }, Msg::Hypr);
+            }
+        }
+        Msg::Status(st) => s.st = st,
+        Msg::Updates(n) => {
+            if let Some(n) = n {
+                s.updates = n;
+                if n > 0 && n != s.notified {
+                    s.notified = n;
+                    notify::append(&Note {
+                        t: s.unix,
+                        src: "SYSTEM · UPDATES".into(),
+                        body: format!("{n} package{} can be updated.", if n == 1 { "" } else { "s" }),
+                        action: Some("OPEN UPDATES".into()),
+                        cmd: Some("tripppin-desktop settings updates".into()),
+                        tone: Some("signal".into()),
+                    });
+                }
+            }
+        }
+        Msg::WindowClosed(id) => {
+            s.surfaces.remove(&id);
+        }
+        Msg::OpenQuick | Msg::OpenMenu => {
+            // The catcher swallows the click that would have toggled it, so a click on an
+            // already open panel's button lands there instead; this only opens.
+            if s.open.is_none() {
+                return s.open_panel(matches!(m, Msg::OpenMenu));
+            }
+            return s.close_panel();
+        }
+        Msg::ClosePanel => return s.close_panel(),
+        Msg::Hover(h) => {
+            if let Some(old) = s.hover {
+                s.scales[old].to(1.0);
+            }
+            if let Some(i) = h {
+                s.scales[i].to(1.14);
+            }
+            s.hover = h;
+        }
+        Msg::DockClick(i) => {
+            let Some(k) = s.keys.get(i) else { return Task::none() };
+            let (class, exec, running) = (k.class.clone(), k.exec.clone(), k.running);
+            // A little press: shrink, then spring back.
+            s.scales[i].value = 0.82;
+            s.scales[i].to(if s.hover == Some(i) { 1.14 } else { 1.0 });
+            std::thread::spawn(move || {
+                if running {
+                    hypr::dispatch(&format!("focuswindow class:^({})$", class));
+                } else if !exec.is_empty() {
+                    hypr::dispatch(&format!("exec {exec}"));
+                }
+            });
+        }
+        Msg::Workspace(n) => {
+            std::thread::spawn(move || hypr::dispatch(&format!("workspace {n}")));
+        }
+        Msg::Run(cmd) => {
+            spawn(&cmd);
+            return s.close_panel();
+        }
+        Msg::Toggle(sw) => return toggle(s, sw),
+        Msg::Bright(p) => {
+            s.st.bright = Some(p);
+            std::thread::spawn(move || {
+                trip::sysx::set_brightness(p);
+            });
+        }
+        Msg::Volume(p) => {
+            s.st.vol = Some((p, false));
+            std::thread::spawn(move || {
+                trip::sysx::set_mute(false);
+                trip::sysx::set_volume(p);
+            });
+        }
+        Msg::PowerRow => {
+            s.power = !s.power;
+            if let Some(o) = &s.open {
+                return Task::done(Msg::SizeChange {
+                    id: o.quick,
+                    size: (PANEL_W as u32 + GAP + SHADOW, s.quick_height() + SHADOW),
+                })
+                .chain(Task::done(Msg::MarginChange { id: o.log, margin: (s.log_top(), 0, 0, 0) }));
+            }
+        }
+        Msg::ClearLog => {
+            notify::clear();
+            s.notes.clear();
+            s.tail = notify::Tail::default();
+            if let Some(o) = &s.open {
+                return Task::done(Msg::SizeChange {
+                    id: o.log,
+                    size: (PANEL_W as u32 + GAP + SHADOW, s.log_height()),
+                });
+            }
+        }
+        Msg::Noop => {}
+        _ => unreachable!(),
+    }
+    Task::none()
+}
+
+fn tick(s: &mut Shell) -> Task<Msg> {
+    s.ticks = s.ticks.wrapping_add(1);
+    s.now = s.clock.now();
+    s.unix = trip::timex::unix_now();
+    let mut tasks = Vec::new();
+
+    let m = look_mtime();
+    if m != s.look_mtime {
+        s.look_mtime = m;
+        s.mode = Mode::load();
+    }
+
+    let new = s.tail.poll();
+    if !new.is_empty() {
+        for n in new {
+            s.notes.insert(0, n);
+        }
+        s.notes.truncate(notify::KEEP);
+        if let Some(o) = &s.open {
+            tasks
+                .push(Task::done(Msg::SizeChange { id: o.log, size: (PANEL_W as u32 + GAP + SHADOW, s.log_height()) }));
+        }
+    }
+
+    if s.ticks.is_multiple_of(STATUS_EVERY) {
+        let prev = s.st.clone();
+        tasks.push(Task::perform(async move { status::read(&prev, false) }, Msg::Status));
+    }
+    let minutes = s.ticks / MINUTE;
+    if s.ticks.is_multiple_of(MINUTE) && (minutes == 1 || minutes.is_multiple_of(UPDATES_EVERY)) {
+        tasks.push(Task::perform(async { status::check_updates() }, Msg::Updates));
+    }
+    Task::batch(tasks)
+}
+
+fn toggle(s: &mut Shell, sw: Switch) -> Task<Msg> {
+    let mut prev = s.st.clone();
+    match sw {
+        Switch::Dark => {
+            s.mode = if s.mode == Mode::Dark { Mode::Light } else { Mode::Dark };
+            let mode = s.mode;
+            std::thread::spawn(move || status::set_mode(mode));
+            return Task::none();
+        }
+        Switch::Wifi => {
+            s.st.wifi_on = !s.st.wifi_on;
+            prev.wifi_on = s.st.wifi_on;
+        }
+        Switch::Bluetooth => {
+            s.st.bt_on = !s.st.bt_on;
+            prev.bt_on = s.st.bt_on;
+        }
+        Switch::Mic => {
+            s.st.mic_muted = !s.st.mic_muted;
+            prev.mic_muted = s.st.mic_muted;
+        }
+        Switch::Saver => {
+            s.st.saver = !s.st.saver;
+            prev.saver = s.st.saver;
+        }
+    }
+    let want = s.st.clone();
+    Task::perform(
+        async move {
+            match sw {
+                Switch::Wifi => status::set_wifi(want.wifi_on),
+                Switch::Bluetooth => status::set_bluetooth(want.bt_on),
+                Switch::Mic => status::set_mic_mute(want.mic_muted),
+                Switch::Saver => status::set_saver(want.saver),
+                Switch::Dark => true,
+            };
+            status::read(&prev, true)
+        },
+        Msg::Status,
+    )
+}
+
+// ---- subscriptions ----------------------------------------------------------------------
+
+fn subscription(s: &Shell) -> Subscription<Msg> {
+    let mut subs = vec![
+        iced::time::every(TICK).map(|_| Msg::Tick),
+        Subscription::run(hypr_events),
+        window::close_events().map(Msg::WindowClosed),
+    ];
+    if s.scales.iter().any(Spring::moving) {
+        subs.push(window::frames().map(Msg::Frame));
+    }
+    if s.open.is_some() {
+        subs.push(event::listen_with(|e, _, _| match e {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) => Some(Msg::ClosePanel),
+            _ => None,
+        }));
+    }
+    Subscription::batch(subs)
+}
+
+/// Hyprland's events, as a stream: a thread reads the socket, this forwards what matters.
+fn hypr_events() -> impl iced::futures::Stream<Item = Msg> {
+    iced::stream::channel(8, async |mut out: iced::futures::channel::mpsc::Sender<Msg>| {
+        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<()>();
+        std::thread::spawn(move || hypr::listen(|| tx.unbounded_send(()).is_ok()));
+        while rx.next().await.is_some() {
+            if out.send(Msg::HyprEvent).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+// ---- views ------------------------------------------------------------------------------
+
+fn view(s: &Shell, id: Id) -> El<'_, Msg> {
+    match s.surfaces.get(&id) {
+        None => bar(s),
+        Some(Kind::Dock) => dock_view(s),
+        Some(Kind::Catcher) => mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+            .on_press(Msg::ClosePanel)
+            .on_right_press(Msg::ClosePanel)
+            .into(),
+        Some(Kind::Quick) => quick(s),
+        Some(Kind::Log) => log(s),
+        Some(Kind::Menu) => menu(s),
+    }
+}
+
+fn fill(c: Color) -> container::Style {
+    container::Style { background: Some(Background::Color(c)), ..Default::default() }
+}
+
+fn line(c: Color) -> Border {
+    Border { color: c, width: 1.0, radius: 0.0.into() }
+}
+
+/// A button with no look of its own but a lift on hover.
+fn flat<'a>(content: impl Into<El<'a, Msg>>, p: &'static Palette, on: Option<Msg>) -> button::Button<'a, Msg> {
+    button(content)
+        .padding(0)
+        .style(move |_, st| button::Style {
+            background: matches!(st, button::Status::Hovered | button::Status::Pressed)
+                .then_some(Background::Color(p.raised)),
+            text_color: p.text,
+            ..Default::default()
+        })
+        .on_press_maybe(on)
+}
+
+/// A bar cell: its content centred, a hairline on the left.
+fn cell<'a>(content: impl Into<El<'a, Msg>>, pad: f32, p: &'static Palette) -> El<'a, Msg> {
+    row![kit::vrule(p.line), container(content).padding(Padding::from([0.0, pad])).center_y(Length::Fill)]
+        .height(Length::Fill)
+        .into()
+}
+
+fn logo_svg(p: &Palette) -> svg::Handle {
+    let hex = |c: Color| {
+        let [r, g, b, _] = c.into_rgba8();
+        format!("#{r:02x}{g:02x}{b:02x}")
+    };
+    svg::Handle::from_memory(
+        format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="27 12 146 175"><path d="M58.32 70.84 A60 60 0 1 0 141.68 70.84" fill="none" stroke="{}" stroke-width="22"/><path d="M100 14 106.11 43.89 136 50 106.11 56.11 100 86 93.89 56.11 64 50 93.89 43.89Z" fill="{}"/></svg>"#,
+        hex(p.text),
+        hex(p.spark)
+        )
+        .into_bytes(),
+    )
+}
+
+fn bar(s: &Shell) -> El<'_, Msg> {
+    let p = s.p();
+    let t = |x: String| kit::mono(x, 11.5, p.text);
+
+    let menu = flat(
+        row![svg(logo_svg(p)).width(14).height(17), text("TRIPPPIN").font(LABEL_BOLD).size(11.5).color(p.text)]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .padding(Padding::from([0.0, 16.0])),
+        p,
+        Some(Msg::OpenMenu),
+    )
+    .height(Length::Fill);
+
+    let top = s.snap.workspaces.iter().copied().max().unwrap_or(1).max(s.snap.workspace).max(3);
+    let squares = (1..=top).fold(row![].spacing(4).align_y(Alignment::Center), |r, n| {
+        let on = n == s.snap.workspace;
+        let (fg, bg, bd) = if on { (p.inset, p.text, p.text) } else { (p.muted, Color::TRANSPARENT, p.line_strong) };
+        let sq = container(text(n.to_string()).font(if on { LABEL_BOLD } else { LABEL }).size(11.5).color(fg))
+            .width(22)
+            .height(18)
+            .center(Length::Shrink)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(bg)),
+                border: line(bd),
+                ..Default::default()
+            });
+        r.push(button(sq).padding(0).style(|_, _| button::Style::default()).on_press(Msg::Workspace(n)))
+    });
+
+    let ask = button(
+        row![
+            kit::led(p.spark, 6.0),
+            text("ASK").font(LABEL).size(11.5).color(p.text),
+            text("SUPER SPACE").font(LABEL).size(11.5).color(p.dim)
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .padding(Padding::from([0.0, 12.0]))
+    .style(move |_, st| button::Style {
+        background: Some(Background::Color(if matches!(st, button::Status::Hovered) { p.panel } else { p.raised })),
+        text_color: p.text,
+        border: line(p.line_strong),
+        ..Default::default()
+    })
+    .on_press(Msg::Run("tripppin-desktop ask".into()));
+
+    let mut status_row = row![].height(Length::Fill);
+    if s.updates > 0 {
+        status_row = status_row.push(cell(
+            row![kit::led(p.signal, 6.0), kit::mono(format!("UPD {}", s.updates), 11.5, p.signal)]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            14.0,
+            p,
+        ));
+    }
+    status_row = status_row.push(cell(
+        t(format!("NET {}", s.st.net.as_deref().map_or("—".to_string(), str::to_uppercase))),
+        14.0,
+        p,
+    ));
+    if let Some((v, muted)) = s.st.vol {
+        status_row = status_row.push(cell(t(if muted { "VOL MUTE".into() } else { format!("VOL {v}") }), 14.0, p));
+    }
+    if let Some(b) = s.st.bat {
+        status_row = status_row.push(cell(t(format!("BAT {b}")), 14.0, p));
+    }
+    status_row = status_row.push(cell(
+        row![
+            text(s.now.hhmm()).font(LABEL_BOLD).size(11.5).color(p.text),
+            kit::mono(short_date(&s.now), 11.5, p.muted)
+        ]
+        .spacing(8),
+        16.0,
+        p,
+    ));
+    let status_btn = flat(status_row, p, Some(Msg::OpenQuick)).height(Length::Fill);
+
+    let content = row![
+        menu,
+        cell(t(s.app_name()), 16.0, p),
+        cell(squares, 14.0, p),
+        Space::new().width(Length::Fill),
+        container(ask).padding(Padding::from([6.0, 0.0])),
+        Space::new().width(Length::Fill),
+        status_btn,
+    ]
+    .height(Length::Fixed(BAR_H as f32 - 1.0))
+    .align_y(Alignment::Center);
+    column![content, kit::rule(p.line)].into()
+}
+
+fn dock_view(s: &Shell) -> El<'_, Msg> {
+    let p = s.p();
+    let mut keys = row![].height(Length::Fill);
+    for (i, k) in s.keys.iter().enumerate() {
+        if i > 0 {
+            keys = keys.push(kit::vrule(p.line));
+        }
+        keys = keys.push(dock_key(s, i, k));
+    }
+    let plate = container(keys).width(DOCK_W as f32).height(DOCK_H as f32).style(move |_| container::Style {
+        background: Some(Background::Color(p.panel)),
+        border: line(p.line_strong),
+        ..Default::default()
+    });
+    let frame = container(plate).padding(4).style(move |_| fill(p.inset));
+    container(frame)
+        .center_x(Length::Fill)
+        .align_bottom(Length::Fill)
+        .padding(Padding { bottom: 4.0, ..Padding::ZERO })
+        .into()
+}
+
+fn dock_key<'a>(s: &'a Shell, i: usize, k: &'a dock::Key) -> El<'a, Msg> {
+    let p = s.p();
+    let scale = s.scales[i].value.max(0.0);
+    let size = 34.0 * scale;
+    let art: El<'a, Msg> = if let Some(g) = &k.glyph {
+        container(text(g.clone()).font(LABEL_BOLD).size(13.0 * scale.max(0.5)).color(p.text))
+            .width(size)
+            .height(size)
+            .center(Length::Shrink)
+            .style(move |_| container::Style { border: line(p.text), ..Default::default() })
+            .into()
+    } else if let Some(Some(path)) = s.icons.get(&k.class.to_lowercase()) {
+        if path.extension().is_some_and(|e| e == "svg") {
+            svg(svg::Handle::from_path(path)).width(size).height(size).into()
+        } else {
+            image(image::Handle::from_path(path)).width(size).height(size).into()
+        }
+    } else {
+        let initial = k.name.chars().next().unwrap_or('?').to_uppercase().to_string();
+        container(text(initial).font(LABEL_BOLD).size(13.0 * scale.max(0.5)).color(p.muted))
+            .width(size)
+            .height(size)
+            .center(Length::Shrink)
+            .style(move |_| container::Style { border: line(p.line_strong), ..Default::default() })
+            .into()
+    };
+    // The art sits in a fixed box so growing it never moves the label.
+    let art = container(art).width(42).height(42).center(Length::Shrink);
+    let led = if k.focused {
+        p.signal
+    } else if k.running {
+        p.text
+    } else {
+        p.line
+    };
+    let body = stack![
+        container(column![art, kit::mono(&k.label, 9.0, p.muted)].spacing(2).align_x(Alignment::Center))
+            .center(Length::Fill),
+        container(kit::mono(format!("F{}", i + 1), 9.0, p.dim)).padding(6),
+        container(kit::led(led, 5.0)).width(Length::Fill).align_x(Alignment::End).padding(7),
+    ];
+    let focused = k.focused;
+    mouse_area(
+        button(body)
+            .width(KEY_W)
+            .height(Length::Fill)
+            .padding(0)
+            .style(move |_, st| button::Style {
+                background: (focused || matches!(st, button::Status::Hovered | button::Status::Pressed))
+                    .then_some(Background::Color(p.raised)),
+                text_color: p.text,
+                ..Default::default()
+            })
+            .on_press(Msg::DockClick(i)),
+    )
+    .on_enter(Msg::Hover(Some(i)))
+    .on_exit(Msg::Hover(None))
+    .into()
+}
+
+/// The panel's shell: a floating body with room right and below for the gap and shadow.
+fn panel_frame<'a>(body: impl Into<El<'a, Msg>>, p: &'static Palette, shadow: bool) -> El<'a, Msg> {
+    let body = body.into();
+    let boxed: El<'a, Msg> = if shadow {
+        kit::floating(body, p).width(PANEL_W).into()
+    } else {
+        kit::panel(body, p.inset, p.line_strong).width(PANEL_W).into()
+    };
+    container(boxed)
+        .width(Length::Fill)
+        .align_x(Alignment::End)
+        .padding(Padding { right: (GAP + SHADOW) as f32, bottom: SHADOW as f32, ..Padding::ZERO })
+        .into()
+}
+
+fn quick(s: &Shell) -> El<'_, Msg> {
+    let p = s.p();
+    let st = &s.st;
+    let net = st.net.as_deref().map_or("OFF".to_string(), |n| n.to_uppercase().chars().take(9).collect());
+    let keys: [(&str, String, bool, Option<Msg>); 8] = [
+        (
+            "WI-FI",
+            if st.wifi_on || st.net.is_some() { net } else { "OFF".into() },
+            st.wifi_on || st.net.is_some(),
+            Some(Msg::Toggle(Switch::Wifi)),
+        ),
+        ("BT", if st.bt_on { "ON" } else { "OFF" }.into(), st.bt_on, Some(Msg::Toggle(Switch::Bluetooth))),
+        ("FOCUS", "—".into(), false, None),
+        (
+            "DARK",
+            if s.mode == Mode::Dark { "ON" } else { "OFF" }.into(),
+            s.mode == Mode::Dark,
+            Some(Msg::Toggle(Switch::Dark)),
+        ),
+        ("MIC", if st.mic_muted { "MUTED" } else { "LIVE" }.into(), !st.mic_muted, Some(Msg::Toggle(Switch::Mic))),
+        ("SAVER", if st.saver { "ON" } else { "OFF" }.into(), st.saver, Some(Msg::Toggle(Switch::Saver))),
+        ("VPN", "—".into(), false, None),
+        ("CAST", "—".into(), false, None),
+    ];
+    let mut grid = column![];
+    for (r, chunk) in keys.chunks(4).enumerate() {
+        let mut line_row = row![].height(86);
+        for (i, (name, state, on, msg)) in chunk.iter().enumerate() {
+            if i > 0 {
+                line_row = line_row.push(kit::vrule(p.line));
+            }
+            line_row = line_row.push(toggle_key(name, state, *on, msg.clone(), p));
+        }
+        grid = grid.push(line_row);
+        if r == 0 {
+            grid = grid.push(kit::rule(p.line));
+        }
+    }
+
+    let fader = |name: &str, value: Option<u8>, set: fn(u8) -> Msg| {
+        let lit = value.map_or(0, |v| (usize::from(v).min(100) * FADER_CELLS).div_ceil(100));
+        let mut cells = row![].spacing(2).width(Length::Fill);
+        for i in 0..FADER_CELLS {
+            let c = if i < lit { p.text } else { p.line };
+            let pct = ((i + 1) * 100 / FADER_CELLS) as u8;
+            let cell = container(Space::new().width(Length::Fill).height(18)).style(move |_| fill(c));
+            cells =
+                cells.push(if value.is_some() { mouse_area(cell).on_press(set(pct)).into() } else { El::from(cell) });
+        }
+        row![
+            container(kit::mono(name, 10.5, p.muted)).width(54),
+            cells,
+            container(kit::mono(value.map_or("—".to_string(), |v| v.to_string()), 10.5, p.text))
+                .width(36)
+                .align_x(Alignment::End)
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+    };
+    let faders = container(
+        column![fader("DISPLAY", st.bright, Msg::Bright), fader("SOUND", st.vol.map(|v| v.0), Msg::Volume)].spacing(14),
+    )
+    .padding(16);
+
+    let (model, ready) = &st.model;
+    let model_row = container(
+        row![
+            kit::led(if *ready { p.spark } else { p.dim }, 6.0),
+            kit::mono(format!("MODEL {}", if model.is_empty() { "—" } else { model }).to_uppercase(), 11.0, p.text),
+            Space::new().width(Length::Fill),
+            flat(kit::mono("CHANGE ›", 10.5, p.dim), p, Some(Msg::Run("tripppin-desktop settings ai".into())))
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .padding(Padding::from([0.0, 16.0]))
+    .height(40);
+
+    let action = |name: &str, c: Color, msg: Msg| {
+        flat(container(kit::mono(name, 10.5, c)).center(Length::Fill), p, Some(msg)).width(Length::Fill).height(40)
+    };
+    let actions = row![
+        action("LOCK", p.muted, Msg::Run("tripppin-desktop lock || loginctl lock-session".into())),
+        kit::vrule(p.line),
+        action("SETTINGS", p.muted, Msg::Run("tripppin-desktop settings".into())),
+        kit::vrule(p.line),
+        action("POWER", p.signal, Msg::PowerRow),
+    ]
+    .height(40);
+
+    let mut all = column![
+        grid,
+        kit::rule(p.line_strong),
+        faders,
+        kit::rule(p.line_strong),
+        model_row,
+        kit::rule(p.line_strong),
+        actions
+    ];
+    if s.power {
+        all = all.push(kit::rule(p.line_strong)).push(
+            row![
+                action("RESTART", p.signal, Msg::Run("doas -n /sbin/reboot".into())),
+                kit::vrule(p.line),
+                action("SHUT DOWN", p.signal, Msg::Run("doas -n /sbin/poweroff".into())),
+            ]
+            .height(40),
+        );
+    }
+    panel_frame(container(all).height(Length::Fixed(s.quick_height() as f32 - 2.0)), p, true)
+}
+
+fn toggle_key<'a>(name: &str, state: &str, on: bool, msg: Option<Msg>, p: &'static Palette) -> El<'a, Msg> {
+    let (bg, fg, led) = if on { (p.text, p.inset, p.signal) } else { (Color::TRANSPARENT, p.text, p.line_strong) };
+    let inert = msg.is_none();
+    let body = column![
+        kit::led(led, 6.0),
+        Space::new().height(Length::Fill),
+        text(name.to_string()).font(LABEL_BOLD).size(10.5).color(fg),
+        text(state.to_string()).font(LABEL).size(10.5).color(Color { a: 0.65, ..fg }),
+    ]
+    .width(Length::Fill)
+    .height(Length::Fill);
+    button(body)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(10)
+        .style(move |_, st| button::Style {
+            background: Some(Background::Color(if !on && !inert && matches!(st, button::Status::Hovered) {
+                p.raised
+            } else {
+                bg
+            })),
+            text_color: if inert { p.dim } else { fg },
+            ..Default::default()
+        })
+        .on_press_maybe(msg)
+        .into()
+}
+
+fn log(s: &Shell) -> El<'_, Msg> {
+    let p = s.p();
+    let n = s.notes.len();
+    let head = container(
+        row![
+            kit::mono(format!("LOG · {n}"), 10.5, p.text),
+            Space::new().width(Length::Fill),
+            flat(kit::mono("CLEAR", 10.5, p.dim), p, (n > 0).then_some(Msg::ClearLog))
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding(Padding::from([0.0, 14.0]))
+    .center_y(40);
+    let mut col = column![head, kit::rule(p.line_strong)];
+    if n == 0 {
+        col = col.push(
+            container(kit::mono("NO NOTIFICATIONS", 10.5, p.dim)).padding(Padding::from([0.0, 14.0])).center_y(NOTE_H),
+        );
+    }
+    for note in s.notes.iter().take(LOG_SHOWN) {
+        let tone = match note.tone.as_deref() {
+            Some("spark") => p.spark,
+            Some("signal") => p.signal,
+            _ => p.text,
+        };
+        let mut body =
+            column![kit::mono(&note.src, 10.5, tone), text(note.body.clone()).font(UI).size(14).color(p.text),]
+                .spacing(6);
+        if let Some(a) = &note.action {
+            let cmd = note.cmd.clone();
+            body = body.push(
+                button(kit::mono(a, 10.5, p.text))
+                    .padding(Padding::from([5.0, 10.0]))
+                    .style(move |_, st| button::Style {
+                        background: matches!(st, button::Status::Hovered).then_some(Background::Color(p.raised)),
+                        text_color: p.text,
+                        border: line(p.line_strong),
+                        ..Default::default()
+                    })
+                    .on_press_maybe(cmd.map(Msg::Run)),
+            );
+        }
+        col = col.push(
+            container(row![
+                container(kit::mono(notify::age(s.unix, note.t), 10.5, tone)).width(52).padding(Padding {
+                    left: 14.0,
+                    top: 12.0,
+                    ..Padding::ZERO
+                }),
+                container(body).width(Length::Fill).padding(Padding { right: 14.0, top: 12.0, ..Padding::ZERO })
+            ])
+            .height(NOTE_H)
+            .clip(true),
+        );
+        col = col.push(kit::rule(p.line));
+    }
+    panel_frame(col, p, false)
+}
+
+fn menu(s: &Shell) -> El<'_, Msg> {
+    let p = s.p();
+    let items: [(&str, &str); MENU_ITEMS] = [
+        ("ABOUT", "tripppin-desktop settings about"),
+        ("SETTINGS", "tripppin-desktop settings"),
+        ("LOCK", "tripppin-desktop lock || loginctl lock-session"),
+        ("RESTART", "doas -n /sbin/reboot"),
+        ("SHUT DOWN", "doas -n /sbin/poweroff"),
+    ];
+    let mut col = column![];
+    for (i, (name, cmd)) in items.iter().enumerate() {
+        if i > 0 {
+            col = col.push(kit::rule(p.line));
+        }
+        let c = if i >= 3 { p.signal } else { p.text };
+        col = col.push(
+            flat(
+                container(kit::mono(name, 11.0, c)).padding(Padding::from([0.0, 16.0])).center_y(Length::Fill),
+                p,
+                Some(Msg::Run((*cmd).to_string())),
+            )
+            .width(Length::Fill)
+            .height(MENU_ROW),
+        );
+    }
+    container(kit::floating(col, p).width(MENU_W as f32))
+        .padding(Padding { right: SHADOW as f32, bottom: SHADOW as f32, ..Padding::ZERO })
+        .into()
+}

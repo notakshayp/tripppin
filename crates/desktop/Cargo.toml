@@ -24,7 +24,10 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "wayland", "crisp", "thread-pool", "svg", "image", "tokio", "advanced", "fira-sans"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# winit and softbuffer need a display backend picked on Linux.
+iced = { version = "0.14", default-features = false, features = ["wayland"] }
 iced_layershell = "0.19"
+zbus = "5"
 
 [lints]
 workspace = true

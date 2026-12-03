@@ -1,0 +1,43 @@
+//! The shell: a top bar, a dock, quick settings and the notification log, each a Wayland layer
+//! surface of one process, on Hyprland.
+
+// The drawing is Linux-only; on other systems the parts it uses (and their tests) still build.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+mod dock;
+mod hypr;
+mod notify;
+mod status;
+#[cfg(target_os = "linux")]
+mod ui;
+
+use trip::timex::{Local, WEEKDAYS};
+
+#[cfg(target_os = "linux")]
+pub fn run() -> anyhow::Result<()> {
+    ui::run()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run() -> anyhow::Result<()> {
+    eprintln!("the shell runs on Linux (Wayland)");
+    std::process::exit(1);
+}
+
+/// "THU 03.12": the weekday and day.month the bar shows beside the clock.
+pub fn short_date(t: &Local) -> String {
+    format!("{} {:02}.{:02}", WEEKDAYS[t.weekday as usize % 7][..3].to_uppercase(), t.day, t.month)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bar_date_is_weekday_then_day_and_month() {
+        // 2026-12-03 was a Thursday.
+        let t = trip::timex::from_unix(trip::timex::days_from_civil(2026, 12, 3) * 86400 + 9 * 3600 + 41 * 60);
+        assert_eq!(short_date(&t), "THU 03.12");
+        assert_eq!(t.hhmm(), "09:41");
+    }
+}
