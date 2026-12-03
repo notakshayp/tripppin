@@ -16,6 +16,8 @@ fi
 echo "tripppin: updating"
 apk update
 apk upgrade -a
-# The model service picks up a new version when it restarts.
+# The model service picks up a new version when it restarts; a new version may also fix a GPU
+# that couldn't run models before, so it gets another try.
+rm -f /var/lib/tripppin/models/.gpu-failed
 rc-service tripppin-llm restart >/dev/null 2>&1 || true
 echo "tripppin: up to date. restart the computer to use everything new."

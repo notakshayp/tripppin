@@ -1,7 +1,7 @@
 # Maintainer: Tripppin <hello@trippp.in>
 pkgname=tripppin-base
 pkgver=0.1.0
-pkgrel=7
+pkgrel=8
 pkgdesc="Tripppin base system: invisible sway compositor, foot, autologin, fonts, tuning"
 url="https://trippp.in"
 arch="noarch"

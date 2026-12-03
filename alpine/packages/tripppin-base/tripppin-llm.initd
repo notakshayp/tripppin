@@ -10,26 +10,57 @@ depend() {
 	after udev udev-trigger modules net
 }
 
-# trip picks the model (the one chosen in Models, else the best installed) and sizes the
-# context and GPU offload for this machine (Vulkan when there is a GPU, else CPU).
+# trip picks the model (the one chosen in Models, else the best installed), sizes the context
+# and GPU offload for this machine, and then becomes llama-server, so the pidfile is the
+# server itself. A GPU that can't run it shows within seconds: note that, and start again on
+# the processor (trip reads the note).
+start_server() {
+	HOME=/var/lib/tripppin start-stop-daemon --start --background --make-pidfile \
+		--pidfile "$pidfile" --stdout "$logfile" --stderr "$logfile" \
+		--exec /usr/bin/trip -- model serve
+}
+
+# Every llama-server, asked politely and then not; waits until they're gone.
+stop_strays() {
+	pkill -f "^/usr/bin/llama-server" >/dev/null 2>&1 || return 0
+	i=0
+	while [ $i -lt 20 ] && pgrep -f "^/usr/bin/llama-server" >/dev/null; do sleep 0.5; i=$((i + 1)); done
+	pkill -9 -f "^/usr/bin/llama-server" >/dev/null 2>&1
+	sleep 0.5
+}
+
+running() {
+	[ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null
+}
+
 start() {
 	# Nothing downloaded yet: nothing to run. trip restarts this service after a download.
 	if ! ls "$models"/*.gguf >/dev/null 2>&1; then
 		einfo "no model installed yet; not starting"
 		return 0
 	fi
+	# A server left over from an earlier start would hold the port: stop it first.
+	stop_strays
 	ebegin "Starting $RC_SVCNAME"
-	HOME=/var/lib/tripppin start-stop-daemon --start --background --make-pidfile \
-		--pidfile "$pidfile" --stdout "$logfile" --stderr "$logfile" \
-		--exec /usr/bin/trip -- model serve
+	: > "$logfile"
+	chgrp wheel "$logfile" 2>/dev/null; chmod 640 "$logfile"
+	start_server || { eend 1; return 1; }
+	i=0
+	while [ $i -lt 15 ] && running; do sleep 1; i=$((i + 1)); done
+	if ! running && [ ! -e "$models/.gpu-failed" ] && ! grep -q "couldn't bind" "$logfile"; then
+		ewarn "the model stopped straight away on the GPU; using the processor"
+		touch "$models/.gpu-failed"
+		start_server
+		sleep 3
+	fi
+	running
 	eend $?
 }
 
 stop() {
 	ebegin "Stopping $RC_SVCNAME"
 	start-stop-daemon --stop --pidfile "$pidfile" --retry TERM/15/KILL/5 >/dev/null 2>&1
-	# trip keeps llama-server as a child when it tries the GPU first; stop that too.
-	pkill -x llama-server >/dev/null 2>&1
+	stop_strays
 	rm -f "$pidfile"
 	eend 0
 }
