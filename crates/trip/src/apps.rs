@@ -140,6 +140,9 @@ pub fn open(e: &Entry) -> Result<String, String> {
         return Err("there's no screen session here (this is a text console), so apps can't open.".into());
     }
     use std::os::unix::process::CommandExt;
+    if let Some(done) = focus_existing(e) {
+        return Ok(done);
+    }
     let before = window_pids().unwrap_or_default();
     // Its messages go to a log (a pipe nobody reads would stall a chatty app).
     let log_dir = crate::paths::cache_dir().join("apps");
@@ -175,6 +178,11 @@ pub fn open(e: &Entry) -> Result<String, String> {
             // A launcher script that started the real program and left: keep watching.
             launcher_done = true;
         }
+        // A launcher that handed over to an instance already running (a browser's own
+        // single-instance check): that instance's window counts.
+        if launcher_done && let Some(done) = focus_existing(e) {
+            break Ok(done);
+        }
         if start.elapsed() >= WINDOW_WAIT {
             break if launcher_done {
                 Err(format!("{} started but no window appeared in {} seconds.", e.name, WINDOW_WAIT.as_secs()))
@@ -191,26 +199,60 @@ pub fn open(e: &Entry) -> Result<String, String> {
     outcome
 }
 
-/// The process ids of every window sway shows.
-fn window_pids() -> Option<HashSet<u64>> {
+/// One window sway shows: its process and what the app calls itself.
+struct Window {
+    pid: u64,
+    app: String,
+}
+
+fn windows() -> Option<Vec<Window>> {
     let out =
         crate::quiet::run(crate::quiet::command("swaymsg").args(["-t", "get_tree", "-r"]), Duration::from_secs(5))
             .ok()?;
     let tree: Value = serde_json::from_slice(&out.stdout).ok()?;
-    let mut pids = HashSet::new();
-    collect(&tree, &mut pids);
-    Some(pids)
+    let mut all = Vec::new();
+    collect(&tree, &mut all);
+    Some(all)
 }
 
-fn collect(node: &Value, pids: &mut HashSet<u64>) {
+/// The process ids of every window sway shows.
+fn window_pids() -> Option<HashSet<u64>> {
+    Some(windows()?.into_iter().map(|w| w.pid).collect())
+}
+
+fn collect(node: &Value, out: &mut Vec<Window>) {
     if let Some(pid) = node.get("pid").and_then(Value::as_u64) {
-        pids.insert(pid);
+        let app = node
+            .get("app_id")
+            .and_then(Value::as_str)
+            .or_else(|| node.pointer("/window_properties/class").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_lowercase();
+        out.push(Window { pid, app });
     }
     for key in ["nodes", "floating_nodes"] {
         for child in node.get(key).and_then(Value::as_array).into_iter().flatten() {
-            collect(child, pids);
+            collect(child, out);
         }
     }
+}
+
+/// Whether a window belongs to `e`: its app id names the entry or its program.
+fn is_of(w: &Window, e: &Entry) -> bool {
+    let program = e.exec.split_whitespace().next().unwrap_or("").rsplit('/').next().unwrap_or("").to_lowercase();
+    let id = e.id.to_lowercase();
+    !w.app.is_empty()
+        && (w.app == id || w.app == program || id.ends_with(&format!(".{}", w.app)) || program.starts_with(&w.app))
+}
+
+/// Brings `e`'s window to the front when it already has one.
+fn focus_existing(e: &Entry) -> Option<String> {
+    let w = windows()?.into_iter().find(|w| is_of(w, e))?;
+    let _ = crate::quiet::run(
+        crate::quiet::command("swaymsg").arg(format!("[pid={}] focus, fullscreen enable", w.pid)),
+        Duration::from_secs(5),
+    );
+    Some(format!("{} was already open; it's in front now.", e.name))
 }
 
 #[cfg(test)]
@@ -245,9 +287,16 @@ mod tests {
 
     #[test]
     fn collects_window_pids_from_the_tree() {
-        let tree = serde_json::json!({"nodes": [{"nodes": [{"pid": 10}, {"floating_nodes": [{"pid": 11}]}]}]});
-        let mut p = HashSet::new();
-        collect(&tree, &mut p);
-        assert_eq!(p, HashSet::from([10, 11]));
+        let tree = serde_json::json!({"nodes": [{"nodes": [{"pid": 10, "app_id": "Chromium"},
+            {"floating_nodes": [{"pid": 11, "window_properties": {"class": "Firefox"}}]}]}]});
+        let mut w = Vec::new();
+        collect(&tree, &mut w);
+        assert_eq!(w.iter().map(|w| (w.pid, w.app.as_str())).collect::<Vec<_>>(), [(10, "chromium"), (11, "firefox")]);
+        let chromium = Entry { id: "chromium".into(), name: "Chromium".into(), exec: "chromium-browser".into() };
+        assert!(is_of(&w[0], &chromium) && !is_of(&w[1], &chromium));
+        let calc =
+            Entry { id: "org.gnome.Calculator".into(), name: "Calculator".into(), exec: "gnome-calculator".into() };
+        assert!(is_of(&Window { pid: 1, app: "gnome-calculator".into() }, &calc));
+        assert!(!is_of(&Window { pid: 1, app: String::new() }, &calc));
     }
 }
