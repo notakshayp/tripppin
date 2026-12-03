@@ -29,7 +29,7 @@ profile_tripppin() {
 	apkovl="genapkovl-tripppin.sh"
 	kernel_flavors="lts"
 	kernel_addons=
-	initfs_features="ata base cdrom ext4 btrfs mmc nvme scsi squashfs usb virtio"
+	initfs_features="ata base cdrom ext4 btrfs kms mmc nvme scsi squashfs usb virtio"
 	initfs_cmdline="modules=loop,squashfs,sd-mod,usb-storage,btrfs quiet"
 	kernel_cmdline="loglevel=3 console=tty1"
 
@@ -41,6 +41,8 @@ profile_tripppin() {
 	case "$ARCH" in
 	x86_64)
 		apks="$apks mesa-vulkan-intel amd-ucode intel-ucode"
+		# A serial console too (for testing); tty1 last so it stays the primary console.
+		kernel_cmdline="loglevel=3 console=ttyS0 console=tty1"
 		boot_addons="amd-ucode intel-ucode"
 		initrd_ucode="/boot/amd-ucode.img /boot/intel-ucode.img"
 		;;

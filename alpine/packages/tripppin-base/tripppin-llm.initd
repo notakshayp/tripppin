@@ -1,0 +1,35 @@
+#!/sbin/openrc-run
+description="Local model server (llama.cpp) for trip, on 127.0.0.1:8086"
+
+pidfile=/run/tripppin-llm.pid
+logfile=/var/log/tripppin-llm.log
+models=/var/lib/tripppin/models
+
+depend() {
+	need localmount
+	after udev udev-trigger modules net
+}
+
+# trip picks the model (the one chosen in Models, else the best installed) and sizes the
+# context and GPU offload for this machine (Vulkan when there is a GPU, else CPU).
+start() {
+	# Nothing downloaded yet: nothing to run. trip restarts this service after a download.
+	if ! ls "$models"/*.gguf >/dev/null 2>&1; then
+		einfo "no model installed yet; not starting"
+		return 0
+	fi
+	ebegin "Starting $RC_SVCNAME"
+	HOME=/var/lib/tripppin start-stop-daemon --start --background --make-pidfile \
+		--pidfile "$pidfile" --stdout "$logfile" --stderr "$logfile" \
+		--exec /usr/bin/trip -- model serve
+	eend $?
+}
+
+stop() {
+	ebegin "Stopping $RC_SVCNAME"
+	start-stop-daemon --stop --pidfile "$pidfile" --retry TERM/15/KILL/5 >/dev/null 2>&1
+	# trip keeps llama-server as a child when it tries the GPU first; stop that too.
+	pkill -x llama-server >/dev/null 2>&1
+	rm -f "$pidfile"
+	eend 0
+}

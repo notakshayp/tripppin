@@ -491,7 +491,7 @@ fn cloud_section_lists_providers_then_walks_through_one() {
     let t = text(&mut a);
     dump("models-cloud-anthropic.txt", &t);
     assert!(t.contains("1. Sign up") && t.contains("https://platform.claude.com/settings/keys"), "{t}");
-    assert!(t.contains("[ copy link ]") && t.contains("[ test ]") && t.contains("key"));
+    assert!(t.contains("[ open link ]") && t.contains("[ test ]") && t.contains("key"));
     assert!(!a.links.is_empty());
     // A wrong paste is caught before anything is sent, in words.
     a.models_paste("sk-proj-0123456789abcdef");

@@ -39,7 +39,17 @@ jobs:
           df -h /
       - uses: sigstore/cosign-installer@v3
       - name: Build packages
-        run: alpine/build-packages.sh ${{ matrix.arch }}
+        env:
+          ABUILD_KEY: ${{ secrets.ABUILD_PRIVKEY }}
+        run: |
+          # Sign with the repository's own key, so installed computers can update from it.
+          [ -n "$ABUILD_KEY" ] || { echo "the ABUILD_PRIVKEY secret is missing"; exit 1; }
+          printf '%s\n' "$ABUILD_KEY" > "$RUNNER_TEMP/tripppin.rsa"
+          export ABUILD_PRIVKEY="$RUNNER_TEMP/tripppin.rsa"
+          # Every published build is an upgrade of the last one.
+          export PKGREL=$(( 100 + ${{ github.run_number }} ))
+          alpine/build-packages.sh ${{ matrix.arch }}
+          cmp alpine/out/keys/tripppin.rsa.pub alpine/keys/tripppin.rsa.pub || { echo "the ABUILD_PRIVKEY secret doesn't match alpine/keys/tripppin.rsa.pub"; exit 1; }
       - name: Build the ISO
         run: alpine/build-iso.sh ${{ matrix.arch }}
       - name: Checksums and signature
@@ -83,6 +93,12 @@ jobs:
           up "$iso" "$BUCKET/releases/$day/$iso"
           up "$iso" "$BUCKET/latest/$iso"
           up "SHA256SUMS-$a" "$BUCKET/latest/SHA256SUMS-$a"
+          # The package repository `trip-update` reads: the apks first, the index last.
+          repo=$GITHUB_WORKSPACE/alpine/out/repo/$a
+          for f in "$repo"/*.apk; do up "$f" "$BUCKET/repo/v3.24/tripppin/$a/$(basename "$f")"; done
+          up "$repo/APKINDEX.tar.gz" "$BUCKET/repo/v3.24/tripppin/$a/APKINDEX.tar.gz" --cache-control no-cache
+          up "$GITHUB_WORKSPACE/alpine/keys/tripppin.rsa.pub" "$BUCKET/repo/tripppin.rsa.pub"
+          up "$GITHUB_WORKSPACE/alpine/packages/tripppin-base/trip-update" "$BUCKET/repo/update.sh" --content-type text/plain --cache-control no-cache
           [ ! -f "SHA256SUMS-$a.bundle" ] || up "SHA256SUMS-$a.bundle" "$BUCKET/latest/SHA256SUMS-$a.bundle"
           if [ "$a" = x86_64 ]; then
             size=$(stat -c %s "$iso"); sha=$(cut -d' ' -f1 "SHA256SUMS-$a")

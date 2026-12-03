@@ -180,9 +180,7 @@ impl App {
                 self.settings.message = format!("layout {} is used from the next login", LAYOUTS[i]);
             }
             Act::UpdateCheck => self.update_check(),
-            Act::UpdateRun => {
-                self.ask_send("upgrade all installed packages with apk upgrade, then tell me what changed")
-            }
+            Act::UpdateRun => self.update_run(),
             Act::TestDictation => {
                 if let Ok(exe) = std::env::current_exe() {
                     let _ = Command::new(exe)
@@ -206,6 +204,31 @@ impl App {
         };
         self.settings.pw = None;
         self.settings_refresh();
+    }
+
+    /// Updates everything from the internet (`trip-update`), without asking the model.
+    fn update_run(&mut self) {
+        if self.settings.updating {
+            return;
+        }
+        self.settings.updating = true;
+        self.settings.message = "updating… this can take a few minutes".into();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let out = crate::quiet::run(
+                crate::quiet::command("doas").args(["-n", "trip-update"]),
+                std::time::Duration::from_secs(1800),
+            );
+            let msg = match out {
+                Ok(o) if o.status.success() => "updated. restart the computer to use everything new".to_string(),
+                Ok(o) => format!(
+                    "update failed: {}",
+                    String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("no reason given")
+                ),
+                Err(e) => format!("update failed: {e:#}"),
+            };
+            let _ = tx.send(Msg::Update(msg));
+        });
     }
 
     fn update_check(&mut self) {

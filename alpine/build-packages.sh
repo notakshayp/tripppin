@@ -45,7 +45,7 @@ if [ -n "${ABUILD_PRIVKEY:-}" ]; then
 		< "$ABUILD_PRIVKEY"
 fi
 
-$pm run --rm --platform "$platform" -v "$vol":/work -v tripppin-cargo:/home/builder/.cargo -e PKGS="$pkgs" \
+$pm run --rm --platform "$platform" -v "$vol":/work -v tripppin-cargo:/home/builder/.cargo -e PKGS="$pkgs" -e PKGREL="${PKGREL:-}" \
 	"tripppin-alpine-builder:$arch" su builder -c '
 set -eu
 cd /work
@@ -54,7 +54,7 @@ if [ ! -f keys/tripppin.rsa ]; then
 	openssl genrsa -out keys/tripppin.rsa 4096 2>/dev/null
 	openssl rsa -in keys/tripppin.rsa -pubout -out keys/tripppin.rsa.pub 2>/dev/null
 fi
-[ -f keys/tripppin.rsa.pub ] || openssl rsa -in keys/tripppin.rsa -pubout -out keys/tripppin.rsa.pub 2>/dev/null
+openssl rsa -in keys/tripppin.rsa -pubout -out keys/tripppin.rsa.pub 2>/dev/null
 mkdir -p ~/.abuild
 echo "PACKAGER_PRIVKEY=/work/keys/tripppin.rsa" > ~/.abuild/abuild.conf
 echo "PACKAGER=\"Tripppin <hello@trippp.in>\"" >> ~/.abuild/abuild.conf
@@ -67,6 +67,8 @@ for p in $PKGS; do
 	mkdir -p /work/aport/tripppin
 	cp -r /work/packages/$p /work/aport/tripppin/$p
 	cd /work/aport/tripppin/$p
+	# CI numbers our own packages by run, so every published build is an upgrade.
+	case $p in trip|tripppin-base) [ -z "$PKGREL" ] || sed -i "s/^pkgrel=.*/pkgrel=$PKGREL/" APKBUILD;; esac
 	abuild checksum
 	flags="-f"; case $p in tripppin-base) flags="-f -d";; esac
 	abuild $flags -r -P /work/repo

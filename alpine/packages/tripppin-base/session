@@ -1,5 +1,5 @@
 #!/bin/sh
-# Start the invisible compositor on the console. Returns when it exits.
+# Start the invisible compositor on the console. Returns only when the person logs out.
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=sway
@@ -9,24 +9,70 @@ export QT_QPA_PLATFORM=wayland
 export GDK_BACKEND=wayland
 export SDL_VIDEODRIVER=wayland
 export _JAVA_AWT_WM_NONREPARENTING=1
+export XCURSOR_THEME=Adwaita
+export XCURSOR_SIZE=24
 export EDITOR="${EDITOR:-vi}"
-[ -d "$XDG_RUNTIME_DIR" ] || { echo "tripppin: $XDG_RUNTIME_DIR missing (is trip-runtime up?)"; exit 1; }
+# Wait, in 0.5 s steps, until `$1` succeeds or `$2` steps pass.
+wait_for() {
+    n=0
+    while [ "$n" -lt "$2" ]; do
+        eval "$1" && return 0
+        sleep 0.5
+        n=$((n + 1))
+    done
+    return 1
+}
+settle() { command -v udevadm >/dev/null 2>&1 && udevadm settle --timeout=10 2>/dev/null; }
+# True once a screen driver other than the firmware framebuffer has a card. At boot the
+# screen is the EFI framebuffer (simpledrm); the real driver (amdgpu, i915, xe...) takes it
+# over when it loads, and the framebuffer's card vanishes. A compositor that opened it dies.
+real_kms() {
+    for c in /sys/class/drm/card[0-9]*; do
+        case "$c" in *-*) continue ;; esac
+        [ -e "$c/device/driver" ] || continue
+        case "$(basename "$(readlink "$c/device/driver")")" in
+            simpledrm | simple-framebuffer | simplefb | efifb | vesafb) ;;
+            *) return 0 ;;
+        esac
+    done
+    return 1
+}
+any_card() { ls /sys/class/drm/card[0-9] >/dev/null 2>&1; }
+
+wait_for '[ -d "$XDG_RUNTIME_DIR" ]' 20 || { echo "tripppin: $XDG_RUNTIME_DIR missing (is trip-runtime up?)"; sleep 5; exit 1; }
+wait_for '[ -S /run/seatd.sock ]' 20
+settle
+# Up to 20 s for the real driver; otherwise go with whatever screen exists.
+wait_for real_kms 40 || wait_for any_card 20
+settle
+
 cfg=/etc/tripppin/sway.conf
 [ -f "$HOME/.config/tripppin/sway.conf" ] && cfg="$HOME/.config/tripppin/sway.conf"
-# Vulkan renderer on real GPUs; if the compositor dies at once (no Vulkan), use pixman.
+# Vulkan renderer on real GPUs; if the compositor dies, the next try uses pixman.
 # Virtual GPUs go straight to pixman: with a GL virtio device Vulkan can hang instead of failing.
-renderers="vulkan pixman"
-grep -qs virtio_gpu /sys/class/drm/card*/device/uevent && renderers=pixman
-for r in $renderers; do
-    WLR_RENDERER=$r dbus-run-session sway -c "$cfg" 2>"$XDG_RUNTIME_DIR/sway-$r.log"
+renderer=vulkan
+grep -qs virtio_gpu /sys/class/drm/card*/device/uevent && renderer=pixman
+fails=0
+while :; do
+    start=$(date +%s)
+    WLR_RENDERER=$renderer dbus-run-session sway -c "$cfg" 2>"$XDG_RUNTIME_DIR/sway-$renderer.log"
     code=$?
-    # A clean exit (the person logged out) ends here. A crash, early or late, tries the
-    # next renderer: GPU drawing that breaks on some hardware falls back to software.
+    # A clean exit (the person logged out) ends here.
     [ "$code" -eq 0 ] && exit 0
-    last=$r
+    # Anything else (a crash, the screen driver changing under it) starts it again.
+    if [ $(( $(date +%s) - start )) -gt 30 ]; then fails=0; else fails=$((fails + 1)); fi
+    last=$renderer
+    renderer=pixman
+    if [ "$fails" -ge 4 ]; then
+        # Repeated failures: say why on screen, then keep trying.
+        echo
+        echo "tripppin: the screen layer keeps stopping (exit $code, renderer: $last). Trying again..."
+        grep -E 'ERROR|error|fatal|Segmentation' "$XDG_RUNTIME_DIR/sway-$last.log" 2>/dev/null | tail -n 5 | cut -c1-160
+        echo "Full log: $XDG_RUNTIME_DIR/sway-$last.log"
+        sleep 10
+    else
+        sleep 2
+    fi
+    settle
+    wait_for any_card 20
 done
-# Say why on screen, so nobody has to dig through logs.
-echo
-echo "tripppin: the screen layer stopped (renderer: $last)."
-grep -E 'ERROR|error|fatal|Segmentation' "$XDG_RUNTIME_DIR/sway-$last.log" 2>/dev/null | tail -n 5 | cut -c1-160
-echo "Full log: $XDG_RUNTIME_DIR/sway-$last.log"

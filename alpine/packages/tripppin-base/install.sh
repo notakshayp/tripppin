@@ -78,8 +78,8 @@ size=$(( $(cat "/sys/block/$name/size") * 512 ))
 [ "$size" -ge 8000000000 ] || die "the disk is smaller than 8 GB"
 
 case $arch in
-	x86_64) grubtarget=x86_64-efi; extra="mesa-vulkan-intel amd-ucode intel-ucode" ;;
-	aarch64) grubtarget=arm64-efi; extra="" ;;
+	x86_64) grubtarget=x86_64-efi; extra="mesa-vulkan-intel amd-ucode intel-ucode"; cons="console=ttyS0 " ;;
+	aarch64) grubtarget=arm64-efi; extra=""; cons="" ;;
 	*) die "unsupported processor $arch" ;;
 esac
 
@@ -122,7 +122,9 @@ prog 15
 step system
 mkdir -p /mnt/etc/apk/keys /mnt/etc/mkinitfs
 cp /etc/apk/keys/* /mnt/etc/apk/keys/
-echo "features=\"ata base ext4 btrfs mmc nvme scsi usb virtio\"" > /mnt/etc/mkinitfs/mkinitfs.conf
+# kms: the real GPU driver (and its firmware) loads in the initramfs, so the screen never
+# changes hands from the firmware framebuffer (simpledrm) to it after the session started.
+echo "features=\"ata base ext4 btrfs kms mmc nvme scsi usb virtio\"" > /mnt/etc/mkinitfs/mkinitfs.conf
 pkgs="alpine-base alpine-conf linux-lts mkinitfs grub-efi efibootmgr btrfs-progs
 	mesa-vulkan-ati mesa-vulkan-virtio
 	tripppin-base trip llama-cpp-vulkan whisper-cpp tripppin-firmware $extra"
@@ -152,8 +154,7 @@ fi
 cat > /mnt/etc/apk/repositories <<'REPOS'
 https://dl-cdn.alpinelinux.org/alpine/v3.24/main
 https://dl-cdn.alpinelinux.org/alpine/v3.24/community
-# Tripppin repository (trip update runs apk upgrade against this):
-#https://pkgs.trippp.in/v3.24/tripppin
+https://pub-052857967eb340c9b21102c25d478f53.r2.dev/repo/v3.24/tripppin
 REPOS
 prog 86
 
@@ -191,6 +192,10 @@ for g in wheel video audio input seat netdev plugdev; do
 	chroot /mnt addgroup -S "$g" >>"$log" 2>&1
 	chroot /mnt addgroup "$user" "$g" >>"$log" 2>&1
 done
+# Models: the person (wheel) downloads, the model service reads.
+mkdir -p /mnt/var/lib/tripppin/models
+chroot /mnt chown root:wheel /var/lib/tripppin /var/lib/tripppin/models >>"$log" 2>&1
+chmod 2775 /mnt/var/lib/tripppin /mnt/var/lib/tripppin/models
 # The password travels through a pipe only.
 printf '%s:%s\n' "$user" "$pw" | chroot /mnt chpasswd -c sha512 || die "could not set your password"
 unset pw

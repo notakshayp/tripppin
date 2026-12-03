@@ -204,9 +204,11 @@ impl App {
         });
         let tx = self.tx.clone();
         std::thread::spawn(move || {
+            // A finished download becomes the model in use and starts: nothing else to do.
             let r = models::download(&m.tier, &cancel, &mut |p| {
                 let _ = tx.send(Msg::Dl(DlEv::Progress(p)));
-            });
+            })
+            .and_then(|()| models::activate(&m.tier));
             let r = r.map_err(|e| if e.is::<models::Cancelled>() { "paused".to_string() } else { format!("{e:#}") });
             let _ = tx.send(Msg::Dl(DlEv::Done(r)));
         });
@@ -228,7 +230,7 @@ impl App {
             DlEv::Done(r) => {
                 let name = self.models.dl.take().map(|d| d.name).unwrap_or_default();
                 self.models.message = match r {
-                    Ok(()) => format!("{name} is ready; press enter to use it"),
+                    Ok(()) => format!("{name} is ready and starting. ask anything"),
                     Err(e) if e == "paused" => format!("{name} paused; download again to resume"),
                     Err(e) => e,
                 };
@@ -669,13 +671,7 @@ impl App {
             // The steps, numbered, with each address in full.
             let w = p.text(body.x, y, "steps", fg(MUTED));
             if !pr.keys.is_empty() {
-                p.button(
-                    body.x + w + 2,
-                    y,
-                    if f.copied { "copied" } else { "copy link" },
-                    Act::CopyLink(pr.keys.to_string()),
-                    false,
-                );
+                p.button(body.x + w + 2, y, "open link", Act::Open(pr.keys.to_string()), false);
             }
             y += 1;
             for (n, step) in pr.steps.iter().enumerate() {
@@ -702,7 +698,7 @@ impl App {
                                 .find(|w| w.contains(url))
                                 .unwrap_or(url);
                             links.push((x, y, word.to_string(), target.to_string()));
-                            p.hit(Rect::new(x, y, tw, 1), Act::CopyLink(target.to_string()));
+                            p.hit(Rect::new(x, y, tw, 1), Act::Open(target.to_string()));
                         }
                         x += tw + 1;
                     }
