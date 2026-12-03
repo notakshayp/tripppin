@@ -898,6 +898,9 @@ impl App {
         if self.live && self.view != View::Install {
             x += p.link(x, y, "[ install ]", Act::View(View::Install), on(AMBER, BAR)) + 2;
         }
+        if CONSOLE.load(Ordering::Relaxed) {
+            x += p.text(x, y, "keyboard only here, the mouse works in the full-screen session", on(MUTED, BAR)) + 2;
+        }
         if self.ask.running {
             let t = format!("{} working", spinner(self.started.elapsed().as_millis()));
             p.link(x, y, &t, Act::View(View::Ask), on(AMBER, BAR));
@@ -906,7 +909,7 @@ impl App {
         let (m, _) = crate::models::model_label();
         let mut segs: Vec<(String, Act, Style)> = Vec::new();
         if self.pill.is_some() {
-            segs.push(("● rec".into(), Act::Mic, on(RED, BAR)));
+            segs.push((if CONSOLE.load(Ordering::Relaxed) { "* rec" } else { "● rec" }.into(), Act::Mic, on(RED, BAR)));
         }
         segs.push((m, Act::View(View::Models), on(TEXT, BAR)));
         segs.push((
@@ -916,7 +919,16 @@ impl App {
         ));
         if let Some((b, ch)) = self.snap.battery {
             segs.push((
-                format!("bat {b}%{}", if ch { "⚡" } else { "" }),
+                format!(
+                    "bat {b}%{}",
+                    if !ch {
+                        ""
+                    } else if CONSOLE.load(Ordering::Relaxed) {
+                        "+"
+                    } else {
+                        "⚡"
+                    }
+                ),
                 Act::SetTab(3),
                 on(if b < 20 && !ch { RED } else { TEXT }, BAR),
             ));
@@ -1037,6 +1049,13 @@ fn poller(tx: Sender<Msg>, focused: Arc<AtomicBool>, wake: Receiver<()>, view_ho
     }
 }
 
+/// True on the bare Linux console (no compositor): keyboard only, plain glyphs.
+static CONSOLE: AtomicBool = AtomicBool::new(false);
+
+fn on_console() -> bool {
+    std::env::var("TERM").is_ok_and(|t| t == "linux") || std::env::var_os("TRIP_CONSOLE").is_some()
+}
+
 struct Restore;
 
 impl Drop for Restore {
@@ -1084,7 +1103,15 @@ fn write_links(links: &[(u16, u16, String, String)]) -> std::io::Result<()> {
 pub fn run(skip_boot: bool) -> Result<()> {
     let mut out = std::io::stdout();
     enable_raw_mode()?;
-    crossterm::execute!(out, EnterAlternateScreen, EnableMouseCapture, EnableFocusChange, EnableBracketedPaste)?;
+    let console = on_console();
+    CONSOLE.store(console, Ordering::Relaxed);
+    braille::set_blocks(console);
+    if console {
+        // The Linux console has no mouse, focus or paste modes: ask for none of them.
+        crossterm::execute!(out, EnterAlternateScreen)?;
+    } else {
+        crossterm::execute!(out, EnterAlternateScreen, EnableMouseCapture, EnableFocusChange, EnableBracketedPaste)?;
+    }
     let _restore = Restore;
     crate::jobs::set_headless(true);
     let hook = std::panic::take_hook();
@@ -1155,7 +1182,7 @@ pub fn run(skip_boot: bool) -> Result<()> {
                 hits.clear();
                 let (hover, pressed) = (app.hover.clone(), app.pressed.clone());
                 let mut failed = None;
-                terminal.draw(|f| {
+                if let Err(e) = terminal.draw(|f| {
                     let area = f.area();
                     let mut p = Painter { buf: f.buffer_mut(), hits: &mut hits, hover, pressed, area };
                     if let Err(e) = guarded(|| app.draw(&mut p)) {
@@ -1164,7 +1191,12 @@ pub fn run(skip_boot: bool) -> Result<()> {
                     if let Some((x, y)) = app.cursor {
                         f.set_cursor_position((x, y));
                     }
-                })?;
+                }) {
+                    // A write that fails (a console mid-switch) must not end the screen.
+                    crate::quiet::log(&format!("draw failed: {e}"));
+                    app.dirty = true;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
                 if let Some(e) = failed {
                     app.recover(&e);
                 }

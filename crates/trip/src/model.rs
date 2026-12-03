@@ -253,7 +253,7 @@ pub fn pull(tier_id: Option<&str>) -> Result<()> {
         eprintln!();
     }
     println!(
-        "{} installed ({:.1} GB). Start it with: sudo systemctl start tripppin-llm",
+        "{} installed ({:.1} GB). Start it with: doas rc-service tripppin-llm restart",
         tier.model,
         tier.download_gb()
     );
@@ -434,7 +434,7 @@ pub fn server_args(model_path: &Path, plan: &ServePlan) -> Vec<String> {
 pub fn serve() -> Result<()> {
     let catalog = Catalog::builtin()?;
     let dir = models_dir();
-    let tier = active_tier(&catalog, &dir).context("no model is installed yet. Run: sudo trip model pull")?;
+    let tier = active_tier(&catalog, &dir).context("no model is installed yet. Run: trip model pull")?;
     let path = dir.join(&tier.file);
     let plan = serve_plan(tier, &path);
     let args = server_args(&path, &plan);

@@ -13,6 +13,23 @@ pub enum Ink {
     Ring,
 }
 
+/// The Linux console's font has no braille: draw the logo with half blocks there.
+static BLOCKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_blocks(on: bool) {
+    BLOCKS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A braille cell as a half block: top dots (rows 0-1) and bottom dots (rows 2-3).
+fn half_block(code: u32) -> char {
+    match (code & 0x1b != 0, code & 0xe4 != 0) {
+        (true, true) => '\u{2588}',
+        (true, false) => '\u{2580}',
+        (false, true) => '\u{2584}',
+        _ => ' ',
+    }
+}
+
 /// How long the boot animation runs, in seconds.
 pub const BOOT_SECS: f64 = 1.2;
 
@@ -97,7 +114,11 @@ pub fn braille(cols: usize, ring: f64, spark: f64) -> Vec<Vec<(char, Ink)>> {
                             }
                         }
                     }
-                    let ch = char::from_u32(0x2800 + code).unwrap_or(' ');
+                    let ch = if BLOCKS.load(std::sync::atomic::Ordering::Relaxed) {
+                        half_block(code)
+                    } else {
+                        char::from_u32(0x2800 + code).unwrap_or(' ')
+                    };
                     match (code, sp > rg) {
                         (0, _) => (' ', Ink::Blank),
                         (_, true) => (ch, Ink::Spark),

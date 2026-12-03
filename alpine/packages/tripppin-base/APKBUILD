@@ -1,7 +1,7 @@
 # Maintainer: Tripppin <hello@trippp.in>
 pkgname=tripppin-base
 pkgver=0.1.0
-pkgrel=5
+pkgrel=6
 pkgdesc="Tripppin base system: invisible sway compositor, foot, autologin, fonts, tuning"
 url="https://trippp.in"
 arch="noarch"
@@ -41,6 +41,10 @@ depends="
 	bash
 	coreutils
 	wtype
+	adwaita-icon-theme
+	libinput
+	libinput-libs
+	mkinitfs
 	"
 # No mesa-dri-gallium/lavapipe: they pull in llvm (65 MB). wlroots renders with Vulkan (anv, radv)
 # and falls back to pixman, which is what virtual machines get.
@@ -63,6 +67,8 @@ source="
 	install.sh
 	profile.sh
 	trip-runtime.initd
+	tripppin-llm.initd
+	tripppin-llm.confd
 	"
 
 package() {
@@ -81,6 +87,8 @@ package() {
 	install -Dm755 "$srcdir"/install.sh "$pkgdir"/usr/bin/trip-install
 	install -Dm644 "$srcdir"/profile.sh "$pkgdir"/etc/profile.d/tripppin.sh
 	install -Dm755 "$srcdir"/trip-runtime.initd "$pkgdir"/etc/init.d/trip-runtime
+	install -Dm755 "$srcdir"/tripppin-llm.initd "$pkgdir"/etc/init.d/tripppin-llm
+	install -Dm644 "$srcdir"/tripppin-llm.confd "$pkgdir"/etc/conf.d/tripppin-llm
 }
 
 sha512sums="SKIP"

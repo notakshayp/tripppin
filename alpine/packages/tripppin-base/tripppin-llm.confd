@@ -1,0 +1,2 @@
+# Extra llama-server arguments, e.g. --threads 4
+#export TRIPPPIN_LLAMA_ARGS=""
