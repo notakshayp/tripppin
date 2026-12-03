@@ -520,6 +520,7 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui) -> Result<D
     let mut watch = Watch::default();
     let mut runs: HashMap<String, usize> = HashMap::new();
     let mut retries = 0;
+    let mut pushes = 0;
     if !session.plan.is_empty() {
         ui.plan(&session.plan);
     }
@@ -578,6 +579,14 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui) -> Result<D
                     "that tool call came out malformed; asking for a fixed one ({retries}/{MAX_RETRIES})"
                 ));
                 history.push(Message::user(FIX_TEXT_CALL));
+                continue;
+            }
+            // Small models write "now I'll install it" and stop. With plan steps left, that isn't
+            // the end: send them back to the next step (twice at most, then they must answer).
+            if let Some(next) = keep_going(session, &reply.text, answer_now, pushes) {
+                pushes += 1;
+                ui.note("continuing with the plan");
+                session.history.push(Message::user(&next));
                 continue;
             }
             return Ok(Done { stats: reply.stats(), answer: reply.text });
@@ -693,6 +702,35 @@ with {n}.",
     }
     bail!("stopped after {step} steps without finishing. ask again to keep going.")
 }
+
+/// When a reply ends with no tool call but the task isn't finished, what to tell the model.
+fn keep_going(session: &Session, text: &str, answer_now: bool, pushes: usize) -> Option<String> {
+    if answer_now || pushes >= MAX_PUSHES {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    // It's asking the person something, or saying it's stuck: that's an answer.
+    if text.trim_end().ends_with('?')
+        || ["can't", "cannot", "unable", "blocked", "stuck"].iter().any(|w| lower.contains(w))
+    {
+        return None;
+    }
+    if let Some((n, s)) = session.current_step() {
+        return Some(format!(
+            "Step {n} ({}) isn't done yet. Do it now with a tool call; don't describe it. If it can't be done, \
+say why in one line.",
+            s.text
+        ));
+    }
+    let announces = ["i'll ", "i will ", "let me ", "now i", "next, i", "i am going to", "i'm going to"];
+    if session.plan.is_empty() && announces.iter().any(|a| lower.contains(a)) {
+        return Some("Don't describe what you'll do: do it now with a tool call.".into());
+    }
+    None
+}
+
+/// How many times one request may be sent back to finish its plan.
+const MAX_PUSHES: usize = 3;
 
 /// Steps one request may take: 40, or more for a long plan (12 a step, up to 150).
 fn max_steps(session: &Session) -> usize {
@@ -1564,5 +1602,19 @@ mod tests {
         assert_eq!(read_file(path), "hello");
         assert!(read_file(dir.to_str().unwrap()).contains("is a folder"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_plan_with_steps_left_isnt_the_end() {
+        let mut s = Session::new("test");
+        assert_eq!(keep_going(&s, "Hello!", false, 0), None);
+        assert!(keep_going(&s, "I'll install chromium now.", false, 0).is_some());
+        s.set_plan(&["find the package".into(), "install it".into()]);
+        let next = keep_going(&s, "Next I install it.", false, 0).unwrap();
+        assert!(next.contains("Step 1 (find the package)"));
+        assert_eq!(keep_going(&s, "Which browser do you want?", false, 0), None);
+        assert_eq!(keep_going(&s, "I can't reach the internet.", false, 0), None);
+        assert_eq!(keep_going(&s, "Next I install it.", false, MAX_PUSHES), None);
+        assert_eq!(keep_going(&s, "Next I install it.", true, 0), None);
     }
 }
