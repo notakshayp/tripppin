@@ -532,6 +532,7 @@ pub enum Msg {
     PickClose,
     PickTab(usize),
     PickQuery(String),
+    PickPref(picker::Pref),
     PickLocals(Vec<trip::models::LocalModel>),
     PickListed(String, Result<Vec<RemoteModel>, String>),
     PickUse(String),
@@ -938,6 +939,7 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
             }
             pop.loading = false;
         }
+        Msg::PickPref(pref) => picker::apply(pref),
         Msg::PickQuery(q) => {
             if let Some(pop) = a.pop.as_mut() {
                 pop.query = q;
@@ -1179,7 +1181,7 @@ fn popover<'a>(pop: &'a Pop, p: &'static Palette) -> El<'a, Msg> {
             .filter(|(u, _)| *u == pop.sources[pop.tab - 1].url)
             .map(|(_, m)| m.as_str())
             .unwrap_or("");
-        picker::list(&pop.models, &pop.query, current, 300.0, Msg::PickQuery, Msg::PickUse, p)
+        picker::list(&pop.models, &pop.query, current, 300.0, Msg::PickQuery, Msg::PickUse, Msg::PickPref, p)
     };
     let mut c = column![head, tabs, body].spacing(12);
     if pop.sources.is_empty() && pop.tab == 0 {
@@ -1553,7 +1555,7 @@ fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
         .height(Length::Fill)
         .style(move |_, s| button::Style { background: hover(s), ..Default::default() })
         .on_press(Msg::PickOpen);
-    let model = kit::tip(model, format!("Model: {label}. Click to switch"), p);
+    let model = kit::tip(model, format!("Model: {label} · {}. Click to switch", trip::model::tier_label()), p);
     let mic = button(container(kit::icon(kit::Icon::Mic, 16.0, p.text)).center(Length::Fill))
         .width(52)
         .height(Length::Fill)

@@ -94,6 +94,8 @@ pub enum Msg {
     Listed(String, Result<Vec<RemoteModel>, String>),
     Refresh,
     Query(String),
+    /// A sort or filter key in the model list.
+    Pref(picker::Pref),
     /// Makes this model of the picked provider the one in use.
     UseModel(String),
     /// Turns a connected provider's saved key on (its last model).
@@ -165,9 +167,24 @@ fn failed(e: &anyhow::Error) -> String {
     ui::one_line(&format!("{e:#}"))
 }
 
-fn endpoint_for(p: &Provider, key: &str, url: &str, model: &str, context: usize) -> model::Endpoint {
+fn endpoint_for(
+    p: &Provider,
+    key: &str,
+    url: &str,
+    model: &str,
+    m: Option<&providers::RemoteModel>,
+) -> model::Endpoint {
     let url = if p.url.is_empty() { url.trim().trim_end_matches('/') } else { p.url };
-    model::Endpoint { url: url.to_string(), model: model.to_string(), key: key.trim().to_string(), context }
+    let mut e = model::Endpoint {
+        url: url.to_string(),
+        model: model.to_string(),
+        key: key.trim().to_string(),
+        ..Default::default()
+    };
+    if let Some(m) = m {
+        m.apply(&mut e);
+    }
+    e
 }
 
 /// The address the picked provider is reached at (the typed one for "your own server").
@@ -181,9 +198,9 @@ fn connected(s: &State, url: &str) -> bool {
     s.data.connected.iter().any(|u| u == url)
 }
 
-/// A model's context as the picker knows it (0 when the list isn't loaded or doesn't have it).
-fn context_of(s: &State, id: &str) -> usize {
-    s.models.iter().find(|m| m.id == id).map_or(0, |m| m.context)
+/// A model as the picker knows it (`None` when the list isn't loaded).
+fn model_of<'a>(s: &'a State, id: &str) -> Option<&'a providers::RemoteModel> {
+    s.models.iter().find(|m| m.id == id)
 }
 
 fn list_task(url: String, fresh: bool) -> Task<Msg> {
@@ -321,6 +338,10 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             s.query = q;
             Task::none()
         }
+        Msg::Pref(pref) => {
+            picker::apply(pref);
+            Task::none()
+        }
         Msg::Paste(slot) => iced::clipboard::read().map(move |t| Msg::Pasted(slot, t)),
         Msg::Pasted(slot, text) => {
             // Text copied from a browser often carries a newline or spaces at its ends.
@@ -360,10 +381,10 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             s.msg = "testing the key".into();
             work(move || {
                 providers::validate_key(p, &key)?;
-                let probe = endpoint_for(p, &key, &url, "", 0);
+                let probe = endpoint_for(p, &key, &url, "", None);
                 let models = providers::list_models(&probe).map_err(|e| failed(&e))?;
                 let at = providers::default_model(p, &models).ok_or("that account lists no chat models")?;
-                let e = endpoint_for(p, &key, &url, &models[at].id, models[at].context);
+                let e = endpoint_for(p, &key, &url, &models[at].id, Some(&models[at]));
                 model::test_endpoint(&e).map_err(|e| failed(&e))?;
                 Ok((models[at].id.clone(), models))
             })
@@ -403,8 +424,7 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
         }
         Msg::UseModel(id) => {
             let Some(i) = s.pick else { return Task::none() };
-            let context = context_of(s, &id);
-            let e = endpoint_for(&PROVIDERS[i], &s.key, &s.url, &id, context);
+            let e = endpoint_for(&PROVIDERS[i], &s.key, &s.url, &id, model_of(s, &id));
             s.busy = true;
             s.msg = format!("switching to {id}");
             work(move || {
@@ -691,6 +711,7 @@ fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
                 if kit::stacked() { 300.0 } else { 380.0 },
                 Msg::Query,
                 Msg::UseModel,
+                Msg::Pref,
                 p,
             ));
         }
@@ -716,9 +737,10 @@ fn in_use<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             };
             let provider = if u.provider.is_empty() { name.as_str() } else { u.provider.as_str() };
             let words = format!(
-                "{provider} · {} · {} context · cloud",
+                "{provider} · {} · {} context · {} harness · cloud",
                 kit::ellipsize(&u.model, 32),
-                providers::context_label(u.context)
+                providers::context_label(u.context),
+                trip::model::tier_label().to_lowercase()
             );
             c = c.push(
                 row![
