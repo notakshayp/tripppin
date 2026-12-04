@@ -378,7 +378,8 @@ pub fn to_exec(name: &str, a: &Value) -> Option<String> {
 }
 
 /// Whether a tool call asks first, and what to show.
-pub fn needs_ok(name: &str, a: &Value) -> Option<Confirm> {
+/// What a call would ask before running, whatever the person chose to be asked about.
+fn confirm_for(name: &str, a: &Value) -> Option<Confirm> {
     let c = match name {
         "pkg_add" => Confirm {
             kind: "installs",
@@ -406,7 +407,16 @@ pub fn needs_ok(name: &str, a: &Value) -> Option<Confirm> {
         },
         _ => return None,
     };
-    ask_before().iter().any(|k| k == c.kind).then_some(c)
+    Some(c)
+}
+
+pub fn needs_ok(name: &str, a: &Value) -> Option<Confirm> {
+    confirm_for(name, a).filter(asked)
+}
+
+/// Whether the person wants to be asked about this kind of step.
+fn asked(c: &Confirm) -> bool {
+    ask_before().iter().any(|k| k == c.kind)
 }
 
 fn plural(names: &str) -> &'static str {
@@ -419,7 +429,8 @@ fn capital(w: &str) -> String {
 }
 
 /// Confirmation for the agent's older tools: exec (by what the command does) and write_file.
-pub fn needs_ok_exec(command: &str) -> Option<Confirm> {
+/// What a shell command would ask before running, whatever the person chose to be asked about.
+fn classify_exec(command: &str) -> Option<Confirm> {
     let words: Vec<&str> =
         command.split(|c: char| c.is_whitespace() || ";&|".contains(c)).filter(|w| !w.is_empty()).collect();
     let has = |w: &str| words.contains(&w);
@@ -450,7 +461,11 @@ pub fn needs_ok_exec(command: &str) -> Option<Confirm> {
         .into(),
         lines: vec![("command".into(), command.lines().next().unwrap_or("").chars().take(100).collect())],
     };
-    ask_before().iter().any(|k| k == kind).then_some(c)
+    Some(c)
+}
+
+pub fn needs_ok_exec(command: &str) -> Option<Confirm> {
+    classify_exec(command).filter(asked)
 }
 
 pub fn needs_ok_write(path: &str) -> Option<Confirm> {
@@ -467,7 +482,7 @@ pub fn needs_ok_write(path: &str) -> Option<Confirm> {
             ("exists".into(), if p.exists() { "yes, it's replaced".into() } else { "no, new file".into() }),
         ],
     };
-    ask_before().iter().any(|k| k == c.kind).then_some(c)
+    Some(c).filter(asked)
 }
 
 /// Runs the tools that aren't a shell command.
@@ -687,20 +702,20 @@ mod tests {
     #[test]
     fn installs_and_removals_ask_and_are_commands() {
         let a = json!({"names": "python3 py3-pip"});
-        let c = needs_ok("pkg_add", &a).unwrap();
+        let c = confirm_for("pkg_add", &a).unwrap();
         assert_eq!(c.kind, "installs");
         assert_eq!(c.title, "Install 2 packages?");
         assert!(to_exec("pkg_add", &a).unwrap().contains("apk add --no-progress python3 py3-pip"));
-        assert_eq!(needs_ok("pkg_remove", &a).unwrap().kind, "deletes");
-        assert!(needs_ok("service", &json!({"name": "sshd", "action": "status"})).is_none());
-        assert_eq!(needs_ok("service", &json!({"name": "sshd", "action": "stop"})).unwrap().kind, "services");
-        assert!(needs_ok("web_search", &json!({"query": "x"})).is_none());
+        assert_eq!(confirm_for("pkg_remove", &a).unwrap().kind, "deletes");
+        assert!(confirm_for("service", &json!({"name": "sshd", "action": "status"})).is_none());
+        assert_eq!(confirm_for("service", &json!({"name": "sshd", "action": "stop"})).unwrap().kind, "services");
+        assert!(confirm_for("web_search", &json!({"query": "x"})).is_none());
         assert!(to_exec("service", &json!({"name": "sshd", "action": "status"})).is_none());
     }
 
     #[test]
     fn shell_commands_are_classified() {
-        let kind = |c: &str| needs_ok_exec(c).map(|c| c.kind);
+        let kind = |c: &str| classify_exec(c).map(|c| c.kind);
         assert_eq!(kind("apk add git"), Some("installs"));
         assert_eq!(kind("doas apk del git"), Some("deletes"));
         assert_eq!(kind("rm -rf ~/x"), Some("deletes"));

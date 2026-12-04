@@ -3,7 +3,6 @@
 
 use crate::grid::Cells;
 use crate::{arrange, bridge, builtins, chrome, policy};
-use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
@@ -276,7 +275,7 @@ impl Host {
             .values()
             .map(|l| (l.meta.borrow().id.clone(), l.meta.borrow().title.clone(), cells(&l.meta.borrow())))
             .collect();
-        all.sort_by(|a, b| (a.2.y, a.2.x).cmp(&(b.2.y, b.2.x)));
+        all.sort_by_key(|a| (a.2.y, a.2.x));
         all
     }
 }
