@@ -4,6 +4,7 @@
 // The drawing is Linux-only; on other systems the parts it uses (and their tests) still build.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+mod desk;
 mod dock;
 mod hypr;
 mod notify;
@@ -12,6 +13,9 @@ mod status;
 mod ui;
 
 use trip::timex::{Local, WEEKDAYS};
+
+/// Starts or ends widget arranging: the shell hears the submap event this makes.
+pub const ARRANGE_CMD: &str = "hyprctl dispatch submap arrange && hyprctl dispatch submap reset";
 
 #[cfg(target_os = "linux")]
 pub fn run() -> anyhow::Result<()> {

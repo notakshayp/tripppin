@@ -1,4 +1,4 @@
-//! 07 Widgets: the widgets on the desk, and removing them.
+//! 07 Widgets: the widgets on the desk, arranging them, and removing them.
 
 use super::ui::{self, work};
 use crate::kit::{self, El, Key};
@@ -18,6 +18,8 @@ pub enum Msg {
     Loaded(Vec<Widget>),
     Remove(String),
     Removed(String),
+    Arrange,
+    Arranged(String),
 }
 
 pub fn open() -> Task<Msg> {
@@ -43,6 +45,18 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             s.msg = t;
             open()
         }
+        Msg::Arrange => work(|| {
+            use trip::quiet::{self, Limited};
+            match quiet::command("sh").args(["-c", crate::shell::ARRANGE_CMD]).out() {
+                Ok(o) if o.status.success() => String::new(),
+                _ => "arranging works inside the Tripppin desktop session".to_string(),
+            }
+        })
+        .map(Msg::Arranged),
+        Msg::Arranged(t) => {
+            s.msg = t;
+            Task::none()
+        }
     }
 }
 
@@ -57,7 +71,8 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
                     let cmd: String = w.command.chars().take(70).collect();
                     ui::line(vec![
                         ui::cell(ui::name(&w.name, &cmd, p), Length::Fill),
-                        ui::cell(ui::muted(format!("every {} s", w.every_secs), p), 110),
+                        ui::cell(ui::muted(format!("{} · {}×{}", w.layout.name(), w.w, w.h), p), 130),
+                        ui::cell(ui::muted(format!("every {} s", w.every_secs), p), 100),
                         kit::key("Remove", Key::Ghost, Some(Msg::Remove(w.name.clone())), p),
                     ])
                 })
@@ -65,5 +80,16 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             p,
         )
     };
-    ui::page(&s.msg, vec![ui::spec(&format!("On the desk · {}", s.list.len()), list, p)], p)
+    let arrange: El<'_, Msg> = iced::widget::row![
+        kit::key("Arrange", Key::Signal, Some(Msg::Arrange), p),
+        ui::muted("drag widgets on the desktop · snaps to a 40 px grid · corner resizes · Super+W", p),
+    ]
+    .spacing(16)
+    .align_y(iced::Alignment::Center)
+    .into();
+    ui::page(
+        &s.msg,
+        vec![ui::spec("Arrange", arrange, p), ui::spec(&format!("On the desk · {}", s.list.len()), list, p)],
+        p,
+    )
 }

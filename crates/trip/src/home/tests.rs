@@ -26,7 +26,7 @@ fn app() -> App {
         widgets::Event { time: "10:00".into(), title: "design review".into() },
         widgets::Event { time: "19:00".into(), title: "gym".into() },
     ];
-    a.widgets = vec![Widget { name: "weather".into(), command: "echo".into(), every_secs: 600 }];
+    a.widgets = vec![Widget::new("weather", crate::widgets::Layout::Text, "echo", 600)];
     a.runner.states.insert(
         "weather".into(),
         widgets::State {
@@ -559,7 +559,8 @@ fn every_view_survives_tiny_and_huge_windows_with_awkward_text() {
     a.wifi = Some(nasty.clone());
     a.playing =
         Some(Playing { title: nasty.clone(), artist: nasty.clone(), playing: true, position: 1e9, length: 1.0 });
-    a.widgets = vec![Widget { name: nasty.chars().take(30).collect(), command: "echo".into(), every_secs: 600 }];
+    a.widgets =
+        vec![Widget::new(&nasty.chars().take(30).collect::<String>(), crate::widgets::Layout::Text, "echo", 600)];
     a.ask.items.push(Item::You(nasty.clone()));
     a.ask.items.push(Item::Text(nasty.clone()));
     a.ask.input = Input::new(&nasty);

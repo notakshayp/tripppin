@@ -620,7 +620,7 @@ mod tests {
 
     #[test]
     fn pane_keys_round_trip() {
-        let ws = vec![widgets::Widget { name: "weather".into(), command: "x".into(), every_secs: 60 }];
+        let ws = vec![widgets::Widget::new("weather", crate::widgets::Layout::Text, "x", 60)];
         for p in [Pane::Clock, Pane::System, Pane::Today, Pane::Playing, Pane::Widget(0)] {
             assert_eq!(key_pane(&pane_key(p, &ws), &ws), Some(p));
         }

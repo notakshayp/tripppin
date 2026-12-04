@@ -118,13 +118,18 @@ pub fn schemas() -> Vec<Value> {
         ),
         t(
             "widget_create",
-            "Add a widget to the home screen: a shell command whose output is shown as text, refreshed every few seconds.",
+            "Put a widget on the desktop. command prints the data; layout draws it: big (line 1 = value, line 2 = caption), \
+list (rows `label | value | ok/warn/bad`), bars (numbers), meter (rows `NAME 0-100 TEXT`), text (plain lines). \
+JSON works too. The person can drag and resize it.",
             &[
                 ("name", "string", "Short title."),
-                ("command", "string", "Shell command that prints a few short lines."),
+                ("layout", "string", "big, list, bars, meter or text."),
+                ("command", "string", "One-line shell command that prints the data."),
                 ("every_secs", "integer", "Refresh interval, at least 5."),
+                ("w", "integer", "Width in 40 px cells, 3 to 16 (optional)."),
+                ("h", "integer", "Height in cells, 2 to 12 (optional)."),
             ],
-            &["name", "command"],
+            &["name", "layout", "command"],
         ),
         t("widget_remove", "Remove a home screen widget.", &[("name", "string", "Its title.")], &["name"]),
         t(
@@ -186,7 +191,9 @@ pub fn example(name: &str) -> &'static str {
         "open_app" => r#"{"name": "chromium"}"#,
         "list_files" => r#"{"path": "~/Downloads"}"#,
         "service" => r#"{"name": "sshd", "action": "status"}"#,
-        "widget_create" => r#"{"name": "uptime", "command": "uptime -p", "every_secs": 60}"#,
+        "widget_create" => {
+            r#"{"name": "load", "layout": "big", "command": "cut -d' ' -f1 /proc/loadavg; echo load", "every_secs": 10}"#
+        }
         "widget_remove" => r#"{"name": "uptime"}"#,
         "calendar_add" => r#"{"title": "dentist", "when": "2026-12-01 15:30"}"#,
         "setting" => r#"{"name": "volume", "value": "40"}"#,
@@ -249,11 +256,22 @@ pub fn check(name: &str, args: &Map<String, Value>) -> Result<Value, String> {
             json!({"name": n, "action": a})
         }
         "widget_create" => {
-            let n = text("name")?;
-            if !widgets::valid_name(&n) {
-                return Err("the widget \"name\" must be letters, numbers, spaces or dashes.".into());
-            }
-            json!({"name": n, "command": text("command")?, "every_secs": opt_num("every_secs", 60)?})
+            let (n, c) = (text("name")?, text("command")?);
+            let layout = match args.get("layout") {
+                None | Some(Value::Null) => "text".to_string(),
+                Some(_) => text("layout")?.to_lowercase(),
+            };
+            let size = match (opt_num("w", 0)?, opt_num("h", 0)?) {
+                (0, 0) => None,
+                (w, h) => {
+                    let d = widgets::Layout::parse(&layout).unwrap_or_default().default_size();
+                    Some((if w == 0 { d.0 } else { w as u32 }, if h == 0 { d.1 } else { h as u32 }))
+                }
+            };
+            // The same checks the file gets, so the model hears what to fix before anything runs.
+            let w = widgets::build(&n, &layout, &c, opt_num("every_secs", 60)?, size)?;
+            json!({"name": w.name, "layout": w.layout.name(), "command": w.command, "every_secs": w.every_secs,
+                "w": w.w, "h": w.h})
         }
         "widget_remove" => json!({"name": text("name")?}),
         "calendar_add" => json!({"title": text("title")?, "when": text("when")?, "minutes": opt_num("minutes", 60)?}),
@@ -286,7 +304,9 @@ pub fn describe(name: &str, a: &Value) -> (String, String) {
         "pkg_add" | "pkg_remove" => s(a, "names").to_string(),
         "list_files" => s(a, "path").to_string(),
         "service" => format!("{} {}", s(a, "name"), s(a, "action")),
-        "widget_create" => format!("{} every {}s: {}", s(a, "name"), a["every_secs"], s(a, "command")),
+        "widget_create" => {
+            format!("{} ({}) every {}s: {}", s(a, "name"), s(a, "layout"), a["every_secs"], s(a, "command"))
+        }
         "widget_remove" | "model_switch" | "open_app" => s(a, "name").to_string(),
         "calendar_add" => format!("{} at {}", s(a, "title"), s(a, "when")),
         "setting" => format!("{} {}", s(a, "name"), s(a, "value")),
@@ -447,11 +467,21 @@ pub fn run(name: &str, a: &Value, _cancel: &AtomicBool, _ui: &mut dyn Ui) -> Str
                 Err(e) => format!("Error: rc-service didn't start: {e}"),
             }
         }
-        "widget_create" => match widgets::create(s(a, "name"), s(a, "command"), a["every_secs"].as_u64().unwrap_or(60))
-        {
+        "widget_create" => match widgets::create(
+            s(a, "name"),
+            s(a, "layout"),
+            s(a, "command"),
+            a["every_secs"].as_u64().unwrap_or(60),
+            Some((a["w"].as_u64().unwrap_or(8) as u32, a["h"].as_u64().unwrap_or(4) as u32)),
+        ) {
             Ok(w) => format!(
-                "Added the widget \"{}\" to the home screen; it refreshes every {} seconds.",
-                w.name, w.every_secs
+                "Added the {} widget \"{}\" to the desktop ({}x{} cells); it refreshes every {} seconds. \
+The person can drag it anywhere and resize it.",
+                w.layout.name(),
+                w.name,
+                w.w,
+                w.h,
+                w.every_secs
             ),
             Err(e) => format!("Error: {e}"),
         },
@@ -595,8 +625,25 @@ mod tests {
         assert_eq!(check("pkg_add", &obj(json!({"names": "a, b"}))).unwrap(), json!({"names": "a b"}));
         assert!(check("service", &obj(json!({"name": "sshd", "action": "explode"}))).is_err());
         assert!(check("setting", &obj(json!({"name": "volume", "value": "loud"}))).is_err());
-        assert_eq!(check("widget_create", &obj(json!({"name": "up", "command": "uptime"}))).unwrap()["every_secs"], 60);
+        let ok = check("widget_create", &obj(json!({"name": "up", "command": "uptime"}))).unwrap();
+        assert_eq!(
+            (ok["every_secs"].as_u64(), ok["layout"].as_str(), ok["w"].as_u64()),
+            (Some(60), Some("text"), Some(9))
+        );
+        let sized =
+            check("widget_create", &obj(json!({"name": "up", "layout": "BIG", "command": "uptime", "w": 4}))).unwrap();
+        assert_eq!(
+            (sized["layout"].as_str(), sized["w"].as_u64(), sized["h"].as_u64()),
+            (Some("big"), Some(4), Some(4))
+        );
         assert!(check("widget_create", &obj(json!({"name": "../x", "command": "uptime"}))).is_err());
+        let err = |v: Value| check("widget_create", &obj(v)).unwrap_err();
+        assert!(err(json!({"name": "a", "layout": "pie", "command": "x"})).contains("big, list, bars, meter or text"));
+        assert!(err(json!({"name": "a", "layout": "big", "command": "x", "w": 40})).contains("3 to 16"));
+        assert!(err(json!({"name": "a", "layout": "big", "command": "x", "h": 1})).contains("2 to 12"));
+        assert!(err(json!({"name": "a", "layout": "big", "command": "a\nb"})).contains("one line"));
+        assert!(err(json!({"name": "a", "layout": "big", "command": "x".repeat(700)})).contains("under"));
+        assert!(err(json!({"name": "a", "layout": "big"})).contains("needs a \"command\""));
     }
 
     #[test]
