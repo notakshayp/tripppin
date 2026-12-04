@@ -646,6 +646,7 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &P
     let mut budget = Budget::new(model::server_info().context);
     let mut watch = Watch::default();
     let mut runs: HashMap<String, usize> = HashMap::new();
+    let mut grew = false;
     let mut retries = 0;
     let mut gates = 0;
     if !session.plan.is_empty() {
@@ -692,8 +693,21 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &P
             bail!("stopped");
         }
         if reply.cut_off {
-            // A runaway reply; its half-written tool calls can't be trusted.
-            bail!("the model's reply ran on too long, so it was cut off. try asking again, more specifically.");
+            // Its half-written tool calls can't be trusted, so the reply is dropped. A long
+            // tool call (a whole widget, a file) or a model that thinks first can need more
+            // room than usual: try once more with double, then give up.
+            let more = (budget.reply * 2).min(budget.context / 2);
+            if !grew && more > budget.reply {
+                grew = true;
+                ui.note(&format!("the reply needed more than {} tokens; asking again with more room", budget.reply));
+                budget.reply = more;
+                continue;
+            }
+            bail!(
+                "the model's reply was longer than {} tokens even with more room, so it was cut off. \
+try asking for something smaller, or a model that writes more at once.",
+                budget.reply
+            );
         }
         let reply_stats = reply.stats();
         let history = &mut session.history;
@@ -894,6 +908,8 @@ fn signature(call: &ToolCall) -> String {
 struct Budget {
     /// The server's context size.
     context: usize,
+    /// The most one reply may run to (doubled once when a reply needed more).
+    reply: usize,
     /// Characters (of the JSON we send) per token, learnt from the server's counts.
     chars_per_token: f64,
     /// The last prompt's size as the server counted it.
@@ -902,12 +918,13 @@ struct Budget {
 
 impl Budget {
     fn new(context: usize) -> Self {
-        Budget { context, chars_per_token: START_CHARS_PER_TOKEN, last_prompt: 0 }
+        let reply = model::reply_tokens_for(context, model::endpoint().is_some());
+        Budget { context, reply, chars_per_token: START_CHARS_PER_TOKEN, last_prompt: 0 }
     }
 
     /// Room for the prompt, after keeping enough free for the longest reply.
     fn room(&self) -> usize {
-        self.context.saturating_sub(model::REPLY_TOKENS + 256).max(2000)
+        self.context.saturating_sub(self.reply + 256).max(2000)
     }
 
     /// Compaction starts above this many tokens…
@@ -1094,7 +1111,7 @@ fn ask(
         let new = budget.tokens(chars).saturating_sub(budget.last_prompt).max(1);
         ui.waiting(&format!("reading {} tokens", thousands(new)));
     }
-    let reply = model::stream(&messages, tools, cancel, |event| match event {
+    let reply = model::stream(&messages, tools, budget.reply, cancel, |event| match event {
         model::Event::Reading { total, cached, done } => {
             let todo = total.saturating_sub(cached).max(1);
             let read = done.saturating_sub(cached).min(todo);
@@ -1685,7 +1702,7 @@ mod tests {
     #[test]
     fn budgets_with_the_servers_token_counts() {
         let mut b = Budget::new(32768);
-        assert_eq!(b.room(), 32768 - model::REPLY_TOKENS - 256);
+        assert_eq!(b.room(), 32768 - b.reply - 256);
         assert!(b.compact_to() < b.compact_at() && b.compact_at() < b.room());
         assert_eq!(b.tokens(3000), 1000);
         b.learn(40_000, 10_000);
@@ -1704,7 +1721,7 @@ mod tests {
         e.context = 200_000;
         let big = Budget::new(model::remote_info(&e).context);
         assert_eq!(big.context, 200_000);
-        assert_eq!(big.room(), 200_000 - model::REPLY_TOKENS - 256);
+        assert_eq!(big.room(), 200_000 - big.reply - 256);
         assert!(big.compact_at() > usual.compact_at() && usual.compact_at() > Budget::new(32768).compact_at());
     }
 

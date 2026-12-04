@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const PORT: u16 = 8086;
-const MAX_REPLY_TOKENS: u32 = 2048;
 const MODELS_DIR: &str = "/var/lib/tripppin/models";
 const LLAMA_SERVER: &str = "/usr/bin/llama-server";
 const IDLE_UNLOAD_SECS: u32 = 900;
@@ -785,7 +784,13 @@ fn log_tail(path: &str, n: usize) -> String {
 }
 
 /// The most tokens one reply may take; the agent keeps this much of the context free.
-pub const REPLY_TOKENS: usize = MAX_REPLY_TOKENS as usize;
+/// The most one reply may run to, for a model with `context` tokens. A cloud model gets room
+/// for a whole widget or file in one tool call (and for any thinking it does first); a local
+/// one, whose replies are short and slow, gets less. Never more than a quarter of the context.
+pub fn reply_tokens_for(context: usize, remote: bool) -> usize {
+    let want = if remote { 16_384 } else { 4_096 };
+    want.min(context / 4).max(1_024)
+}
 
 /// Streams a reply to `messages`, telling `on_event` as the prompt is read and each piece of
 /// text arrives. With `tools`, the model may answer with tool calls instead, which come back in
@@ -793,10 +798,11 @@ pub const REPLY_TOKENS: usize = MAX_REPLY_TOKENS as usize;
 pub fn stream(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
+    max_tokens: usize,
     cancel: &AtomicBool,
     on_event: impl FnMut(Event),
 ) -> Result<Reply> {
-    let r = stream_inner(messages, tools, cancel, on_event);
+    let r = stream_inner(messages, tools, max_tokens, cancel, on_event);
     // Settings and Ask show whether the cloud in use last answered.
     if let Some(e) = endpoint() {
         match &r {
@@ -811,6 +817,7 @@ pub fn stream(
 fn stream_inner(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
+    max_tokens: usize,
     cancel: &AtomicBool,
     mut on_event: impl FnMut(Event),
 ) -> Result<Reply> {
@@ -824,8 +831,8 @@ fn stream_inner(
         "messages": msgs,
         // Answers and tool calls don't need the model's long thinking pass.
         "chat_template_kwargs": { "enable_thinking": false },
-        // A reply is a few lines or a tool call; anything longer has gone wrong.
-        "max_tokens": MAX_REPLY_TOKENS,
+        // A reply is a few lines or one tool call; the cap stops a runaway one.
+        "max_tokens": max_tokens,
         // llama.cpp: report progress while it reads the prompt, and reuse its cache.
         "return_progress": true,
         "cache_prompt": true
@@ -1187,5 +1194,14 @@ mod tests {
         File::create(dir.join(&t.file)).unwrap().set_len(t.size_bytes).unwrap();
         assert_eq!(active_tier(&catalog, &dir).map(|t| t.id.as_str()), Some(t.id.as_str()));
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn replies_get_room_for_a_whole_widget_on_cloud_models() {
+        assert_eq!(reply_tokens_for(200_000, true), 16_384);
+        assert_eq!(reply_tokens_for(32_768, false), 4_096);
+        // Never more than a quarter of a small context, never less than 1024.
+        assert_eq!(reply_tokens_for(16_384, true), 4_096);
+        assert_eq!(reply_tokens_for(2_048, false), 1_024);
     }
 }
