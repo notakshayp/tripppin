@@ -152,7 +152,7 @@ pub(super) fn dirs() -> Vec<PathBuf> {
 /// The command of a launcher, without field codes (`%U`, and Flatpak's `@@u`).
 pub fn clean_exec(exec: &str) -> String {
     exec.split_whitespace()
-        .filter(|w| !(w.len() == 2 && w.starts_with('%')) && !w.starts_with("@@"))
+        .filter(|w| !((w.len() == 2 && w.starts_with('%')) || w.starts_with("@@")))
         .collect::<Vec<_>>()
         .join(" ")
 }

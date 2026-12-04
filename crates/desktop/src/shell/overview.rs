@@ -222,7 +222,6 @@ pub enum Ev {
     /// A card's label was clicked (twice renames).
     Label(i64),
     Key(keyboard::Event),
-    Close,
 }
 
 /// What the host should do after an event.
@@ -295,7 +294,6 @@ impl Overview {
                 }
             }
             Ev::Key(_) => {}
-            Ev::Close => return Act::Close,
         }
         Act::None
     }

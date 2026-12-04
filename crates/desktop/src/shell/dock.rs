@@ -118,6 +118,7 @@ pub struct Installed {
 
 impl Installed {
     /// From launcher ids, window classes and command names, any of which may name a pin.
+    #[cfg(test)]
     pub fn of<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
         Installed { names: names.into_iter().map(str::to_lowercase).collect() }
     }

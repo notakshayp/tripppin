@@ -53,7 +53,7 @@ struct AppsApp(Launcher);
 enum AppsMsg {
     Ev(launcher::Ev),
     /// A line from the socket: the launcher toggles, so it closes.
-    Sock(String),
+    Sock,
 }
 
 fn apps_boot() -> (AppsApp, Task<AppsMsg>) {
@@ -71,7 +71,7 @@ fn apps_update(a: &mut AppsApp, m: AppsMsg) -> Task<AppsMsg> {
                 return a.0.follow().map(AppsMsg::Ev);
             }
         }
-        AppsMsg::Sock(_) => return iced::exit(),
+        AppsMsg::Sock => return iced::exit(),
         #[cfg(target_os = "linux")]
         _ => {}
     }
@@ -86,7 +86,9 @@ fn apps_subs(a: &AppsApp) -> Subscription<AppsMsg> {
     #[allow(unused_mut)]
     let mut subs = vec![launcher::subscription(&a.0, true).map(AppsMsg::Ev)];
     #[cfg(target_os = "linux")]
-    subs.push(Subscription::run(|| iced::futures::StreamExt::map(overview::requests("tripppin-shell"), AppsMsg::Sock)));
+    subs.push(Subscription::run(|| {
+        iced::futures::StreamExt::map(overview::requests("tripppin-shell"), |_| AppsMsg::Sock)
+    }));
     Subscription::batch(subs)
 }
 
@@ -125,7 +127,7 @@ struct OvApp(Overview);
 enum OvMsg {
     Ev(overview::Ev),
     /// A line from the socket: the overview toggles, so it closes.
-    Sock(String),
+    Sock,
     Hypr,
     Shot(iced::window::Screenshot),
 }
@@ -143,7 +145,7 @@ fn ov_update(a: &mut OvApp, m: OvMsg) -> Task<OvMsg> {
                 return iced::exit();
             }
         }
-        OvMsg::Sock(_) => return iced::exit(),
+        OvMsg::Sock => return iced::exit(),
         OvMsg::Hypr => return Task::perform(async { overview::fetch() }, |d| OvMsg::Ev(overview::Ev::Data(d))),
         OvMsg::Shot(s) => return crate::shot::save(s),
         #[cfg(target_os = "linux")]
@@ -162,7 +164,7 @@ fn ov_subs(a: &OvApp) -> Subscription<OvMsg> {
     #[cfg(target_os = "linux")]
     {
         subs.push(Subscription::run(|| {
-            iced::futures::StreamExt::map(overview::requests("tripppin-shell"), OvMsg::Sock)
+            iced::futures::StreamExt::map(overview::requests("tripppin-shell"), |_| OvMsg::Sock)
         }));
         subs.push(Subscription::run(hypr_events));
     }
@@ -250,7 +252,7 @@ struct KeyApp(Keypad);
 #[derive(Debug, Clone)]
 enum KeyMsg {
     Ev(layouts::Ev),
-    Sock(String),
+    Sock,
     Shot(iced::window::Screenshot),
 }
 
@@ -265,7 +267,7 @@ fn key_update(a: &mut KeyApp, m: KeyMsg) -> Task<KeyMsg> {
                 return iced::exit();
             }
         }
-        KeyMsg::Sock(_) => return iced::exit(),
+        KeyMsg::Sock => return iced::exit(),
         KeyMsg::Shot(s) => return crate::shot::save(s),
         #[cfg(target_os = "linux")]
         _ => {}
@@ -282,7 +284,7 @@ fn key_subs(_: &KeyApp) -> Subscription<KeyMsg> {
     let mut subs = vec![layouts::subscription().map(KeyMsg::Ev)];
     #[cfg(target_os = "linux")]
     subs.push(Subscription::run(|| {
-        iced::futures::StreamExt::map(overview::requests("tripppin-layouts"), KeyMsg::Sock)
+        iced::futures::StreamExt::map(overview::requests("tripppin-layouts"), |_| KeyMsg::Sock)
     }));
     Subscription::batch(subs)
 }
