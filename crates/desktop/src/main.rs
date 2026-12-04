@@ -3,6 +3,7 @@
 mod apps;
 mod ask;
 mod files;
+mod installer;
 // The toolkit is shared by every screen; each uses part of it.
 #[allow(dead_code)]
 mod kit;
@@ -56,6 +57,8 @@ enum What {
     },
     /// Lock the screen (Wayland session lock; asks for the account password).
     Lock,
+    /// The installer (the live ISO opens it on start).
+    Installer,
     /// Settings.
     Settings {
         /// The page to open, e.g. appearance.
@@ -74,6 +77,7 @@ fn main() -> anyhow::Result<()> {
         What::Apps { query } => apps::run(query),
         What::Shell { overview, layouts } => shell::run_with(overview, layouts),
         What::Lock => lock::run(),
+        What::Installer => installer::run(),
         What::Settings { page } => settings::run(page.as_deref()),
     }
 }

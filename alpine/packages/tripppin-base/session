@@ -48,6 +48,14 @@ settle
 wait_for real_kms 40 || wait_for any_card 20
 settle
 
+# Booted from the live ISO or stick (root in RAM and the medium mounted under /media)? The
+# desktop then opens the installer first (hyprland.conf checks this marker).
+rm -f "$XDG_RUNTIME_DIR/tripppin-live"
+if awk '$2=="/" && ($3=="tmpfs"||$3=="overlay"||$3=="rootfs"||$3=="ramfs"){f=1} END{exit !f}' /proc/mounts \
+    && ls -d /media/*/apks >/dev/null 2>&1; then
+    : >"$XDG_RUNTIME_DIR/tripppin-live"
+fi
+
 # The desktop (Hyprland and the Tripppin shell) unless the person chose the classic text
 # screen, or this machine can't run it: three quick failures in a row fall back for this boot.
 desktop() {
