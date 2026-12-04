@@ -63,6 +63,7 @@ desktop() {
     command -v Hyprland >/dev/null && command -v tripppin-desktop >/dev/null || return 1
     mkdir -p "$HOME/.config/tripppin"
     [ -f "$HOME/.config/tripppin/hyprland.conf" ] || : >"$HOME/.config/tripppin/hyprland.conf"
+    [ -f "$HOME/.config/tripppin/settings.conf" ] || : >"$HOME/.config/tripppin/settings.conf"
     tries=0
     while [ "$tries" -lt 3 ]; do
         start=$(date +%s)

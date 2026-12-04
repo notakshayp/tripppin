@@ -36,6 +36,16 @@ pub fn hypr(name: &str, value: &str) -> Result<(), String> {
     }
 }
 
+/// `hyprctl reload`: re-reads the config, settings.conf included.
+pub fn reload() -> Result<(), String> {
+    use trip::quiet::{self, Limited};
+    match quiet::command("hyprctl").arg("reload").out() {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(one_line(&String::from_utf8_lossy(&o.stdout))),
+        Err(_) => Err("saved; it applies when the Tripppin desktop session runs".into()),
+    }
+}
+
 /// A definition-list row whose value spans the page: LABEL | controls.
 pub fn spec<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
     if kit::stacked() {
