@@ -15,7 +15,7 @@ depends="
 	sway
 	foot
 	hyprland
-	wezterm
+	kitty
 	papirus-icon-theme
 	flatpak
 	wl-clipboard
@@ -63,6 +63,7 @@ options="!check"
 source="
 	sway.conf
 	hyprland.conf
+	kitty.conf
 	foot.ini
 	fonts-tripppin.conf
 	sysctl.conf
@@ -84,6 +85,7 @@ source="
 package() {
 	install -Dm644 "$srcdir"/sway.conf "$pkgdir"/etc/tripppin/sway.conf
 	install -Dm644 "$srcdir"/hyprland.conf "$pkgdir"/etc/tripppin/hyprland.conf
+	install -Dm644 "$srcdir"/kitty.conf "$pkgdir"/etc/xdg/kitty/kitty.conf
 	install -dm755 "$pkgdir"/etc/tripppin/sway.d
 	install -Dm644 "$srcdir"/foot.ini "$pkgdir"/etc/tripppin/foot.ini
 	install -Dm644 "$srcdir"/fonts-tripppin.conf "$pkgdir"/etc/fonts/conf.d/60-tripppin.conf

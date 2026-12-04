@@ -46,7 +46,7 @@ pub fn defaults() -> Vec<Pin> {
     vec![
         pin("Ask", "tripppin-desktop ask", "tripppin-ask", "ASK", Some("AI")),
         pin("Files", "tripppin-desktop files", "tripppin-files", "FILES", Some("[=]")),
-        pin("Terminal", "wezterm", "org.wezfurlong.wezterm", "TERM", Some(">_")),
+        pin("Terminal", "kitty", "kitty", "TERM", Some(">_")),
         pin("Chromium", "chromium", "chromium", "CHROME", None),
         pin("Firefox", "firefox", "firefox", "FOX", None),
         pin("Code", "code", "code", "CODE", None),
@@ -216,7 +216,7 @@ mod tests {
 
     #[test]
     fn a_window_of_a_pinned_app_is_not_added_twice() {
-        let keys = merge(&defaults(), &[client("org.wezfurlong.wezterm"), client("org.wezfurlong.wezterm")], "");
+        let keys = merge(&defaults(), &[client("kitty"), client("kitty")], "");
         assert_eq!(keys.len(), 7);
         assert!(keys[2].running);
     }
