@@ -31,6 +31,15 @@ pub enum Msg {
     /// Turn arrange mode on or off (the shell moves the surface between layers).
     Arrange(bool),
     Toggle,
+    /// The pointer is over a widget (hover shows its handles) or left it.
+    Hover(usize),
+    HoverEnd(usize),
+    /// The pointer moved over widget `i`, relative to its corner.
+    PointerIn(usize, Point),
+    /// The × on a widget.
+    Remove(usize),
+    /// The + key: the shell opens Ask in widget mode.
+    Add,
 }
 
 /// What is being dragged: the widget, whether by its corner, and where it was grabbed.
@@ -81,6 +90,8 @@ pub struct Desk {
     pub arranging: bool,
     drag: Option<Drag>,
     pointer: Point,
+    /// The widget under the pointer, outside arrange mode too.
+    hover: Option<usize>,
     stamp: Option<(usize, SystemTime)>,
 }
 
@@ -206,7 +217,32 @@ impl Desk {
                     return self.drop();
                 }
             }
-            Msg::Toggle => {}
+            Msg::Toggle | Msg::Add => {}
+            Msg::Hover(i) => self.hover = Some(i),
+            Msg::HoverEnd(i) => {
+                if self.hover == Some(i) {
+                    self.hover = None;
+                }
+            }
+            Msg::PointerIn(i, rel) => {
+                if let Some(v) = self.widgets.get(i).and_then(|w| self.vis.get(&w.id)) {
+                    self.pointer = Point::new(v.x.value + rel.x, v.y.value + rel.y);
+                    self.follow();
+                }
+            }
+            Msg::Remove(i) => {
+                if i < self.widgets.len() {
+                    let gone = self.widgets.remove(i);
+                    self.vis.remove(&gone.id);
+                    self.content.remove(&gone.name);
+                    self.hover = None;
+                    self.drag = None;
+                    return work(move || {
+                        let _ = widgets::remove(&gone.id);
+                    })
+                    .discard();
+                }
+            }
         }
         Task::none()
     }
@@ -298,8 +334,43 @@ pub fn view<'a>(d: &'a Desk, p: &'static Palette) -> El<'a, Msg> {
     if d.arranging {
         layers.push(banner(p));
     }
+    layers.push(add_key(p));
     let base = stack(layers).width(Length::Fill).height(Length::Fill);
-    if d.arranging { mouse_area(base).on_move(Msg::Pointer).on_release(Msg::Release).into() } else { base.into() }
+    // The same widget in both modes; the pointer is only followed while something is dragged.
+    let mut m = mouse_area(base);
+    if d.arranging || d.drag.is_some() {
+        m = m.on_move(Msg::Pointer).on_release(Msg::Release);
+    }
+    m.into()
+}
+
+/// The + key at the top right of the widget area: asks for a new widget.
+fn add_key<'a>(p: &'static Palette) -> El<'a, Msg> {
+    let key = iced::widget::button(
+        container(kit::mono("+", 18.0, p.text))
+            .width(30)
+            .height(30)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .style(move |_, st| iced::widget::button::Style {
+        background: Some(Background::Color(if matches!(st, iced::widget::button::Status::Hovered) {
+            p.raised
+        } else {
+            p.panel
+        })),
+        text_color: p.text,
+        border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
+        ..Default::default()
+    })
+    .on_press(Msg::Add);
+    container(key)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::End)
+        .padding(Padding { top: 48.0, right: 16.0, ..Padding::ZERO })
+        .into()
 }
 
 /// Places `el` at pixel (x, y) of the surface.
@@ -349,8 +420,17 @@ fn widget_view<'a>(
             },
             ..Default::default()
         });
+    let hovered = d.hover == Some(i) && d.drag.as_ref().is_none_or(|x| x.idx == i);
     if !d.arranging {
-        return frame.into();
+        let mut layers: Vec<El<'a, Msg>> = vec![frame.into()];
+        if hovered {
+            layers.push(corner_handles(i, wd, ht, p));
+        }
+        let mut m = mouse_area(stack(layers).width(wd).height(ht)).on_enter(Msg::Hover(i)).on_exit(Msg::HoverEnd(i));
+        if hovered {
+            m = m.on_move(move |pt| Msg::PointerIn(i, pt));
+        }
+        return m.into();
     }
     let handle = |at: Alignment, resize: bool| -> El<'a, Msg> {
         let sq = container(Space::new().width(11).height(11))
@@ -369,10 +449,47 @@ fn widget_view<'a>(
         mouse_area(frame).on_press(Msg::Grab(i, false)).interaction(iced::mouse::Interaction::Grab),
         handle(Alignment::Start, false),
         handle(Alignment::End, true),
+        remove_key(i, wd, p),
     ]
     .width(wd)
     .height(ht)
     .into()
+}
+
+/// The × (top right) and the resize corner (bottom right) a widget shows while hovered.
+fn corner_handles<'a>(i: usize, wd: f32, ht: f32, p: &'static Palette) -> El<'a, Msg> {
+    let grip = container(Space::new().width(14).height(14)).style(move |_| container::Style {
+        background: Some(Background::Color(p.text)),
+        border: Border { color: p.panel, width: 2.0, radius: 0.0.into() },
+        ..Default::default()
+    });
+    let grip =
+        mouse_area(grip).on_press(Msg::Grab(i, true)).interaction(iced::mouse::Interaction::ResizingDiagonallyDown);
+    let resize = container(grip).width(wd).height(ht).align_x(Alignment::End).align_y(Alignment::End);
+    stack![resize, remove_key(i, wd, p)].width(wd).height(ht).into()
+}
+
+fn remove_key<'a>(i: usize, wd: f32, p: &'static Palette) -> El<'a, Msg> {
+    let key = iced::widget::button(
+        container(kit::mono("×", 15.0, p.text))
+            .width(24)
+            .height(24)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .style(move |_, st| iced::widget::button::Style {
+        background: Some(Background::Color(if matches!(st, iced::widget::button::Status::Hovered) {
+            p.signal
+        } else {
+            p.inset
+        })),
+        text_color: p.text,
+        border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
+        ..Default::default()
+    })
+    .on_press(Msg::Remove(i));
+    container(key).width(wd).align_x(Alignment::End).padding(3).into()
 }
 
 fn content_view<'a>(c: Option<&'a Content>, layout: Layout, w: f32, h: f32, p: &'static Palette) -> El<'a, Msg> {

@@ -138,7 +138,7 @@ pub fn load_names() -> Vec<String> {
     std::fs::read_to_string(names_path()).map(|s| parse_names(&s)).unwrap_or_default()
 }
 
-fn name_of(names: &[String], id: i64) -> String {
+pub(super) fn name_of(names: &[String], id: i64) -> String {
     let i = (id - 1).max(0) as usize;
     names
         .get(i)
@@ -148,7 +148,7 @@ fn name_of(names: &[String], id: i64) -> String {
         .unwrap_or_else(|| format!("DESKTOP {id}"))
 }
 
-fn save_names(names: &[String]) {
+pub(super) fn save_names(names: &[String]) {
     let path = names_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);

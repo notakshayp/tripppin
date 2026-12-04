@@ -246,6 +246,14 @@ meter: labelled 0-100 bars. text: plain lines."
             command.len()
         ));
     }
+    // A widget only reads and prints: no installs, no privilege, no endless loops.
+    let low = command.to_lowercase();
+    let banned = ["apk add", "apk del", "pip install", "pip3 install", "npm install", "sudo ", "doas ", "while true"];
+    if banned.iter().any(|bad| low.contains(bad)) {
+        return Err("\"command\" must only read and print data and then exit: no installing (apk, pip, npm), no \
+privilege escalation, no loops. Use busybox tools that are already there, for example `df / | awk 'NR==2{print $5}'`."
+            .into());
+    }
     if command.contains('\n') {
         return Err("\"command\" must be one line; join steps with && or ;.".into());
     }
@@ -553,6 +561,15 @@ mod tests {
         assert!(r.due(&w, t0 + Duration::from_secs(5)).is_empty());
         assert_eq!(r.due(&w, t0 + Duration::from_secs(11)).len(), 1);
         assert_eq!(r.states["a"].text, "x");
+    }
+
+    #[test]
+    fn widget_commands_must_only_read_and_print() {
+        assert!(build("a", "big", "df / | awk 'NR==2{print $5}'", 60, None).is_ok());
+        for bad in ["apk add jq && jq .", "pip install requests", "sudo reboot", "while true; do date; done"] {
+            let err = build("a", "big", bad, 60, None).unwrap_err();
+            assert!(err.contains("only read and print"), "{bad}");
+        }
     }
 
     #[test]

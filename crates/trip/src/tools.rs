@@ -118,13 +118,16 @@ pub fn schemas() -> Vec<Value> {
         ),
         t(
             "widget_create",
-            "Put a widget on the desktop. command prints the data; layout draws it: big (line 1 = value, line 2 = caption), \
-list (rows `label | value | ok/warn/bad`), bars (numbers), meter (rows `NAME 0-100 TEXT`), text (plain lines). \
-JSON works too. The person can drag and resize it.",
+            "Put a widget on the desktop with ONE call; nothing needs installing, so do not call pkg_add or search first, \
+and when it succeeds just say so in one sentence. command is ONE shell pipeline (busybox tools: date, df, free, \
+uptime, awk, cut, grep, sed, cat /proc/..., or curl -fsS -m 8 URL for web data) that prints a few short lines and \
+exits; never apk/pip/npm, sudo, loops or sleeping. layout says how the lines are drawn. big: line 1 value, line 2 \
+caption. list: rows `label | value | ok/warn/bad`. bars: one number per line. meter: rows `NAME 0-100 TEXT`. \
+text: plain lines. The person can drag, resize and remove it.",
             &[
                 ("name", "string", "Short title."),
                 ("layout", "string", "big, list, bars, meter or text."),
-                ("command", "string", "One-line shell command that prints the data."),
+                ("command", "string", "One shell pipeline printing the data, e.g. date +%H:%M."),
                 ("every_secs", "integer", "Refresh interval, at least 5."),
                 ("w", "integer", "Width in 40 px cells, 3 to 16 (optional)."),
                 ("h", "integer", "Height in cells, 2 to 12 (optional)."),
@@ -192,7 +195,7 @@ pub fn example(name: &str) -> &'static str {
         "list_files" => r#"{"path": "~/Downloads"}"#,
         "service" => r#"{"name": "sshd", "action": "status"}"#,
         "widget_create" => {
-            r#"{"name": "load", "layout": "big", "command": "cut -d' ' -f1 /proc/loadavg; echo load", "every_secs": 10}"#
+            r#"{"name": "disk", "layout": "meter", "command": "df / | awk 'NR==2{print \"ROOT \" $5+0 \" \" $5}'", "every_secs": 60}"#
         }
         "widget_remove" => r#"{"name": "uptime"}"#,
         "calendar_add" => r#"{"title": "dentist", "when": "2026-12-01 15:30"}"#,

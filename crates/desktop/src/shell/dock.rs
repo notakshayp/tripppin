@@ -3,6 +3,7 @@
 
 use super::hypr::Client;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Eight app keys (F1 to F8) and the all-apps key after them.
@@ -35,6 +36,8 @@ pub struct Key {
     /// Run when it isn't open yet; empty for a running app that isn't pinned.
     pub exec: String,
     pub running: bool,
+    /// Open, but every window of it is minimised.
+    pub minimised: bool,
     pub focused: bool,
     /// Whether it is in the pin list (as opposed to just running).
     pub pinned: bool,
@@ -106,12 +109,89 @@ fn label_of(p: &Pin) -> String {
     if given.is_empty() || cut { short(&p.name) } else { given }
 }
 
-/// Pinned apps in their order, then every other running app; at most [`MAX`].
-pub fn merge(pins: &[Pin], clients: &[Client], focused: &str) -> Vec<Key> {
+/// Which apps have a launcher (`.desktop` file, Alpine's or Flatpak's): a pin only shows while
+/// its app is still installed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Installed {
+    names: HashSet<String>,
+}
+
+impl Installed {
+    /// From launcher ids, window classes and command names, any of which may name a pin.
+    pub fn of<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        Installed { names: names.into_iter().map(str::to_lowercase).collect() }
+    }
+
+    /// Reads every launcher on the system.
+    pub fn scan() -> Self {
+        let mut names = HashSet::new();
+        for share in super::launcher::dirs() {
+            let Ok(files) = std::fs::read_dir(share.join("applications")) else { continue };
+            for f in files.flatten() {
+                let path = f.path();
+                if path.extension().is_none_or(|e| e != "desktop") {
+                    continue;
+                }
+                if let Some(stem) = path.file_stem() {
+                    names.insert(stem.to_string_lossy().to_lowercase());
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else { continue };
+                let (_, wm) = icon_of(&text);
+                names.extend(wm.map(|w| w.to_lowercase()));
+                names.extend(exec_name(&text));
+            }
+        }
+        Installed { names }
+    }
+
+    /// Ours always are; others when a launcher names them.
+    pub fn has(&self, p: &Pin) -> bool {
+        if p.exec.starts_with("tripppin-desktop") {
+            return true;
+        }
+        let first = p.exec.split_whitespace().next().and_then(|e| e.rsplit('/').next()).unwrap_or_default();
+        [p.class.as_str(), first].iter().any(|n| !n.is_empty() && self.names.contains(&n.to_lowercase()))
+    }
+}
+
+/// The program a launcher runs (the file name of the first word of `Exec=`).
+fn exec_name(text: &str) -> Option<String> {
+    let mut main = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            main = line == "[Desktop Entry]";
+        } else if main && let Some(v) = line.strip_prefix("Exec=") {
+            let first = v.split_whitespace().next()?;
+            return Some(first.rsplit('/').next()?.to_lowercase());
+        }
+    }
+    None
+}
+
+/// The glyph of one of our own apps, by window class (for tiles with no icon file).
+pub fn own_glyph(class: &str) -> Option<&'static str> {
+    match class {
+        "tripppin-ask" => Some("AI"),
+        "tripppin-files" => Some("[=]"),
+        "tripppin-apps" => Some("[+]"),
+        "tripppin-settings" => Some("(*)"),
+        "tripppin-installer" => Some("[v]"),
+        "kitty" => Some(">_"),
+        _ => None,
+    }
+}
+
+/// Pinned apps that are installed, in their order, then every other running app; at most [`MAX`].
+pub fn merge(pins: &[Pin], clients: &[Client], focused: &str, installed: &Installed) -> Vec<Key> {
     let open = |class: &str| clients.iter().any(|c| c.class.eq_ignore_ascii_case(class));
+    let parked = |class: &str| {
+        let mine: Vec<_> = clients.iter().filter(|c| c.class.eq_ignore_ascii_case(class)).collect();
+        !mine.is_empty() && mine.iter().all(|c| c.workspace <= 0)
+    };
     let is_focused = |class: &str| !focused.is_empty() && focused.eq_ignore_ascii_case(class);
     let mut keys: Vec<Key> = pins
         .iter()
+        .filter(|p| installed.has(p))
         .map(|p| {
             let class = if p.class.is_empty() {
                 p.exec.split_whitespace().next().unwrap_or("").to_string()
@@ -124,6 +204,7 @@ pub fn merge(pins: &[Pin], clients: &[Client], focused: &str) -> Vec<Key> {
                 glyph: p.glyph.clone(),
                 pinned: true,
                 running: open(&class),
+                minimised: parked(&class),
                 focused: is_focused(&class),
                 class,
                 exec: p.exec.clone(),
@@ -141,6 +222,7 @@ pub fn merge(pins: &[Pin], clients: &[Client], focused: &str) -> Vec<Key> {
             class: c.class.clone(),
             exec: String::new(),
             running: true,
+            minimised: parked(&c.class),
             pinned: false,
             focused: is_focused(&c.class),
         });
@@ -152,11 +234,17 @@ pub fn merge(pins: &[Pin], clients: &[Client], focused: &str) -> Vec<Key> {
 // ---- icons ------------------------------------------------------------------------------
 
 fn app_dirs() -> Vec<PathBuf> {
-    let mut d = vec![PathBuf::from("/usr/share/applications"), PathBuf::from("/usr/local/share/applications")];
-    if let Some(home) = std::env::var_os("HOME") {
-        d.push(PathBuf::from(home).join(".local/share/applications"));
-    }
-    d
+    super::launcher::dirs().into_iter().map(|d| d.join("applications")).collect()
+}
+
+/// A number that changes when a launcher is added or removed: the directories' modified times.
+pub fn apps_stamp() -> u64 {
+    app_dirs()
+        .iter()
+        .filter_map(|d| std::fs::metadata(d).and_then(|m| m.modified()).ok())
+        .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .fold(0u64, |a, b| a.wrapping_mul(31).wrapping_add(b))
 }
 
 /// `Icon=` and `StartupWMClass=` from a launcher file's main section.
@@ -238,12 +326,35 @@ mod tests {
     }
 
     fn client(class: &str) -> Client {
-        Client { class: class.into(), title: String::new(), workspace: 1 }
+        Client { address: format!("0x{class}"), class: class.into(), title: String::new(), workspace: 1 }
+    }
+
+    fn everything() -> Installed {
+        Installed::of(["chromium", "firefox", "code", "kitty"])
+    }
+
+    #[test]
+    fn pins_of_apps_that_are_gone_are_left_out() {
+        let only_kitty = Installed::of(["kitty", "foot"]);
+        let keys = merge(&defaults(), &[], "", &only_kitty);
+        let names: Vec<_> = keys.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(names, ["Ask", "Files", "Terminal", "Settings"]);
+        // A window of an app with no launcher still shows, unpinned.
+        let keys = merge(&defaults(), &[client("Chromium")], "", &only_kitty);
+        assert!(keys.iter().any(|k| k.name == "Chromium" && !k.pinned && k.running));
+    }
+
+    #[test]
+    fn an_app_with_only_minimised_windows_is_marked() {
+        let mut c = client("kitty");
+        c.workspace = -98;
+        let keys = merge(&defaults(), &[c], "", &everything());
+        assert!(keys.iter().find(|k| k.name == "Terminal").is_some_and(|k| k.running && k.minimised));
     }
 
     #[test]
     fn pinned_keep_their_order_and_light_up_when_open() {
-        let keys = merge(&defaults(), &[client("Chromium"), client("firefox")], "firefox");
+        let keys = merge(&defaults(), &[client("Chromium"), client("firefox")], "firefox", &everything());
         assert_eq!(keys.len(), 7);
         let chrome = keys.iter().find(|k| k.name == "Chromium").unwrap();
         assert!(chrome.running && !chrome.focused);
@@ -256,7 +367,7 @@ mod tests {
     #[test]
     fn other_running_apps_follow_the_pins_and_the_dock_stops_at_nine() {
         let clients: Vec<Client> = (0..6).map(|i| client(&format!("app{i}"))).collect();
-        let keys = merge(&defaults(), &clients, "app0");
+        let keys = merge(&defaults(), &clients, "app0", &everything());
         assert_eq!(keys.len(), MAX);
         assert_eq!(keys[7].class, "app0");
         assert!(keys[7].exec.is_empty() && keys[7].running && !keys[7].pinned);
@@ -265,7 +376,7 @@ mod tests {
 
     #[test]
     fn a_window_of_a_pinned_app_is_not_added_twice() {
-        let keys = merge(&defaults(), &[client("kitty"), client("kitty")], "");
+        let keys = merge(&defaults(), &[client("kitty"), client("kitty")], "", &everything());
         assert_eq!(keys.len(), 7);
         assert!(keys[2].running);
     }
@@ -276,7 +387,7 @@ mod tests {
             r#"[{"name":"Music","exec":"spotify","glyph":"M"},{"name":"Zed","exec":"zed","class":"dev.zed.Zed"}]"#,
         )
         .unwrap();
-        let keys = merge(&pins, &[], "");
+        let keys = merge(&pins, &[], "", &Installed::of(["spotify", "dev.zed.zed"]));
         assert_eq!(keys[0].class, "spotify");
         assert_eq!(keys[0].glyph.as_deref(), Some("M"));
         assert_eq!(keys[1].class, "dev.zed.Zed");

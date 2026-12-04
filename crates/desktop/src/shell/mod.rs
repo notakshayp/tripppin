@@ -14,6 +14,7 @@ mod notify;
 mod overlay;
 mod overview;
 mod status;
+mod systheme;
 #[cfg(target_os = "linux")]
 mod ui;
 mod wm;
