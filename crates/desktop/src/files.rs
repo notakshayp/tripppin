@@ -27,6 +27,8 @@ fn panes(w: f32) -> (f32, f32) {
 pub enum Msg {
     Look(Mode),
     Go(PathBuf),
+    /// A place in the sidebar: made first if it is missing.
+    Place(PathBuf),
     Back,
     Forward,
     Up,
@@ -35,24 +37,40 @@ pub enum Msg {
     Tab(usize),
     Find(String),
     View(usize),
+    Sort(SortKey),
     Select(PathBuf),
+    Context(PathBuf),
+    CloseMenu,
     Open(PathBuf),
     OpenSelected,
     Share,
     Ask,
     Thumb(PathBuf, Option<Handle>),
-    Key(keyboard::Event),
-    Resized(f32),
+    /// A key press, and whether a text field already took it.
+    Key(keyboard::Event, bool),
+    Resized(iced::Size),
     Input(String),
     Submit,
     Cancel,
     NewFolder,
     Rename,
     Trash,
+    Restore,
     Copy,
+    Cut,
     Paste,
+    SelectAll,
+    Terminal,
+    Props,
+    PathEdit,
+    PathInput(String),
+    PathPick(PathBuf),
+    PathSubmit,
+    Reload,
     AskEmpty,
     EmptyTrash,
+    DropOn(PathBuf),
+    DragEnd,
     Win(kit::Win),
     Ev(kit::WinEvent),
     Shot(iced::window::Screenshot),
@@ -248,10 +266,220 @@ pub fn parse_devices(mounts: &str) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+// ------------------------------------------------------------ navigation helpers
+
+/// Back and forward stacks for one tab.
+#[derive(Default, Clone, Debug)]
+pub struct History {
+    back: Vec<PathBuf>,
+    forward: Vec<PathBuf>,
+}
+
+impl History {
+    /// Leaves `cur` for a new place: it becomes the thing Back returns to.
+    pub fn visit(&mut self, cur: &Path) {
+        self.back.push(cur.to_path_buf());
+        self.forward.clear();
+    }
+    pub fn back(&mut self, cur: &Path) -> Option<PathBuf> {
+        let p = self.back.pop()?;
+        self.forward.push(cur.to_path_buf());
+        Some(p)
+    }
+    pub fn forward(&mut self, cur: &Path) -> Option<PathBuf> {
+        let p = self.forward.pop()?;
+        self.back.push(cur.to_path_buf());
+        Some(p)
+    }
+    pub fn can_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+    pub fn can_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+}
+
+/// `~` and `~/x` to the home folder.
+pub fn expand_tilde(s: &str, home: &Path) -> PathBuf {
+    match s.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None if s == "~" => home.to_path_buf(),
+        None => PathBuf::from(s),
+    }
+}
+
+/// Child folders that complete what has been typed: `/home/a/Do` gives `/home/a/Documents`,
+/// `/home/a/Downloads`. A trailing slash lists every child. Hidden folders only show when the
+/// typed name starts with a dot.
+pub fn complete(input: &str, home: &Path) -> Vec<PathBuf> {
+    let full = expand_tilde(input, home);
+    let s = full.to_string_lossy().to_string();
+    let (dir, prefix) = match s.rfind('/') {
+        Some(0) => (PathBuf::from("/"), s[1..].to_string()),
+        Some(i) => (PathBuf::from(&s[..i]), s[i + 1..].to_string()),
+        None => return vec![],
+    };
+    let pl = prefix.to_lowercase();
+    let mut out: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_lowercase();
+            n.starts_with(&pl) && (!n.starts_with('.') || pl.starts_with('.'))
+        })
+        .map(|e| e.path())
+        .collect();
+    out.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    out.truncate(12);
+    out
+}
+
+/// The longest start every path shares ("/h/Do" for "/h/Documents" and "/h/Downloads").
+pub fn common_prefix(paths: &[PathBuf]) -> String {
+    let strs: Vec<String> = paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
+    let Some(first) = strs.first() else { return String::new() };
+    let mut n = first.len();
+    for s in &strs[1..] {
+        n = n.min(first.chars().zip(s.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum());
+    }
+    first[..n].to_string()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortKey {
+    Name,
+    Size,
+    Modified,
+    Kind,
+}
+
+/// Folders first, then by the chosen column; `asc` false reverses within each group.
+pub fn sort_entries(v: &mut [&Entry], key: SortKey, asc: bool) {
+    v.sort_by(|a, b| {
+        let by = match key {
+            SortKey::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+            SortKey::Size => a.size.cmp(&b.size).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            SortKey::Modified => {
+                a.modified.cmp(&b.modified).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }
+            SortKey::Kind => {
+                a.kind.name().cmp(b.kind.name()).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }
+        };
+        b.is_dir.cmp(&a.is_dir).then(if asc { by } else { by.reverse() })
+    });
+}
+
+/// `XDG_DESKTOP_DIR="$HOME/Desktop"` lines from user-dirs.dirs, as (key, path).
+pub fn parse_user_dirs(text: &str, home: &Path) -> Vec<(String, PathBuf)> {
+    text.lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            let (k, v) = l.split_once('=')?;
+            if !k.starts_with("XDG_") || !k.ends_with("_DIR") {
+                return None;
+            }
+            let v = v.trim().trim_matches('"');
+            let v = match v.strip_prefix("$HOME") {
+                Some(rest) => format!("{}{rest}", home.display()),
+                None => v.to_string(),
+            };
+            Some((k.to_string(), PathBuf::from(v)))
+        })
+        .collect()
+}
+
+/// A named user folder: the one in user-dirs.dirs, else `~/<fallback>`.
+fn user_dir(key: &str, fallback: &str) -> PathBuf {
+    let h = home();
+    let text = std::fs::read_to_string(h.join(".config/user-dirs.dirs")).unwrap_or_default();
+    parse_user_dirs(&text, &h)
+        .into_iter()
+        .find(|(k, p)| k == key && *p != h)
+        .map(|(_, p)| p)
+        .unwrap_or_else(|| h.join(fallback))
+}
+
+/// Percent-decodes a `.trashinfo` path.
+pub fn decode_trash_path(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn view_file() -> PathBuf {
+    home().join(".config/tripppin/files-view")
+}
+
+/// (list view?, sort key, ascending) as last left.
+fn load_view() -> (bool, SortKey, bool) {
+    let t = std::fs::read_to_string(view_file()).unwrap_or_default();
+    let mut w = t.split_whitespace();
+    let list = w.next() == Some("list");
+    let key = match w.next() {
+        Some("size") => SortKey::Size,
+        Some("modified") => SortKey::Modified,
+        Some("kind") => SortKey::Kind,
+        _ => SortKey::Name,
+    };
+    (list, key, w.next() != Some("desc"))
+}
+
+fn save_view(list: bool, key: SortKey, asc: bool) {
+    let k = match key {
+        SortKey::Name => "name",
+        SortKey::Size => "size",
+        SortKey::Modified => "modified",
+        SortKey::Kind => "kind",
+    };
+    let f = view_file();
+    if let Some(d) = f.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ =
+        std::fs::write(f, format!("{} {k} {}\n", if list { "list" } else { "grid" }, if asc { "asc" } else { "desc" }));
+}
+
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+/// The pointer and the modifier keys, kept by the event listener without waking the UI.
+static CURSOR: (AtomicU32, AtomicU32) = (AtomicU32::new(0), AtomicU32::new(0));
+static MODS: AtomicU8 = AtomicU8::new(0);
+
+fn cursor() -> (f32, f32) {
+    (f32::from_bits(CURSOR.0.load(Ordering::Relaxed)), f32::from_bits(CURSOR.1.load(Ordering::Relaxed)))
+}
+
+fn mods() -> keyboard::Modifiers {
+    let m = MODS.load(Ordering::Relaxed);
+    let mut r = keyboard::Modifiers::empty();
+    if m & 1 != 0 {
+        r |= keyboard::Modifiers::SHIFT;
+    }
+    if m & 2 != 0 {
+        r |= keyboard::Modifiers::CTRL;
+    }
+    r
+}
+
 // ------------------------------------------------------------------ the state
 
 #[derive(Clone)]
-struct Entry {
+pub struct Entry {
     path: PathBuf,
     name: String,
     is_dir: bool,
@@ -298,15 +526,17 @@ fn count(dir: &Path) -> usize {
 
 struct Tab {
     path: PathBuf,
-    back: Vec<PathBuf>,
-    forward: Vec<PathBuf>,
+    hist: History,
     entries: Vec<Entry>,
+    /// The item the details pane shows (the last one clicked).
     sel: Option<PathBuf>,
+    /// Everything selected, `sel` included.
+    picked: Vec<PathBuf>,
 }
 
 impl Tab {
     fn new(path: PathBuf) -> Tab {
-        Tab { entries: list_dir(&path), path, back: vec![], forward: vec![], sel: None }
+        Tab { entries: list_dir(&path), path, hist: History::default(), sel: None, picked: vec![] }
     }
     fn name(&self) -> String {
         if self.path == home() {
@@ -322,6 +552,21 @@ enum Mode_ {
     Rename(PathBuf, String),
     NewFolder(String),
     ConfirmEmpty,
+    /// The typed path, its completions, the highlighted one, and whether it was refused.
+    Path {
+        text: String,
+        comps: Vec<PathBuf>,
+        hi: Option<usize>,
+        err: bool,
+    },
+    Props(Vec<(String, String)>),
+}
+
+struct Place {
+    name: &'static str,
+    path: PathBuf,
+    count: usize,
+    exists: bool,
 }
 
 pub struct Files {
@@ -330,17 +575,25 @@ pub struct Files {
     active: usize,
     find: String,
     list_view: bool,
+    sort: SortKey,
+    asc: bool,
     win_w: f32,
+    win_h: f32,
     focused: bool,
     edit: Mode_,
     note: String,
-    clip: Option<PathBuf>,
+    /// What Copy or Cut took, and whether it is a cut.
+    clip: Option<(Vec<PathBuf>, bool)>,
+    /// The context menu's top-left corner while it is open.
+    menu: Option<(f32, f32)>,
+    /// Items being dragged and where the press began.
+    drag: Option<(Vec<PathBuf>, (f32, f32))>,
     thumbs: HashMap<PathBuf, Handle>,
     requested: HashSet<PathBuf>,
     queue: VecDeque<PathBuf>,
     inflight: usize,
     dims: Option<(PathBuf, (u32, u32))>,
-    places: Vec<(&'static str, PathBuf, usize)>,
+    places: Vec<Place>,
     devices: Vec<(String, PathBuf)>,
 }
 
@@ -348,17 +601,23 @@ pub fn run(path: Option<&str>) -> anyhow::Result<()> {
     let start = path.map(trip::paths::expand).filter(|p| p.is_dir()).unwrap_or_else(home);
     iced::application(
         move || {
+            let (list_view, sort, asc) = load_view();
             let mut f = Files {
                 mode: Mode::load(),
                 tabs: vec![Tab::new(start.clone())],
                 active: 0,
                 find: String::new(),
-                list_view: false,
+                list_view,
+                sort,
+                asc,
                 win_w: 1280.0,
+                win_h: 800.0,
                 focused: true,
                 edit: Mode_::Browse,
                 note: String::new(),
                 clip: None,
+                menu: None,
+                drag: None,
                 thumbs: HashMap::new(),
                 requested: HashSet::new(),
                 queue: VecDeque::new(),
@@ -369,7 +628,7 @@ pub fn run(path: Option<&str>) -> anyhow::Result<()> {
             };
             f.refresh_places();
             let t = f.after_load();
-            let size = iced::window::latest().and_then(iced::window::size).map(|sz| Msg::Resized(sz.width));
+            let size = iced::window::latest().and_then(iced::window::size).map(Msg::Resized);
             (f, Task::batch([t, size, crate::shot::take(Msg::Shot)]))
         },
         update,
@@ -382,8 +641,8 @@ pub fn run(path: Option<&str>) -> anyhow::Result<()> {
     .default_font(theme::UI)
     .subscription(|_| {
         Subscription::batch([
-            keyboard::listen().map(Msg::Key),
-            iced::window::resize_events().map(|(_, size)| Msg::Resized(size.width)),
+            iced::event::listen_with(events),
+            iced::window::resize_events().map(|(_, size)| Msg::Resized(size)),
             kit::win_events().map(Msg::Ev),
             theme::watch().map(Msg::Look),
         ])
@@ -393,6 +652,33 @@ pub fn run(path: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Keys go to the app with whether a text field already used them; the pointer and the
+/// modifiers are only remembered (no redraw per mouse move).
+fn events(e: iced::Event, status: iced::event::Status, _: iced::window::Id) -> Option<Msg> {
+    let remember = |m: keyboard::Modifiers| {
+        MODS.store(u8::from(m.shift()) | (u8::from(m.control()) << 1), Ordering::Relaxed);
+    };
+    match e {
+        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+            CURSOR.0.store(position.x.to_bits(), Ordering::Relaxed);
+            CURSOR.1.store(position.y.to_bits(), Ordering::Relaxed);
+            None
+        }
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Msg::DragEnd),
+        iced::Event::Keyboard(k) => {
+            match &k {
+                keyboard::Event::ModifiersChanged(m) => remember(*m),
+                keyboard::Event::KeyPressed { modifiers, .. } | keyboard::Event::KeyReleased { modifiers, .. } => {
+                    remember(*modifiers)
+                }
+            }
+            matches!(k, keyboard::Event::KeyPressed { .. })
+                .then(|| Msg::Key(k, status == iced::event::Status::Captured))
+        }
+        _ => None,
+    }
+}
+
 impl Files {
     fn tab(&self) -> &Tab {
         &self.tabs[self.active]
@@ -400,29 +686,35 @@ impl Files {
 
     fn refresh_places(&mut self) {
         let h = home();
-        let pics = h.join("Pictures");
-        self.places = vec![
-            ("Home", h.clone(), 0),
-            ("Desktop", h.join("Desktop"), 0),
-            ("Documents", h.join("Documents"), 0),
-            ("Downloads", h.join("Downloads"), 0),
-            ("Photos", pics, 0),
-            ("Music", h.join("Music"), 0),
-            ("Trash", trash_dir().join("files"), 0),
+        let v = [
+            ("Home", h.clone()),
+            ("Desktop", user_dir("XDG_DESKTOP_DIR", "Desktop")),
+            ("Documents", user_dir("XDG_DOCUMENTS_DIR", "Documents")),
+            ("Downloads", user_dir("XDG_DOWNLOAD_DIR", "Downloads")),
+            ("Photos", user_dir("XDG_PICTURES_DIR", "Pictures")),
+            ("Music", user_dir("XDG_MUSIC_DIR", "Music")),
+            ("Trash", trash_dir().join("files")),
         ];
-        for p in &mut self.places {
-            p.2 = if p.0 == "Home" { 0 } else { count(&p.1) };
-        }
+        self.places = v
+            .into_iter()
+            .map(|(name, path)| {
+                let exists = path.is_dir();
+                Place { name, count: if name == "Home" || !exists { 0 } else { count(&path) }, exists, path }
+            })
+            .collect();
         self.devices = devices();
     }
 
-    /// The entries the current tab shows, after the search.
+    /// The entries the current tab shows, after the search and the sort.
     fn visible(&self) -> Vec<&Entry> {
-        self.tab()
+        let mut v: Vec<&Entry> = self
+            .tab()
             .entries
             .iter()
             .filter(|e| self.find.trim().is_empty() || matches(&e.name, e.kind, &self.find))
-            .collect()
+            .collect();
+        sort_entries(&mut v, self.sort, self.asc);
+        v
     }
 
     fn cols(&self) -> usize {
@@ -472,30 +764,34 @@ impl Files {
             return Task::none();
         }
         let t = &mut self.tabs[self.active];
-        if record {
-            t.back.push(t.path.clone());
-            t.forward.clear();
+        if record && t.path != to {
+            let cur = t.path.clone();
+            t.hist.visit(&cur);
         }
         t.entries = list_dir(&to);
         t.path = to;
         t.sel = None;
+        t.picked.clear();
         self.edit = Mode_::Browse;
         self.note.clear();
+        self.find.clear();
         self.after_load()
     }
 
     fn reload(&mut self) -> Task<Msg> {
         let t = &mut self.tabs[self.active];
         t.entries = list_dir(&t.path);
+        t.picked.retain(|p| p.exists());
         if let Some(s) = &t.sel
             && !s.exists()
         {
-            t.sel = None;
+            t.sel = t.picked.last().cloned();
         }
         self.refresh_places();
         self.after_load()
     }
 
+    /// Selects just `p`.
     fn select(&mut self, p: PathBuf) {
         self.dims = None;
         if kind_of(&p.to_string_lossy(), false) == Kind::Image
@@ -503,26 +799,70 @@ impl Files {
         {
             self.dims = Some((p.clone(), d));
         }
-        self.tabs[self.active].sel = Some(p);
+        let t = &mut self.tabs[self.active];
+        t.picked = vec![p.clone()];
+        t.sel = Some(p);
+    }
+
+    /// A click on `p`: Ctrl toggles it, Shift extends from the last one, else just it.
+    fn click(&mut self, p: PathBuf) {
+        let m = mods();
+        if m.control() {
+            let t = &mut self.tabs[self.active];
+            if let Some(i) = t.picked.iter().position(|x| *x == p) {
+                t.picked.remove(i);
+                t.sel = t.picked.last().cloned();
+            } else {
+                t.picked.push(p.clone());
+                t.sel = Some(p);
+            }
+        } else if m.shift()
+            && let Some(anchor) = self.tab().sel.clone()
+        {
+            let vis: Vec<PathBuf> = self.visible().iter().map(|e| e.path.clone()).collect();
+            if let (Some(a), Some(b)) = (vis.iter().position(|x| *x == anchor), vis.iter().position(|x| *x == p)) {
+                let (lo, hi) = (a.min(b), a.max(b));
+                let t = &mut self.tabs[self.active];
+                t.picked = vis[lo..=hi].to_vec();
+                t.sel = Some(p);
+            }
+        } else {
+            self.select(p);
+        }
     }
 
     fn open(&mut self, p: PathBuf) -> Task<Msg> {
+        self.drag = None;
         if p.is_dir() {
             return self.go(p, true);
         }
-        let _ = std::process::Command::new("xdg-open")
+        let name = p.file_name().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_default();
+        match std::process::Command::new("xdg-open")
             .arg(&p)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .map_err(|_| self.note = "NO APP TO OPEN THAT WITH".into());
+        {
+            Ok(_) => self.note = format!("OPENING {}", ellipsize(&name, 30)),
+            Err(_) => self.note = "NO APP TO OPEN THAT WITH".into(),
+        }
         Task::none()
     }
 
     /// What the details pane and the keys act on: the selection, else the folder.
     fn target(&self) -> PathBuf {
         self.tab().sel.clone().unwrap_or_else(|| self.tab().path.clone())
+    }
+
+    fn picked(&self) -> Vec<PathBuf> {
+        self.tab().picked.clone()
+    }
+
+    fn clear_selection(&mut self) {
+        let t = &mut self.tabs[self.active];
+        t.sel = None;
+        t.picked.clear();
     }
 
     fn step(&mut self, delta: isize) {
@@ -539,17 +879,276 @@ impl Files {
     }
 
     fn trash(&mut self) {
-        let Some(p) = self.tab().sel.clone() else { return };
+        let items = self.picked();
+        if items.is_empty() {
+            self.note = "SELECT SOMETHING FIRST".into();
+            return;
+        }
         if self.in_trash() {
             self.note = "ALREADY IN THE TRASH".into();
             return;
         }
-        self.note = match move_to_trash(&p) {
-            Ok(()) => "MOVED TO TRASH".into(),
-            Err(e) => format!("COULDN'T TRASH: {}", e.to_uppercase()),
+        let mut err = None;
+        for p in &items {
+            if let Err(e) = move_to_trash(p) {
+                err = Some(e);
+                break;
+            }
+        }
+        self.note = match err {
+            None => "MOVED TO TRASH".into(),
+            Some(e) => format!("COULDN'T TRASH: {}", e.to_uppercase()),
         };
-        self.tabs[self.active].sel = None;
+        self.clear_selection();
     }
+
+    fn restore(&mut self) {
+        let items = self.picked();
+        if items.is_empty() {
+            self.note = "SELECT SOMETHING TO RESTORE".into();
+            return;
+        }
+        let mut n = 0;
+        let mut err = None;
+        for p in &items {
+            match restore_one(p) {
+                Ok(()) => n += 1,
+                Err(e) => err = Some(e),
+            }
+        }
+        self.note = match err {
+            None => format!("RESTORED {n}"),
+            Some(e) => format!("COULDN'T RESTORE: {}", e.to_uppercase()),
+        };
+        self.clear_selection();
+    }
+
+    fn copy_cut(&mut self, cut: bool) -> Task<Msg> {
+        let items = self.picked();
+        if items.is_empty() {
+            self.note = "SELECT SOMETHING FIRST".into();
+            return Task::none();
+        }
+        self.note = if cut { "CUT, PASTE TO MOVE" } else { "COPIED" }.into();
+        let first = items[0].to_string_lossy().to_string();
+        self.clip = Some((items, cut));
+        iced::clipboard::write(first)
+    }
+
+    fn paste(&mut self) {
+        let Some((srcs, cut)) = self.clip.clone() else {
+            self.note = "NOTHING TO PASTE".into();
+            return;
+        };
+        if self.in_trash() {
+            self.note = "CAN'T PASTE INTO THE TRASH".into();
+            return;
+        }
+        let dir = self.tab().path.clone();
+        let mut done = 0;
+        for src in &srcs {
+            let r = if cut { move_into(src, &dir) } else { copy_into(src, &dir) };
+            match r {
+                Ok(()) => done += 1,
+                Err(e) => {
+                    self.note = format!("COULDN'T PASTE: {}", e.to_uppercase());
+                    return;
+                }
+            }
+        }
+        if cut {
+            self.clip = None;
+        }
+        self.note = format!("PASTED {done}");
+    }
+
+    fn properties(&mut self) {
+        let p = self.target();
+        let mut v = vec![("PATH".to_string(), p.display().to_string())];
+        if let Ok(m) = std::fs::metadata(&p) {
+            v.push(("SIZE".into(), if m.is_dir() { format!("{} ITEMS", count(&p)) } else { human(m.len()) }));
+            if let Some(t) = m.modified().ok().and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()) {
+                v.push(("MODIFIED".into(), date(t.as_secs())));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                v.push(("MODE".into(), format!("{:o}", m.permissions().mode() & 0o7777)));
+            }
+            v.push(("KIND".into(), kind_of(&p.to_string_lossy(), m.is_dir()).name().into()));
+        }
+        self.edit = Mode_::Props(v);
+    }
+
+    /// Opens the path bar on the current folder.
+    fn path_edit(&mut self) -> Task<Msg> {
+        let mut text = self.tab().path.display().to_string();
+        if !text.ends_with('/') {
+            text.push('/');
+        }
+        let comps = complete(&text, &home());
+        self.edit = Mode_::Path { text, comps, hi: None, err: false };
+        Task::batch([
+            iced::widget::operation::focus(iced::widget::Id::new("files-path")),
+            iced::widget::operation::move_cursor_to_end(iced::widget::Id::new("files-path")),
+        ])
+    }
+
+    fn path_input(&mut self, t: String) {
+        let comps = complete(&t, &home());
+        self.edit = Mode_::Path { text: t, comps, hi: None, err: false };
+    }
+
+    /// Tab: finish what is certain, the start every completion shares.
+    fn path_tab(&mut self) -> Task<Msg> {
+        let Mode_::Path { text, comps, hi, .. } = &self.edit else { return Task::none() };
+        let pick = hi.and_then(|i| comps.get(i)).cloned();
+        let next = match (pick, comps.len()) {
+            (Some(p), _) => format!("{}/", p.display()),
+            (None, 1) => format!("{}/", comps[0].display()),
+            (None, 0) => text.clone(),
+            (None, _) => {
+                let c = common_prefix(comps);
+                if c.len() > expand_tilde(text, &home()).to_string_lossy().len() { c } else { text.clone() }
+            }
+        };
+        self.path_input(next);
+        iced::widget::operation::move_cursor_to_end(iced::widget::Id::new("files-path"))
+    }
+
+    fn path_move(&mut self, d: isize) {
+        if let Mode_::Path { comps, hi, .. } = &mut self.edit
+            && !comps.is_empty()
+        {
+            let n = comps.len() as isize;
+            *hi = Some(match *hi {
+                None if d > 0 => 0,
+                None => (n - 1) as usize,
+                Some(i) => (i as isize + d).rem_euclid(n) as usize,
+            });
+        }
+    }
+
+    fn path_submit(&mut self) -> Task<Msg> {
+        let Mode_::Path { text, comps, hi, .. } = &self.edit else { return Task::none() };
+        let target = match hi.and_then(|i| comps.get(i)) {
+            Some(p) => p.clone(),
+            None => expand_tilde(text.trim(), &home()),
+        };
+        if target.is_dir() {
+            return self.go(target, true);
+        }
+        if target.is_file()
+            && let Some(parent) = target.parent().map(Path::to_path_buf)
+        {
+            let t = self.go(parent, true);
+            self.select(target);
+            return t;
+        }
+        if let Mode_::Path { err, .. } = &mut self.edit {
+            *err = true;
+        }
+        Task::none()
+    }
+
+    fn terminal_here(&mut self) {
+        let dir =
+            if self.tab().sel.as_ref().is_some_and(|p| p.is_dir()) { self.target() } else { self.tab().path.clone() };
+        self.note = match std::process::Command::new("kitty")
+            .arg("--directory")
+            .arg(&dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(_) => "TERMINAL OPENED".into(),
+            Err(_) => "NO TERMINAL INSTALLED".into(),
+        };
+    }
+
+    /// Drops the dragged items onto folder `dir`.
+    fn drop_on(&mut self, dir: PathBuf) {
+        let Some((items, start)) = self.drag.take() else { return };
+        let (x, y) = cursor();
+        if (x - start.0).hypot(y - start.1) < 8.0 || self.in_trash() || !dir.is_dir() {
+            return;
+        }
+        let items: Vec<PathBuf> = items
+            .into_iter()
+            .filter(|i| *i != dir && i.parent() != Some(dir.as_path()) && !dir.starts_with(i))
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let mut done = 0;
+        for i in &items {
+            match move_into(i, &dir) {
+                Ok(()) => done += 1,
+                Err(e) => {
+                    self.note = format!("COULDN'T MOVE: {}", e.to_uppercase());
+                    return;
+                }
+            }
+        }
+        let to = dir.file_name().map(|n| n.to_string_lossy().to_uppercase()).unwrap_or_default();
+        self.note = format!("MOVED {done} TO {to}");
+        self.clear_selection();
+    }
+}
+
+/// Puts a trashed item back where its `.trashinfo` says it came from.
+fn restore_one(p: &Path) -> Result<(), String> {
+    let name = p.file_name().ok_or("no name")?.to_string_lossy().to_string();
+    let info = trash_dir().join("info").join(format!("{name}.trashinfo"));
+    let text = std::fs::read_to_string(&info).map_err(|_| "no record of where it came from".to_string())?;
+    let orig = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Path="))
+        .map(|v| PathBuf::from(decode_trash_path(v.trim())))
+        .ok_or("no record of where it came from")?;
+    let dir = orig.parent().ok_or("no folder")?.to_path_buf();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let leaf = orig.file_name().ok_or("no name")?.to_string_lossy().to_string();
+    let leaf = unique_name(&leaf, &|n| dir.join(n).exists());
+    move_path(p, &dir.join(leaf))?;
+    let _ = std::fs::remove_file(info);
+    Ok(())
+}
+
+/// Renames `from` to `to`, copying and removing when they are on different drives.
+fn move_path(from: &Path, to: &Path) -> Result<(), String> {
+    match std::fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(18) => {
+            copy_all(from, to).map_err(|e| e.to_string())?;
+            if from.is_dir() { std::fs::remove_dir_all(from) } else { std::fs::remove_file(from) }
+                .map_err(|e| e.to_string())
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Moves `src` into folder `dir` under a name that is free there.
+fn move_into(src: &Path, dir: &Path) -> Result<(), String> {
+    if dir.starts_with(src) {
+        return Err("can't move a folder into itself".into());
+    }
+    if src.parent() == Some(dir) {
+        return Ok(());
+    }
+    let name = src.file_name().ok_or("no name")?.to_string_lossy().to_string();
+    let name = unique_name(&name, &|n| dir.join(n).exists());
+    move_path(src, &dir.join(name))
+}
+
+fn copy_into(src: &Path, dir: &Path) -> Result<(), String> {
+    if dir.starts_with(src) {
+        return Err("can't copy a folder into itself".into());
+    }
+    let name = src.file_name().ok_or("no name")?.to_string_lossy().to_string();
+    let name = unique_name(&name, &|n| dir.join(n).exists());
+    copy_all(src, &dir.join(name)).map_err(|e| e.to_string())
 }
 
 /// Moves `p` into the freedesktop trash with its `.trashinfo`. Never deletes.
@@ -604,20 +1203,45 @@ async fn load_thumb(p: PathBuf) -> Option<Handle> {
 }
 
 fn update(s: &mut Files, m: Msg) -> Task<Msg> {
+    // Anything but background work closes the context menu.
+    if !matches!(
+        m,
+        Msg::Thumb(..)
+            | Msg::Resized(_)
+            | Msg::Look(_)
+            | Msg::Shot(_)
+            | Msg::Ev(_)
+            | Msg::Context(_)
+            | Msg::DragEnd
+            | Msg::Key(..)
+    ) {
+        s.menu = None;
+    }
     match m {
         Msg::Look(m) => s.mode = m,
         Msg::Go(p) => return s.go(p, true),
+        Msg::Place(p) => {
+            if !p.is_dir()
+                && let Err(e) = std::fs::create_dir_all(&p)
+            {
+                s.note = format!("COULDN'T MAKE IT: {}", e.to_string().to_uppercase());
+                return Task::none();
+            }
+            let t = s.go(p, true);
+            s.refresh_places();
+            return t;
+        }
         Msg::Back => {
             let t = &mut s.tabs[s.active];
-            if let Some(p) = t.back.pop() {
-                t.forward.push(t.path.clone());
+            let cur = t.path.clone();
+            if let Some(p) = t.hist.back(&cur) {
                 return s.go(p, false);
             }
         }
         Msg::Forward => {
             let t = &mut s.tabs[s.active];
-            if let Some(p) = t.forward.pop() {
-                t.back.push(t.path.clone());
+            let cur = t.path.clone();
+            if let Some(p) = t.hist.forward(&cur) {
                 return s.go(p, false);
             }
         }
@@ -627,8 +1251,10 @@ fn update(s: &mut Files, m: Msg) -> Task<Msg> {
             }
         }
         Msg::NewTab => {
-            s.tabs.push(Tab::new(home()));
+            let here = s.tab().path.clone();
+            s.tabs.push(Tab::new(here));
             s.active = s.tabs.len() - 1;
+            s.edit = Mode_::Browse;
             return s.after_load();
         }
         Msg::CloseTab(i) => {
@@ -636,28 +1262,57 @@ fn update(s: &mut Files, m: Msg) -> Task<Msg> {
                 return iced::exit();
             }
             s.tabs.remove(i);
+            if i < s.active {
+                s.active -= 1;
+            }
             s.active = s.active.min(s.tabs.len() - 1);
             s.edit = Mode_::Browse;
             return s.after_load();
         }
         Msg::Tab(i) => {
-            s.active = i;
+            s.active = i.min(s.tabs.len() - 1);
             s.edit = Mode_::Browse;
             return s.after_load();
         }
         Msg::Find(t) => s.find = t,
-        Msg::View(i) => s.list_view = i == 1,
-        Msg::Select(p) => s.select(p),
-        Msg::Open(p) => return s.open(p),
-        Msg::OpenSelected => {
-            if let Some(p) = s.tab().sel.clone() {
-                return s.open(p);
-            }
+        Msg::View(i) => {
+            s.list_view = i == 1;
+            save_view(s.list_view, s.sort, s.asc);
         }
+        Msg::Sort(k) => {
+            if s.sort == k {
+                s.asc = !s.asc;
+            } else {
+                s.sort = k;
+                s.asc = true;
+            }
+            save_view(s.list_view, s.sort, s.asc);
+        }
+        Msg::Select(p) => {
+            let m = mods();
+            if !(s.tab().picked.contains(&p) && !m.control() && !m.shift()) {
+                s.click(p.clone());
+            }
+            let items = if s.tab().picked.contains(&p) { s.picked() } else { vec![p] };
+            s.drag = Some((items, cursor()));
+        }
+        Msg::Context(p) => {
+            if !s.tab().picked.contains(&p) {
+                s.select(p);
+            }
+            s.drag = None;
+            let (x, y) = cursor();
+            s.menu = Some((x.min(s.win_w - 230.0).max(0.0), y.min(s.win_h - 330.0).max(0.0)));
+        }
+        Msg::Open(p) => return s.open(p),
+        Msg::OpenSelected => match s.tab().sel.clone() {
+            Some(p) => return s.open(p),
+            None => s.note = "SELECT SOMETHING FIRST".into(),
+        },
         Msg::Share => {
             let p = s.target();
             s.note = "PATH COPIED".into();
-            return Task::batch([iced::clipboard::write(p.to_string_lossy().to_string()), s.reload()]);
+            return iced::clipboard::write(p.to_string_lossy().to_string());
         }
         Msg::Ask => {
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tripppin-desktop"));
@@ -672,48 +1327,62 @@ fn update(s: &mut Files, m: Msg) -> Task<Msg> {
             }
             return s.pump();
         }
-        Msg::Resized(w) => s.win_w = w,
-        Msg::Key(e) => return on_key(s, e),
-        Msg::Input(t) => match &mut s.edit {
-            Mode_::Rename(_, v) | Mode_::NewFolder(v) => *v = t,
-            _ => {}
-        },
+        Msg::Resized(sz) => {
+            s.win_w = sz.width;
+            s.win_h = sz.height;
+        }
+        Msg::Key(e, captured) => return on_key(s, e, captured),
+        Msg::Input(t) => {
+            if let Mode_::Rename(_, v) | Mode_::NewFolder(v) = &mut s.edit {
+                *v = t;
+            }
+        }
         Msg::Submit => return submit(s),
         Msg::Cancel => s.edit = Mode_::Browse,
+        Msg::CloseMenu => {}
         Msg::NewFolder => {
+            if s.in_trash() {
+                s.note = "CAN'T MAKE A FOLDER IN THE TRASH".into();
+                return Task::none();
+            }
             s.edit = Mode_::NewFolder("untitled folder".into());
             return focus_edit();
         }
-        Msg::Rename => {
-            if let Some(p) = s.tab().sel.clone() {
+        Msg::Rename => match s.tab().sel.clone() {
+            Some(p) => {
                 let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 s.edit = Mode_::Rename(p, name);
                 return focus_edit();
             }
-        }
+            None => s.note = "SELECT SOMETHING TO RENAME".into(),
+        },
         Msg::Trash => {
             s.trash();
             return s.reload();
         }
-        Msg::Copy => {
-            if let Some(p) = s.tab().sel.clone() {
-                s.clip = Some(p.clone());
-                s.note = "COPIED".into();
-                return Task::batch([iced::clipboard::write(p.to_string_lossy().to_string()), s.reload()]);
-            }
+        Msg::Restore => {
+            s.restore();
+            return s.reload();
         }
+        Msg::Copy => return s.copy_cut(false),
+        Msg::Cut => return s.copy_cut(true),
         Msg::Paste => {
-            if let Some(src) = s.clip.clone() {
-                let dir = s.tab().path.clone();
-                let name = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let name = unique_name(&name, &|n| dir.join(n).exists());
-                s.note = match copy_all(&src, &dir.join(&name)) {
-                    Ok(()) => "PASTED".into(),
-                    Err(e) => format!("COULDN'T PASTE: {}", e.to_string().to_uppercase()),
-                };
-                return s.reload();
-            }
+            s.paste();
+            return s.reload();
         }
+        Msg::SelectAll => {
+            let all: Vec<PathBuf> = s.visible().iter().map(|e| e.path.clone()).collect();
+            let t = &mut s.tabs[s.active];
+            t.sel = all.last().cloned();
+            t.picked = all;
+        }
+        Msg::Terminal => s.terminal_here(),
+        Msg::Props => s.properties(),
+        Msg::PathEdit => return s.path_edit(),
+        Msg::PathInput(t) => s.path_input(t),
+        Msg::PathPick(p) => return s.go(p, true),
+        Msg::PathSubmit => return s.path_submit(),
+        Msg::Reload => return s.reload(),
         Msg::AskEmpty => s.edit = Mode_::ConfirmEmpty,
         Msg::EmptyTrash => {
             let t = trash_dir();
@@ -725,8 +1394,14 @@ fn update(s: &mut Files, m: Msg) -> Task<Msg> {
             }
             s.edit = Mode_::Browse;
             s.note = "TRASH EMPTIED".into();
+            s.clear_selection();
             return s.reload();
         }
+        Msg::DropOn(dir) => {
+            s.drop_on(dir);
+            return s.reload();
+        }
+        Msg::DragEnd => s.drag = None,
         Msg::Win(w) => return kit::win_task(w),
         Msg::Ev(kit::WinEvent::Focus(f)) => s.focused = f,
         Msg::Ev(kit::WinEvent::Escape) => return kit::win_task(kit::Win::Escape),
@@ -782,16 +1457,48 @@ fn submit(s: &mut Files) -> Task<Msg> {
     s.reload()
 }
 
-fn on_key(s: &mut Files, e: keyboard::Event) -> Task<Msg> {
+fn on_key(s: &mut Files, e: keyboard::Event, captured: bool) -> Task<Msg> {
     let keyboard::Event::KeyPressed { key, modifiers, .. } = e else { return Task::none() };
+    // The path bar owns these keys while it is open, whether or not the text field took them.
+    if matches!(s.edit, Mode_::Path { .. }) {
+        match &key {
+            K::Named(Named::Escape) => {
+                s.edit = Mode_::Browse;
+                return Task::none();
+            }
+            K::Named(Named::ArrowDown) => {
+                s.path_move(1);
+                return Task::none();
+            }
+            K::Named(Named::ArrowUp) => {
+                s.path_move(-1);
+                return Task::none();
+            }
+            K::Named(Named::Tab) => return s.path_tab(),
+            _ => {}
+        }
+    }
+    if matches!(key, K::Named(Named::Escape)) {
+        s.menu = None;
+        s.edit = Mode_::Browse;
+        s.find.clear();
+        return Task::none();
+    }
     let cols = s.cols() as isize;
     if modifiers.command() {
         if let K::Character(c) = &key {
+            // Ctrl+C and friends belong to a focused text field.
+            if captured && matches!(c.as_str(), "c" | "v" | "x" | "a") {
+                return Task::none();
+            }
             return match (c.as_str(), modifiers.shift()) {
                 ("t", _) => update(s, Msg::NewTab),
                 ("w", _) => update(s, Msg::CloseTab(s.active)),
                 ("c", _) => update(s, Msg::Copy),
+                ("x", _) => update(s, Msg::Cut),
                 ("v", _) => update(s, Msg::Paste),
+                ("a", _) => update(s, Msg::SelectAll),
+                ("l", _) => update(s, Msg::PathEdit),
                 ("n", true) => update(s, Msg::NewFolder),
                 ("f", _) => iced::widget::operation::focus(iced::widget::Id::new("files-find")),
                 _ => Task::none(),
@@ -804,20 +1511,21 @@ fn on_key(s: &mut Files, e: keyboard::Event) -> Task<Msg> {
             K::Named(Named::ArrowLeft) => update(s, Msg::Back),
             K::Named(Named::ArrowRight) => update(s, Msg::Forward),
             K::Named(Named::ArrowUp) => update(s, Msg::Up),
+            K::Named(Named::Home) => update(s, Msg::Go(home())),
             _ => Task::none(),
         };
     }
+    if captured {
+        return Task::none();
+    }
     match key {
-        K::Named(Named::Escape) => {
-            s.edit = Mode_::Browse;
-            s.find.clear();
-        }
         K::Named(Named::ArrowLeft) => s.step(-1),
         K::Named(Named::ArrowRight) => s.step(1),
         K::Named(Named::ArrowUp) => s.step(-cols),
         K::Named(Named::ArrowDown) => s.step(cols),
         K::Named(Named::Enter) => return update(s, Msg::OpenSelected),
         K::Named(Named::F2) => return update(s, Msg::Rename),
+        K::Named(Named::F5) => return update(s, Msg::Reload),
         K::Named(Named::Delete) => return update(s, Msg::Trash),
         K::Named(Named::Backspace) => return update(s, Msg::Up),
         _ => {}
@@ -844,22 +1552,68 @@ fn flat(
     hover: Color,
     msg: Option<Msg>,
 ) -> iced::widget::Button<'static, Msg> {
-    button(content).padding(0).style(move |_, st| button::Style {
-        background: if matches!(st, button::Status::Hovered) && msg.is_some() {
-            Some(Background::Color(hover))
-        } else {
-            bg.map(Background::Color)
-        },
-        ..Default::default()
-    })
+    let live = msg.is_some();
+    button(content)
+        .padding(0)
+        .style(move |_, st| button::Style {
+            background: if matches!(st, button::Status::Hovered | button::Status::Pressed) && live {
+                Some(Background::Color(hover))
+            } else {
+                bg.map(Background::Color)
+            },
+            ..Default::default()
+        })
+        .on_press_maybe(msg)
 }
 
 fn view(s: &Files) -> El<'_, Msg> {
     let p = s.mode.palette();
-    iced::widget::responsive(move |size| {
+    let base: El<'_, Msg> = iced::widget::responsive(move |size| {
         if kit::is_tiny(size) { kit::tiny(kit::Icon::Folder, "Files", Msg::Win, p) } else { full_view(s) }
     })
-    .into()
+    .into();
+    match s.menu {
+        Some((x, y)) => iced::widget::stack![
+            base,
+            mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+                .on_press(Msg::CloseMenu)
+                .on_right_press(Msg::CloseMenu),
+            container(context_menu(s, p)).padding(Padding { top: y, left: x, right: 0.0, bottom: 0.0 })
+        ]
+        .into(),
+        None => base,
+    }
+}
+
+fn context_menu(s: &Files, p: &'static Palette) -> El<'static, Msg> {
+    let in_trash = s.in_trash();
+    let item = |label: &'static str, m: Msg| {
+        flat(
+            container(text(label).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.text))
+                .padding(Padding::from([9, 16]))
+                .width(Length::Fill),
+            None,
+            p.raised,
+            Some(m),
+        )
+        .width(Length::Fill)
+    };
+    let mut c = column![item("OPEN", Msg::OpenSelected)];
+    if in_trash {
+        c = c.push(item("RESTORE", Msg::Restore));
+    } else {
+        c = c
+            .push(item("OPEN WITH TERMINAL HERE", Msg::Terminal))
+            .push(kit::rule(p.line))
+            .push(item("RENAME", Msg::Rename))
+            .push(item("COPY", Msg::Copy))
+            .push(item("CUT", Msg::Cut))
+            .push(item("PASTE", Msg::Paste))
+            .push(kit::rule(p.line))
+            .push(item("MOVE TO TRASH", Msg::Trash));
+    }
+    c = c.push(kit::rule(p.line)).push(item("COPY PATH", Msg::Share)).push(item("PROPERTIES", Msg::Props));
+    kit::floating(c, p).width(260).into()
 }
 
 fn full_view(s: &Files) -> El<'_, Msg> {
@@ -936,6 +1690,18 @@ fn tabs<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     .into()
 }
 
+fn seg_key(p: &'static Palette, narrow: bool, label: &'static str, on: bool, i: usize) -> El<'static, Msg> {
+    flat(
+        container(text(label).font(theme::LABEL).size(12).color(if on { p.text } else { p.muted }))
+            .padding(Padding::from([0, if narrow { 4 } else { 14 }]))
+            .center_y(44),
+        on.then_some(p.raised),
+        p.raised,
+        Some(Msg::View(i)),
+    )
+    .into()
+}
+
 fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     let t = s.tab();
     let narrow = s.win_w < 760.0;
@@ -961,12 +1727,49 @@ fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     for (i, (name, to)) in crumbs.into_iter().enumerate() {
         let last = i + 1 == n;
         path = path.push(flat(
-            text(ellipsize(&name, 18)).font(theme::LABEL).size(12).color(if last { p.text } else { p.muted }),
+            container(text(ellipsize(&name, 18)).font(theme::LABEL).size(12).color(if last {
+                p.text
+            } else {
+                p.muted
+            }))
+            .padding(Padding::from([0, 4]))
+            .center_y(44),
             None,
             p.raised,
             Some(Msg::Go(to)),
         ));
     }
+    // The empty end of the bar opens the typed path.
+    path = path.push(
+        flat(
+            container(text(if narrow { "" } else { "CLICK TO TYPE A PATH" }).font(theme::LABEL).size(11).color(p.dim))
+                .padding(Padding::from([0, 12]))
+                .width(Length::Fill)
+                .center_y(44),
+            None,
+            p.raised,
+            Some(Msg::PathEdit),
+        )
+        .width(Length::Fill),
+    );
+    let path: El<'a, Msg> = if let Mode_::Path { text: typed, err, .. } = &s.edit {
+        row![
+            kit::label_c("Go to", if *err { p.spark } else { p.signal }),
+            text_input("/home/you/Documents", typed)
+                .id(iced::widget::Id::new("files-path"))
+                .on_input(Msg::PathInput)
+                .on_submit(Msg::PathSubmit)
+                .font(theme::LABEL)
+                .size(12)
+                .padding(0)
+                .style(bare_input(p)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        path.into()
+    };
     let find = row![
         kit::icon(kit::Icon::Search, 14.0, p.spark),
         text_input("name or kind: photos, pdf, music", &s.find)
@@ -980,20 +1783,12 @@ fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     .spacing(10)
     .align_y(Alignment::Center)
     .padding(Padding::from([0, 14]));
-    let seg = |label: &'static str, on: bool, i: usize| {
-        flat(
-            container(text(label).font(theme::LABEL).size(12).color(if on { p.text } else { p.muted }))
-                .padding(Padding::from([0, if narrow { 4 } else { 14 }]))
-                .center_y(44),
-            on.then_some(p.raised),
-            p.raised,
-            Some(Msg::View(i)),
-        )
-    };
     let mut top = row![
-        arrow(kit::Icon::Back, "Back", !t.back.is_empty(), Msg::Back),
+        arrow(kit::Icon::Back, "Back", t.hist.can_back(), Msg::Back),
         kit::vrule(p.line),
-        arrow(kit::Icon::Forward, "Forward", !t.forward.is_empty(), Msg::Forward),
+        arrow(kit::Icon::Forward, "Forward", t.hist.can_forward(), Msg::Forward),
+        kit::vrule(p.line),
+        arrow(kit::Icon::Up, "Up", t.path.parent().is_some(), Msg::Up),
         kit::vrule(p.line),
         container(path).padding(Padding::from([0, 8])).center_y(44).width(Length::Fill).clip(true),
     ];
@@ -1004,7 +1799,13 @@ fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         below = Some(find);
     }
     top = top.push(kit::vrule(p.line));
-    top = top.push(seg("GRID", !s.list_view, 0)).push(kit::vrule(p.line)).push(seg("LIST", s.list_view, 1));
+    top = top.push(seg_key(p, narrow, "GRID", !s.list_view, 0)).push(kit::vrule(p.line)).push(seg_key(
+        p,
+        narrow,
+        "LIST",
+        s.list_view,
+        1,
+    ));
     let top = top.height(44).align_y(Alignment::Center);
     match below {
         Some(find) => {
@@ -1019,15 +1820,19 @@ fn sidebar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         return sidebar_rail(s, p);
     }
     let mut col = column![];
-    for (name, path, n) in &s.places {
+    for pl in &s.places {
+        let (name, path, n) = (&pl.name, &pl.path, &pl.count);
         let on = s.tab().path == *path;
         let count = if *n > 0 || *name == "Trash" { n.to_string() } else { String::new() };
         let count = if *n >= 1000 { format!("{:.1}K", *n as f32 / 1000.0) } else { count };
+        let count = if pl.exists { count } else { "+ CREATE".into() };
         let item = row![
             text(name.to_uppercase()).font(theme::LABEL).size(crate::theme::T_LABEL).color(if on {
                 p.text
-            } else {
+            } else if pl.exists {
                 p.muted
+            } else {
+                p.dim
             }),
             Space::new().width(Length::Fill),
             text(count).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.dim),
@@ -1039,15 +1844,18 @@ fn sidebar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         col = col.push(column![
             row![
                 marker,
-                flat(
-                    container(item)
-                        .padding(Padding { top: 9.0, bottom: 9.0, left: 12.0, right: 14.0 })
-                        .width(Length::Fill),
-                    on.then_some(p.raised),
-                    p.raised,
-                    Some(Msg::Go(path.clone()))
+                mouse_area(
+                    flat(
+                        container(item)
+                            .padding(Padding { top: 9.0, bottom: 9.0, left: 12.0, right: 14.0 })
+                            .width(Length::Fill),
+                        on.then_some(p.raised),
+                        p.raised,
+                        Some(Msg::Place(path.clone()))
+                    )
+                    .width(Length::Fill)
                 )
-                .width(Length::Fill)
+                .on_release(Msg::DropOn(path.clone()))
             ]
             .height(38),
             kit::rule(p.line)
@@ -1094,7 +1902,8 @@ fn sidebar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
 /// The places as a column of icons, each with a tooltip.
 fn sidebar_rail<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     let mut col = column![];
-    for (name, path, _) in &s.places {
+    for pl in &s.places {
+        let (name, path) = (&pl.name, &pl.path);
         let on = s.tab().path == *path;
         let i = match *name {
             "Home" => kit::Icon::Home,
@@ -1106,14 +1915,25 @@ fn sidebar_rail<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
             _ => kit::Icon::Trash,
         };
         let b = flat(
-            container(kit::icon(i, 16.0, if on { p.text } else { p.muted })).center(Length::Fill),
+            container(kit::icon(
+                i,
+                16.0,
+                if on {
+                    p.text
+                } else if pl.exists {
+                    p.muted
+                } else {
+                    p.dim
+                },
+            ))
+            .center(Length::Fill),
             on.then_some(p.raised),
             p.raised,
-            Some(Msg::Go(path.clone())),
+            Some(Msg::Place(path.clone())),
         )
         .width(Length::Fill)
         .height(42);
-        col = col.push(kit::tip(b, *name, p));
+        col = col.push(kit::tip(mouse_area(b).on_release(Msg::DropOn(path.clone())), *name, p));
     }
     for (name, path) in &s.devices {
         let b = flat(
@@ -1180,24 +2000,99 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         words = words.push(kit::mono(format!("· {}", s.note), crate::theme::T_LABEL, p.spark));
     }
     let mut head = row![container(words).width(Length::Fill)].align_y(Alignment::Center).spacing(8);
-    let small = |i: kit::Icon, label: &'static str, m: Option<Msg>| kit::ikey(i, label, Key::Ghost, m, p);
-    // With the details pane hidden, rename and trash live here.
-    if panes(s.win_w).1 == 0.0 {
-        let has = s.tab().sel.is_some();
-        head = head.push(small(kit::Icon::File, "Rename", has.then_some(Msg::Rename))).push(small(
-            kit::Icon::Trash,
-            "Trash",
-            has.then_some(Msg::Trash),
-        ));
-    }
+    let small = |i: kit::Icon, label: &'static str, m: Msg| kit::icon_button(i, label, Some(m), p);
     if s.in_trash() {
-        head = head.push(small(kit::Icon::Trash, "Empty trash", Some(Msg::AskEmpty)));
+        head = head.push(small(kit::Icon::Copy, "Restore", Msg::Restore)).push(kit::ikey(
+            kit::Icon::Trash,
+            "Empty trash",
+            Key::Ghost,
+            Some(Msg::AskEmpty),
+            p,
+        ));
     } else {
-        head = head.push(small(kit::Icon::Plus, "New folder", Some(Msg::NewFolder)));
+        head = head
+            .push(small(kit::Icon::File, "Rename (F2)", Msg::Rename))
+            .push(small(kit::Icon::Copy, "Copy (Ctrl+C)", Msg::Copy))
+            .push(small(kit::Icon::Close, "Cut (Ctrl+X)", Msg::Cut))
+            .push(small(kit::Icon::Paste, "Paste (Ctrl+V)", Msg::Paste))
+            .push(small(kit::Icon::Trash, "Move to trash (Del)", Msg::Trash))
+            .push(kit::ikey(kit::Icon::Plus, "New folder", Key::Ghost, Some(Msg::NewFolder), p));
     }
 
     let mut col = column![head].spacing(18);
     match &s.edit {
+        Mode_::Path { comps, hi, err, text: typed } => {
+            let mut list = column![];
+            if *err {
+                list = list.push(
+                    container(kit::label_c("No such folder. Fix the path, or press Esc.", p.spark))
+                        .padding(Padding::from([8, 14])),
+                );
+            }
+            if comps.is_empty() && !*err {
+                list = list.push(
+                    container(kit::label(
+                        if typed.trim().is_empty() { "Type a folder" } else { "No folders start with that" },
+                        p,
+                    ))
+                    .padding(Padding::from([8, 14])),
+                );
+            }
+            for (i, c) in comps.iter().enumerate() {
+                let on = *hi == Some(i);
+                list = list.push(
+                    flat(
+                        container(text(c.display().to_string()).font(theme::LABEL).size(12).color(if on {
+                            p.text
+                        } else {
+                            p.muted
+                        }))
+                        .padding(Padding::from([8, 14]))
+                        .width(Length::Fill),
+                        on.then_some(p.raised),
+                        p.raised,
+                        Some(Msg::PathPick(c.clone())),
+                    )
+                    .width(Length::Fill),
+                );
+            }
+            col = col.push(
+                container(column![
+                    list,
+                    container(kit::mono(
+                        "TAB COMPLETES · UP/DOWN PICK · ENTER GOES · ESC CANCELS",
+                        crate::theme::T_LABEL,
+                        p.dim
+                    ))
+                    .padding(Padding::from([6, 14]))
+                ])
+                .width(Length::Fill)
+                .style(move |_| container::Style {
+                    border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
+                    ..Default::default()
+                }),
+            );
+        }
+        Mode_::Props(rows) => {
+            let mut c = column![];
+            for (k, v) in rows {
+                c = c.push(
+                    row![container(kit::mono(k.clone(), crate::theme::T_LABEL, p.muted)).width(90), kit::label(v, p)]
+                        .padding(Padding::from([5, 14])),
+                );
+            }
+            col = col.push(
+                container(row![
+                    container(c).width(Length::Fill),
+                    kit::ikey(kit::Icon::Close, "Close", Key::Ghost, Some(Msg::Cancel), p)
+                ])
+                .padding(Padding::from([8, 0]))
+                .style(move |_| container::Style {
+                    border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
+                    ..Default::default()
+                }),
+            );
+        }
         Mode_::Rename(_, v) | Mode_::NewFolder(v) => {
             let what = if matches!(s.edit, Mode_::Rename(..)) { "Rename" } else { "New folder" };
             col = col.push(
@@ -1250,7 +2145,7 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         Mode_::Browse => {}
     }
 
-    let sel = s.tab().sel.as_ref();
+    let sel: &[PathBuf] = &s.tab().picked;
     let list: El<'_, Msg> = if vis.is_empty() {
         container(kit::label(if q.is_empty() { "This folder is empty" } else { "Nothing matches" }, p))
             .padding(20)
@@ -1267,7 +2162,17 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         .into()
 }
 
-fn grid<'a>(s: &'a Files, vis: &[&'a Entry], sel: Option<&PathBuf>, p: &'static Palette) -> El<'a, Msg> {
+/// Makes a tile or row respond to the pointer: click selects, double-click opens, right-click
+/// opens the menu, and releasing a drag on a folder drops into it.
+fn item_area<'a>(content: impl Into<El<'a, Msg>>, e: &Entry) -> El<'a, Msg> {
+    let a = mouse_area(content)
+        .on_press(Msg::Select(e.path.clone()))
+        .on_double_click(Msg::Open(e.path.clone()))
+        .on_right_press(Msg::Context(e.path.clone()));
+    if e.is_dir { a.on_release(Msg::DropOn(e.path.clone())).into() } else { a.into() }
+}
+
+fn grid<'a>(s: &'a Files, vis: &[&'a Entry], sel: &[PathBuf], p: &'static Palette) -> El<'a, Msg> {
     let cols = s.cols();
     let (side, det) = panes(s.win_w);
     let w = s.win_w - side - det - 60.0;
@@ -1276,7 +2181,7 @@ fn grid<'a>(s: &'a Files, vis: &[&'a Entry], sel: Option<&PathBuf>, p: &'static 
     for chunk in vis.chunks(cols) {
         let mut r = row![].spacing(GAP);
         for e in chunk {
-            let on = sel == Some(&e.path);
+            let on = sel.contains(&e.path);
             let art = container(thumb_or_glyph(s, e, tile - 4.0, (tile - 4.0) * 0.75, false, p)).padding(2).style(
                 move |_| container::Style {
                     border: Border {
@@ -1296,29 +2201,49 @@ fn grid<'a>(s: &'a Files, vis: &[&'a Entry], sel: Option<&PathBuf>, p: &'static 
             ]
             .spacing(6)
             .width(tile + 4.0);
-            r = r.push(mouse_area(t).on_press(Msg::Select(e.path.clone())).on_double_click(Msg::Open(e.path.clone())));
+            r = r.push(item_area(t, e));
         }
         rows = rows.push(r);
     }
     rows.into()
 }
 
-fn list_rows<'a>(s: &'a Files, vis: &[&'a Entry], sel: Option<&PathBuf>, p: &'static Palette) -> El<'a, Msg> {
+fn list_rows<'a>(s: &'a Files, vis: &[&'a Entry], sel: &[PathBuf], p: &'static Palette) -> El<'a, Msg> {
     let cell =
         |t: String, w: Length, c: Color| text(t).font(theme::LABEL).size(crate::theme::T_LABEL).color(c).width(w);
     let narrow = s.win_w < 760.0;
-    let mut head =
-        row![cell("NAME".into(), Length::FillPortion(5), p.dim), cell("SIZE".into(), Length::FillPortion(2), p.dim),];
+    // Column titles sort: click once to order by it, again to reverse.
+    let title = |label: &'static str, key: SortKey, w: u16| {
+        let on = s.sort == key;
+        let arrow = if !on {
+            ""
+        } else if s.asc {
+            " ^"
+        } else {
+            " v"
+        };
+        flat(
+            container(text(format!("{label}{arrow}")).font(theme::LABEL).size(crate::theme::T_LABEL).color(if on {
+                p.text
+            } else {
+                p.dim
+            }))
+            .padding(Padding::from([8, 0]))
+            .width(Length::Fill),
+            None,
+            p.raised,
+            Some(Msg::Sort(key)),
+        )
+        .width(Length::FillPortion(w))
+    };
+    let mut head = row![title("NAME", SortKey::Name, 5), title("SIZE", SortKey::Size, 2)];
     if !narrow {
-        head = head.push(cell("MODIFIED".into(), Length::FillPortion(2), p.dim)).push(cell(
-            "KIND".into(),
-            Length::FillPortion(2),
-            p.dim,
-        ));
+        head = head.push(title("MODIFIED", SortKey::Modified, 2)).push(title("KIND", SortKey::Kind, 2));
     }
-    let mut col = column![head.padding(Padding::from([8, 12])), kit::rule(p.line_strong)];
+    let mut col =
+        column![head.padding(Padding { top: 0.0, bottom: 0.0, left: 16.0, right: 14.0 }), kit::rule(p.line_strong)];
     for e in vis {
-        let on = sel == Some(&e.path);
+        let on = sel.contains(&e.path);
         let fg = if on { p.text } else { p.muted };
         let mut r = row![
             container(cell(e.name.clone(), Length::Fill, p.text).wrapping(text::Wrapping::None))
@@ -1343,12 +2268,7 @@ fn list_rows<'a>(s: &'a Files, vis: &[&'a Entry], sel: Option<&PathBuf>, p: &'st
             background: on.then_some(Background::Color(p.signal)),
             ..Default::default()
         });
-        col = col.push(column![
-            mouse_area(row![marker, r].height(40))
-                .on_press(Msg::Select(e.path.clone()))
-                .on_double_click(Msg::Open(e.path.clone())),
-            kit::rule(p.line)
-        ]);
+        col = col.push(column![item_area(row![marker, r].height(40), e), kit::rule(p.line)]);
     }
     col.into()
 }
@@ -1467,6 +2387,108 @@ mod tests {
         assert_eq!(date(0), "01.01.1970");
         assert_eq!(date(1_786_000_000), "06.08.2026");
         assert_eq!(human(4_200_000), "4.2 MB");
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("trip-files-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn history() {
+        let mut h = History::default();
+        let (a, b, c) = (PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/c"));
+        assert!(!h.can_back() && !h.can_forward());
+        h.visit(&a); // a -> b
+        h.visit(&b); // b -> c
+        assert_eq!(h.back(&c), Some(b.clone()));
+        assert_eq!(h.back(&b), Some(a.clone()));
+        assert_eq!(h.back(&a), None);
+        assert_eq!(h.forward(&a), Some(b.clone()));
+        h.visit(&b); // a new place drops the forward stack
+        assert!(!h.can_forward());
+    }
+
+    #[test]
+    fn path_completion() {
+        let d = scratch("complete");
+        for n in ["Documents", "Downloads", "Music", ".hidden"] {
+            std::fs::create_dir(d.join(n)).unwrap();
+        }
+        std::fs::write(d.join("Doc.txt"), "x").unwrap();
+        let home = d.clone();
+        let names = |v: Vec<PathBuf>| {
+            v.iter().map(|p| p.file_name().unwrap().to_string_lossy().to_string()).collect::<Vec<_>>()
+        };
+        let typed = format!("{}/Do", d.display());
+        let c = complete(&typed, &home);
+        assert_eq!(names(c.clone()), ["Documents", "Downloads"]);
+        assert_eq!(common_prefix(&c), format!("{}/Do", d.display()));
+        assert_eq!(names(complete(&format!("{}/Doc", d.display()), &home)), ["Documents"]);
+        assert_eq!(names(complete("~/", &home)), ["Documents", "Downloads", "Music"]);
+        assert_eq!(names(complete("~/.", &home)), [".hidden"]);
+        assert!(complete(&format!("{}/Nope/", d.display()), &home).is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn tilde() {
+        let h = Path::new("/home/a");
+        assert_eq!(expand_tilde("~", h), PathBuf::from("/home/a"));
+        assert_eq!(expand_tilde("~/x", h), PathBuf::from("/home/a/x"));
+        assert_eq!(expand_tilde("/x", h), PathBuf::from("/x"));
+    }
+
+    fn entry(name: &str, dir: bool, size: u64, modified: u64) -> Entry {
+        Entry {
+            path: PathBuf::from(name),
+            name: name.into(),
+            is_dir: dir,
+            size,
+            modified: Some(modified),
+            kind: kind_of(name, dir),
+        }
+    }
+
+    #[test]
+    fn sorting() {
+        let es = [entry("b.txt", false, 5, 30), entry("a.png", false, 9, 10), entry("Zed", true, 0, 20)];
+        let order = |key, asc| {
+            let mut v: Vec<&Entry> = es.iter().collect();
+            sort_entries(&mut v, key, asc);
+            v.iter().map(|e| e.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(SortKey::Name, true), ["Zed", "a.png", "b.txt"]);
+        assert_eq!(order(SortKey::Name, false), ["Zed", "b.txt", "a.png"]);
+        assert_eq!(order(SortKey::Size, true), ["Zed", "b.txt", "a.png"]);
+        assert_eq!(order(SortKey::Modified, false), ["Zed", "b.txt", "a.png"]);
+        assert_eq!(order(SortKey::Kind, true), ["Zed", "b.txt", "a.png"]);
+    }
+
+    #[test]
+    fn user_dirs_and_trash_paths() {
+        let h = Path::new("/home/a");
+        let t = "# c\nXDG_DESKTOP_DIR=\"$HOME/Skrivbord\"\nXDG_MUSIC_DIR=\"/data/music\"\nFOO=1\n";
+        let d = parse_user_dirs(t, h);
+        assert_eq!(d[0], ("XDG_DESKTOP_DIR".to_string(), PathBuf::from("/home/a/Skrivbord")));
+        assert_eq!(d[1].1, PathBuf::from("/data/music"));
+        assert_eq!(d.len(), 2);
+        assert_eq!(decode_trash_path("/home/a%20b/%C3%BC.txt"), "/home/a b/ü.txt");
+        assert_eq!(decode_trash_path(&encode_trash_path("/x y/100%.txt")), "/x y/100%.txt");
+    }
+
+    #[test]
+    fn move_and_restore() {
+        let d = scratch("move");
+        std::fs::create_dir(d.join("dst")).unwrap();
+        std::fs::write(d.join("a.txt"), "1").unwrap();
+        std::fs::write(d.join("dst/a.txt"), "2").unwrap();
+        move_into(&d.join("a.txt"), &d.join("dst")).unwrap();
+        assert!(d.join("dst/a.2.txt").exists() && !d.join("a.txt").exists());
+        assert!(move_into(&d.join("dst"), &d.join("dst")).is_err());
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
