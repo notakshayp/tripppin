@@ -54,7 +54,8 @@ pub enum Msg {
     Signal(usize),
     Motion(usize),
     Grid,
-    Close,
+    Win(kit::Win),
+    Ev(kit::WinEvent),
     Tick,
     Shot(iced::window::Screenshot),
     Wifi(wifi::Msg),
@@ -109,6 +110,7 @@ impl Appearance {
 }
 
 pub struct Settings {
+    focused: bool,
     page: usize,
     find: String,
     look: Appearance,
@@ -130,6 +132,7 @@ pub struct Settings {
 impl Settings {
     fn new(page: usize) -> Self {
         Settings {
+            focused: true,
             page,
             find: String::new(),
             look: Appearance::load(),
@@ -169,11 +172,12 @@ fn open(page: usize) -> Task<Msg> {
 
 fn subscription(s: &Settings) -> iced::Subscription<Msg> {
     // Downloads and the updater move on their own; redraw while one runs.
-    if s.ai.busy() || s.voice.busy() || s.updates.running() {
+    let tick = if s.ai.busy() || s.voice.busy() || s.updates.running() {
         iced::time::every(std::time::Duration::from_millis(500)).map(|_| Msg::Tick)
     } else {
         iced::Subscription::none()
-    }
+    };
+    iced::Subscription::batch([tick, kit::win_events().map(Msg::Ev)])
 }
 
 pub fn run(page: Option<&str>) -> anyhow::Result<()> {
@@ -190,7 +194,7 @@ pub fn run(page: Option<&str>) -> anyhow::Result<()> {
     .font(theme::INTER)
     .font(theme::MONO)
     .default_font(theme::UI)
-    .window_size((1160.0, 760.0))
+    .window_size(crate::shot::size((1160.0, 760.0)))
     .run()?;
     Ok(())
 }
@@ -222,7 +226,9 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
             s.look.grid = !s.look.grid;
             s.look.save();
         }
-        Msg::Close => return iced::exit(),
+        Msg::Win(w) => return kit::win_task(w),
+        Msg::Ev(kit::WinEvent::Focus(f)) => s.focused = f,
+        Msg::Ev(kit::WinEvent::Escape) => return kit::win_task(kit::Win::Escape),
         Msg::Shot(s) => return crate::shot::save(s),
         Msg::Wifi(m) => return wifi::update(&mut s.wifi, m).map(Msg::Wifi),
         Msg::Bluetooth(m) => return bluetooth::update(&mut s.bluetooth, m).map(Msg::Bluetooth),
@@ -241,21 +247,46 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
     Task::none()
 }
 
+/// Below this width the page list collapses to an icon rail.
+const RAIL_AT: f32 = 760.0;
+const RAIL: f32 = 52.0;
+
 fn view(s: &Settings) -> El<'_, Msg> {
     let p = s.look.mode.palette();
-    let body = row![nav(s, p), kit::vrule(p.line), page(s, p)].height(Length::Fill);
-    container(column![kit::title_strip(5, "Settings", true, Some(Msg::Close), p), body])
+    let body = iced::widget::responsive(move |size| {
+        let rail = size.width <= RAIL_AT;
+        let content = size.width - if rail { RAIL } else { 280.0 };
+        kit::set_layout(content < 560.0, content < 640.0);
+        row![nav(s, p, rail), kit::vrule(p.line), page(s, p, content < 560.0)].height(Length::Fill).into()
+    });
+    container(column![kit::title_strip(5, "Settings", s.focused, Msg::Win, p), body])
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.panel)),
-            border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
-            ..Default::default()
-        })
+        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
         .into()
 }
 
-fn nav<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
+const PAGE_ICONS: [kit::Icon; 14] = [
+    kit::Icon::Wifi,
+    kit::Icon::Bluetooth,
+    kit::Icon::Display,
+    kit::Icon::Sound,
+    kit::Icon::Palette,
+    kit::Icon::Windows,
+    kit::Icon::Widgets,
+    kit::Icon::Spark,
+    kit::Icon::Mic,
+    kit::Icon::Lock,
+    kit::Icon::Keyboard,
+    kit::Icon::Battery,
+    kit::Icon::Update,
+    kit::Icon::Info,
+];
+
+fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
+    if rail {
+        return nav_rail(s, p);
+    }
     let find = row![
         kit::label_c("Find", p.spark),
         text_input("or say what to change", &s.find)
@@ -285,6 +316,8 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
         let item = button(
             row![
                 text(format!("{:02}", i + 1)).font(theme::LABEL).size(11.5).color(p.dim).width(30),
+                container(kit::icon(PAGE_ICONS[i], 14.0, if on { p.text } else { p.muted }))
+                    .padding(Padding { right: 10.0, ..Padding::ZERO }),
                 text(name.to_uppercase()).font(theme::LABEL).size(11.5).color(if on { p.text } else { p.muted }),
             ]
             .align_y(Alignment::Center),
@@ -312,14 +345,42 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
     container(scrollable(list)).width(280).height(Length::Fill).into()
 }
 
-fn page<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
+/// The page list as a column of icons, each with a tooltip.
+fn nav_rail<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
+    let mut list = column![];
+    for (i, name) in PAGES.iter().enumerate() {
+        let on = i == s.page;
+        let b =
+            button(container(kit::icon(PAGE_ICONS[i], 18.0, if on { p.text } else { p.muted })).center(Length::Fill))
+                .width(Length::Fill)
+                .height(40)
+                .padding(0)
+                .style(move |_, status| button::Style {
+                    background: Some(Background::Color(if on || matches!(status, button::Status::Hovered) {
+                        p.raised
+                    } else {
+                        Color::TRANSPARENT
+                    })),
+                    ..Default::default()
+                })
+                .on_press(Msg::Page(i));
+        let marker = container(Space::new().width(2).height(40)).style(move |_| container::Style {
+            background: Some(Background::Color(if on { p.signal } else { Color::TRANSPARENT })),
+            ..Default::default()
+        });
+        list = list.push(column![row![marker, kit::tip(b, *name, p)], kit::rule(p.line)]);
+    }
+    container(scrollable(list)).width(RAIL).height(Length::Fill).into()
+}
+
+fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
     let head = row![
         text(format!("{:02}", s.page + 1)).font(theme::LABEL).size(12).color(p.dim),
-        text(PAGES[s.page]).font(UI_BOLD).size(32).color(p.text),
+        text(PAGES[s.page]).font(UI_BOLD).size(if narrow { 22 } else { 32 }).color(p.text),
     ]
     .spacing(16)
     .align_y(Alignment::End)
-    .padding(Padding::from([22, 32]));
+    .padding(if narrow { Padding::from([14, 16]) } else { Padding::from([22, 32]) });
     let content: El<'a, Msg> = match s.page {
         0 => wifi::view(&s.wifi, p).map(Msg::Wifi),
         1 => bluetooth::view(&s.bluetooth, p).map(Msg::Bluetooth),
@@ -336,7 +397,9 @@ fn page<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
         12 => updates::view(&s.updates, p).map(Msg::Updates),
         _ => about::view(&s.about, p).map(Msg::About),
     };
-    column![head, kit::rule(p.line), scrollable(content)].width(Length::Fill).into()
+    column![head, kit::rule(p.line), scrollable(content).width(Length::Fill).height(Length::Fill)]
+        .width(Length::Fill)
+        .into()
 }
 
 fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
@@ -378,7 +441,8 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
     };
     let themes =
         row![theme_card("Graphite", Some(Mode::Dark)), theme_card("Bone", Some(Mode::Light)), theme_card("Auto", None)]
-            .spacing(16);
+            .spacing(16)
+            .wrap();
 
     let mut swatches = row![].spacing(10).align_y(Alignment::Center);
     for (i, (_, rgb)) in SIGNALS.iter().enumerate() {
@@ -401,14 +465,15 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
             .on_press(Msg::Signal(i)),
         );
     }
-    swatches = swatches.push(Space::new().width(14)).push(kit::label(SIGNALS[look.signal].0, p));
+    let swatches = column![swatches, kit::label(SIGNALS[look.signal].0, p)].spacing(8);
 
     let motion = row![
         kit::segmented(&MOTION, look.motion, Msg::Motion, p),
         Space::new().width(16),
         kit::label(["300 ms · soft spring", "160 ms · no overshoot", "instant"][look.motion], p),
     ]
-    .align_y(Alignment::Center);
+    .align_y(Alignment::Center)
+    .wrap();
 
     let grid = row![kit::toggle(look.grid, Msg::Grid, p), kit::mono("ON · 40 PX · WIDGETS SNAP TO IT", 12.0, p.text)]
         .spacing(14)
@@ -431,7 +496,7 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
         kit::spec_row("Grid", grid, p),
         kit::spec_row("Corners", corners, p),
         kit::spec_row("Lock screen", lock, p),
-        container(kit::key("Done", Key::Ghost, Some(Msg::Close), p)).padding(32),
+        container(kit::key("Done", Key::Ghost, Some(Msg::Win(kit::Win::Close)), p)).padding(32),
     ]
     .into()
 }

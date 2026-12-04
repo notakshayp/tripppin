@@ -2,7 +2,7 @@
 //! (key, test, use) and web search.
 
 use super::ui::{self, Dl, work};
-use crate::kit::{self, El, Key};
+use crate::kit::{self, El, Icon, Key};
 use crate::theme::Palette;
 use iced::widget::{column, row, text};
 use iced::{Alignment, Length, Task};
@@ -272,32 +272,46 @@ fn local_table<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             ]
             .spacing(6)
             .align_y(Alignment::Center);
-            let mut cells = vec![
-                ui::cell(ui::name(&title, &sub, p), Length::Fill),
-                ui::cell(ui::muted(ui::human(m.tier.size_bytes), p), 70),
-                ui::cell(fit, 80),
-                ui::cell(state, 260),
-            ];
+            let mut keys: Vec<El<'a, Msg>> = Vec::new();
             let idle = !s.busy && s.dl.is_none();
             if downloading.is_some() {
-                cells.push(kit::key("Cancel", Key::Ghost, Some(Msg::Cancel), p));
+                keys.push(kit::ikey(Icon::Stop, "Cancel", Key::Ghost, Some(Msg::Cancel), p));
             } else if m.installed {
                 if !m.active {
-                    cells.push(kit::key("Use", Key::Solid, idle.then(|| Msg::Use(id.clone())), p));
+                    keys.push(kit::ikey(Icon::Check, "Use", Key::Solid, idle.then(|| Msg::Use(id.clone())), p));
                 }
-                cells.push(kit::key("Delete", Key::Ghost, idle.then(|| Msg::Delete(id.clone())), p));
+                keys.push(kit::ikey(Icon::Trash, "Delete", Key::Ghost, idle.then(|| Msg::Delete(id.clone())), p));
             } else {
-                cells.push(kit::key(
+                keys.push(kit::ikey(
+                    Icon::Download,
                     if m.partial.is_some() { "Resume" } else { "Download" },
                     Key::Ghost,
                     idle.then(|| Msg::Download(id.clone())),
                     p,
                 ));
                 if m.partial.is_some() {
-                    cells.push(kit::key("Delete", Key::Ghost, idle.then(|| Msg::Delete(id.clone())), p));
+                    keys.push(kit::ikey(Icon::Trash, "Delete", Key::Ghost, idle.then(|| Msg::Delete(id.clone())), p));
                 }
             }
-            ui::line(cells)
+            let keys = row(keys).spacing(8);
+            if kit::stacked() {
+                column![
+                    ui::name(&title, &sub, p),
+                    row![ui::muted(ui::human(m.tier.size_bytes), p), fit].spacing(14),
+                    state,
+                    keys
+                ]
+                .spacing(8)
+                .into()
+            } else {
+                ui::line(vec![
+                    ui::cell(ui::name(&title, &sub, p), Length::Fill),
+                    ui::cell(ui::muted(ui::human(m.tier.size_bytes), p), 70),
+                    ui::cell(fit, 80),
+                    ui::cell(state, 260),
+                    keys.into(),
+                ])
+            }
         })
         .collect();
     if lines.is_empty() {
@@ -308,7 +322,11 @@ fn local_table<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             .unwrap_or_else(|| if s.loaded { "no models listed".into() } else { "reading...".into() });
         return ui::muted(why, p);
     }
-    ui::table(lines, p)
+    let mut c = column![ui::table(lines, p)].spacing(10);
+    if s.dl.is_some() {
+        c = c.push(ui::muted("a download is running: cancel it to switch or delete models", p));
+    }
+    c.into()
 }
 
 fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
@@ -318,17 +336,31 @@ fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         .map(|(i, pr)| {
             let on = !pr.url.is_empty() && s.data.connected.iter().any(|u| u == pr.url);
             let chosen = s.pick == Some(i);
-            ui::line(vec![
-                ui::cell(ui::name(pr.name, pr.about, p), Length::Fill),
-                ui::cell(ui::muted(pr.tag.label(), p), 120),
-                ui::cell(ui::status(on, if on { "key saved" } else { "" }, p), 110),
-                kit::key(
-                    if chosen { "Chosen" } else { "Connect" },
-                    if chosen { Key::Solid } else { Key::Ghost },
-                    Some(Msg::Provider(i)),
-                    p,
-                ),
-            ])
+            let connect = kit::ikey(
+                Icon::Forward,
+                if chosen { "Chosen" } else { "Connect" },
+                if chosen { Key::Solid } else { Key::Ghost },
+                Some(Msg::Provider(i)),
+                p,
+            );
+            let saved = ui::status(on, if on { "key saved" } else { "no key" }, p);
+            if kit::stacked() {
+                column![
+                    ui::name(pr.name, pr.about, p),
+                    ui::muted(pr.tag.label(), p),
+                    row![saved, connect].spacing(14).align_y(Alignment::Center)
+                ]
+                .spacing(8)
+                .into()
+            } else {
+                // Full-width row: name and note take what is left, the rest keep their size.
+                ui::line(vec![
+                    ui::cell(ui::name(pr.name, pr.about, p), Length::Fill),
+                    ui::cell(ui::muted(pr.tag.label(), p), Length::Shrink),
+                    ui::cell(saved, Length::Shrink),
+                    connect,
+                ])
+            }
         })
         .collect();
     let mut c = column![ui::table(lines, p)].spacing(14);
@@ -344,21 +376,31 @@ fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         if pr.url.is_empty() {
             detail = detail.push(ui::field("http://192.168.1.20:8080/v1", &s.url, false, Msg::Url, None, p));
         }
-        let go = row![
+        let go = ui::wrap_row(vec![
             ui::field(
                 if pr.url.is_empty() { "key (if it needs one)" } else { "paste the key" },
                 &s.key,
                 true,
                 Msg::Key,
                 Some(Msg::Test),
-                p
+                p,
             ),
-            kit::key(if s.testing { "Testing..." } else { "Test" }, Key::Ghost, (!s.testing).then_some(Msg::Test), p),
-            kit::key("Use", Key::Signal, (s.tested.is_some() && !s.busy).then_some(Msg::UseCloud), p),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center);
+            kit::ikey(
+                Icon::Update,
+                if s.testing { "Testing..." } else { "Test" },
+                Key::Ghost,
+                (!s.testing).then_some(Msg::Test),
+                p,
+            ),
+            kit::ikey(Icon::Check, "Use", Key::Signal, (s.tested.is_some() && !s.busy).then_some(Msg::UseCloud), p),
+        ]);
         detail = detail.push(go);
+        if s.tested.is_none() && !s.testing {
+            detail = detail.push(ui::muted("test the key first; Use turns on once it works", p));
+        }
+        if !s.msg.is_empty() {
+            detail = detail.push(ui::note(&s.msg, p));
+        }
         if let Some(m) = &s.tested {
             detail = detail.push(ui::muted(format!("model: {m}"), p));
         }
@@ -385,31 +427,29 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         if *local || !s.loaded {
             ui::muted("", p)
         } else {
-            kit::key("Use local", Key::Ghost, (!s.busy).then_some(Msg::UseLocal), p)
+            kit::ikey(Icon::Home, "Use local", Key::Ghost, (!s.busy).then_some(Msg::UseLocal), p)
         },
     ]
     .spacing(14)
-    .align_y(Alignment::Center);
+    .align_y(Alignment::Center)
+    .wrap();
 
     let cur = SEARCH.iter().position(|x| x.0 == s.search.provider).unwrap_or(0);
     let mut search = column![kit::segmented(&SEARCH.map(|x| x.1), cur, Msg::Search, p)].spacing(12);
     if cur != 0 {
         let (hint, v) = if cur == 2 { ("your server's address", &s.search.url) } else { ("api key", &s.search.key) };
-        search = search.push(
-            row![
-                ui::field(hint, v, cur != 2, Msg::SearchKey, Some(Msg::SaveSearch), p),
-                kit::key("Save", Key::Ghost, Some(Msg::SaveSearch), p)
-            ]
-            .spacing(12),
-        );
+        search = search.push(ui::wrap_row(vec![
+            ui::field(hint, v, cur != 2, Msg::SearchKey, Some(Msg::SaveSearch), p),
+            kit::ikey(Icon::Check, "Save", Key::Ghost, Some(Msg::SaveSearch), p),
+        ]));
     }
 
     ui::page(
         &s.msg,
         vec![
             ui::spec("In use", now, p),
-            ui::spec("Local models", local_table(s, p), p),
-            ui::spec("Cloud", cloud(s, p), p),
+            ui::block("Local models", local_table(s, p), p),
+            ui::block("Cloud", cloud(s, p), p),
             ui::spec("Web search", search, p),
         ],
         p,

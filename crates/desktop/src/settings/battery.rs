@@ -65,7 +65,9 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         Some((pct, charging, _)) => {
             let lit = if pct < 20 && !charging { p.signal } else { p.spark };
             row![
-                iced::widget::container(kit::cells(20, (usize::from(pct) * 20 + 50) / 100, lit, p)).width(360),
+                iced::widget::container(kit::cells(20, (usize::from(pct) * 20 + 50) / 100, lit, p))
+                    .width(iced::Length::Fill)
+                    .max_width(360),
                 ui::value(format!("{pct}%{}", if charging { " · charging" } else { "" }), p),
             ]
             .spacing(16)

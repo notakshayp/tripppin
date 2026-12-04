@@ -6,7 +6,7 @@ use crate::spring::Spring;
 use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI};
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iced::futures::{SinkExt, StreamExt};
-use iced::widget::{Space, button, column, container, row, scrollable, svg, text, text_input};
+use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, keyboard, window};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -25,8 +25,6 @@ const MEMORY_CELLS: usize = 20;
 /// Output lines shown under an opened row.
 const OUTPUT_LINES: usize = 14;
 const COMPOSER: &str = "composer";
-
-const MIC: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2"><rect x="9" y="3" width="6" height="11"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/></svg>"##;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Status {
@@ -438,6 +436,9 @@ pub enum Msg {
     /// A pill from the dictation (only the words matter here).
     Dictated(trip::dictate::Pill),
     Focus(bool),
+    Win(kit::Win),
+    /// Shows or hides the plan and memory panel (narrow windows).
+    Side,
     ModelSettings,
     Shot(window::Screenshot),
 }
@@ -452,6 +453,9 @@ pub struct Ask {
     has_model: bool,
     /// Whether the window has the keyboard, for `trip dictate` to ask over the socket.
     focused: Arc<AtomicBool>,
+    /// Whether this window is the focused one, for the strip colour.
+    win_focus: bool,
+    side_open: bool,
 }
 
 pub fn run(prompt: Option<String>) -> anyhow::Result<()> {
@@ -476,7 +480,7 @@ pub fn run(prompt: Option<String>) -> anyhow::Result<()> {
     .font(theme::INTER)
     .font(theme::MONO)
     .default_font(theme::UI)
-    .window_size((1424.0, 740.0))
+    .window_size(crate::shot::size((1424.0, 740.0)))
     .run()?;
     Ok(())
 }
@@ -491,6 +495,8 @@ impl Ask {
             model: trip::models::model_label(),
             has_model: trip::models::has_model(),
             focused: Arc::new(AtomicBool::new(true)),
+            win_focus: true,
+            side_open: false,
         };
         trip::dictate::listen_at(trip::dictate::ask_socket_path(), a.focused.clone(), |p| {
             bus().tx.unbounded_send(Msg::Dictated(p)).is_ok()
@@ -726,7 +732,12 @@ fn update(a: &mut Ask, m: Msg) -> Task<Msg> {
             return iced::widget::operation::focus(COMPOSER);
         }
         Msg::Dictated(_) => {}
-        Msg::Focus(on) => a.focused.store(on, Ordering::Relaxed),
+        Msg::Focus(on) => {
+            a.focused.store(on, Ordering::Relaxed);
+            a.win_focus = on;
+        }
+        Msg::Win(w) => return kit::win_task(w),
+        Msg::Side => a.side_open = !a.side_open,
         Msg::ModelSettings => {
             if let Ok(me) = std::env::current_exe() {
                 let _ = std::process::Command::new(me).args(["settings", "AI and models"]).spawn();
@@ -749,10 +760,9 @@ fn subscription(a: &Ask) -> Subscription<Msg> {
         }
         _ => None,
     });
-    let focus = iced::event::listen_with(|e, _, _| match e {
-        iced::Event::Window(window::Event::Focused) => Some(Msg::Focus(true)),
-        iced::Event::Window(window::Event::Unfocused) => Some(Msg::Focus(false)),
-        _ => None,
+    let focus = kit::win_events().map(|e| match e {
+        kit::WinEvent::Focus(on) => Msg::Focus(on),
+        kit::WinEvent::Escape => Msg::Win(kit::Win::Escape),
     });
     let mut subs = vec![Subscription::run(bus_stream), keys, focus];
     if a.animating() {
@@ -763,26 +773,39 @@ fn subscription(a: &Ask) -> Subscription<Msg> {
 
 // --- drawing ---
 
+/// Below this width the plan panel hides behind a toggle.
+const SIDE_AT: f32 = 900.0;
+/// Below this width keys show icons only and padding tightens.
+const COMPACT_AT: f32 = 640.0;
+
 fn view(a: &Ask) -> El<'_, Msg> {
     let p = a.mode.palette();
     let t = &a.tabs[a.active];
-    let main = column![conversation(t, p), notice_and_composer(a, p)]
-        .spacing(16)
-        .padding(Padding { top: 24.0, right: 32.0, bottom: 16.0, left: 32.0 })
-        .width(Length::Fill);
-    let body = row![main, kit::vrule(p.line_strong), sidebar(t, p)].height(Length::Fill);
-    container(column![tab_bar(a, p), kit::rule(p.line_strong), body])
+    let body = iced::widget::responsive(move |size| {
+        let narrow = size.width < SIDE_AT;
+        let compact = size.width < COMPACT_AT;
+        kit::set_layout(compact, compact);
+        let pad = if compact {
+            Padding { top: 12.0, right: 12.0, bottom: 10.0, left: 12.0 }
+        } else {
+            Padding { top: 24.0, right: 32.0, bottom: 16.0, left: 32.0 }
+        };
+        let main = column![conversation(t, p), notice_and_composer(a, p)].spacing(16).padding(pad).width(Length::Fill);
+        let inner: El<'_, Msg> = if narrow {
+            if a.side_open { sidebar(t, Length::Fill, p) } else { main.into() }
+        } else {
+            row![main, kit::vrule(p.line_strong), sidebar(t, Length::Fixed(300.0), p)].into()
+        };
+        column![tab_bar(a, narrow, p), kit::rule(p.line_strong), container(inner).height(Length::Fill)].into()
+    });
+    container(column![kit::title_strip(1, "Ask", a.win_focus, Msg::Win, p), body])
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.panel)),
-            border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
-            ..Default::default()
-        })
+        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
         .into()
 }
 
-fn tab_bar<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
+fn tab_bar<'a>(a: &'a Ask, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
     let mut r = row![].height(36).align_y(Alignment::Center);
     for (i, t) in a.tabs.iter().enumerate() {
         let on = i == a.active;
@@ -804,7 +827,7 @@ fn tab_bar<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
         .height(Length::Fill)
         .style(|_, _| button::Style::default())
         .on_press(Msg::Select(i));
-        let close = button(container(text("×").font(LABEL).size(11.5).color(p.dim)).center_y(Length::Fill))
+        let close = button(container(kit::icon(kit::Icon::Close, 9.0, p.dim)).center_y(Length::Fill))
             .padding(Padding { top: 0.0, right: 16.0, bottom: 0.0, left: 6.0 })
             .height(Length::Fill)
             .style(move |_, s| button::Style {
@@ -820,7 +843,7 @@ fn tab_bar<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
         });
         r = r.push(cell).push(kit::vrule(p.line_strong));
     }
-    let plus = button(container(text("+").font(LABEL).size(13).color(p.text)).center(Length::Fill))
+    let plus = button(container(kit::icon(kit::Icon::Plus, 13.0, p.text)).center(Length::Fill))
         .width(40)
         .height(Length::Fill)
         .style(move |_, s| button::Style {
@@ -829,11 +852,35 @@ fn tab_bar<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
             ..Default::default()
         })
         .on_press(Msg::New);
-    let hint = container(kit::mono("CTRL T NEW · CTRL W CLOSE · /CLEAR", 11.5, p.dim))
-        .padding(Padding::from([0, 14]))
-        .center_y(Length::Fill)
-        .align_right(Length::Fill);
-    container(r.push(plus).push(kit::vrule(p.line_strong)).push(hint))
+    let plus = kit::tip(plus, "New chat (Ctrl T)", p);
+    let tabs = container(
+        scrollable(r.push(plus).push(kit::vrule(p.line_strong)))
+            .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::hidden()))
+            .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill);
+    let end: El<'a, Msg> = if narrow {
+        let side = button(
+            container(kit::icon(kit::Icon::Spark, 15.0, if a.side_open { p.signal } else { p.text }))
+                .center(Length::Fill),
+        )
+        .width(40)
+        .height(Length::Fill)
+        .padding(0)
+        .style(move |_, s| button::Style {
+            background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
+            ..Default::default()
+        })
+        .on_press(Msg::Side);
+        kit::tip(side, if a.side_open { "Back to chat" } else { "Plan and memory" }, p)
+    } else {
+        container(kit::mono("CTRL T NEW · CTRL W CLOSE · /CLEAR", 11.5, p.dim))
+            .padding(Padding::from([0, 14]))
+            .center_y(Length::Fill)
+            .into()
+    };
+    container(row![tabs, end].height(36))
         .height(36)
         .style(move |_| container::Style { background: Some(Background::Color(p.inset)), ..Default::default() })
         .into()
@@ -914,7 +961,7 @@ fn conversation<'a>(t: &'a Tab, p: &'static Palette) -> El<'a, Msg> {
 
 fn who<'a>(name: &'static str, c: Color, body: El<'a, Msg>, shift: f32, v: f32) -> El<'a, Msg> {
     let tag = container(text(name).font(LABEL).size(11).color(fade(c, v)))
-        .width(40)
+        .width(if kit::compact() { 34 } else { 40 })
         .padding(Padding { top: 3.0, ..Padding::ZERO });
     row![tag, body].spacing(14).padding(Padding { left: shift, ..Padding::ZERO }).into()
 }
@@ -925,11 +972,16 @@ fn step_row<'a>(index: usize, n: usize, t: &'a ToolRow, v: f32, p: &'static Pale
     let wrap = if t.expanded { text::Wrapping::Word } else { text::Wrapping::None };
     let head = row![
         text(format!("{n:02}")).font(LABEL).size(11.5).color(fade(p.dim, v)).width(34),
-        text(t.label.to_uppercase()).font(LABEL).size(11.5).color(c).width(100),
+        text(t.label.to_uppercase()).font(LABEL).size(11.5).color(c).width(if kit::compact() { 64 } else { 100 }),
         container(text(detail).font(LABEL).size(11.5).color(fade(p.text, v * 0.85)).wrapping(wrap))
             .width(Length::Fill)
             .clip(true),
-        text(state_label(t.status)).font(LABEL).size(11.5).color(c).width(60).align_x(Alignment::End),
+        text(state_label(t.status))
+            .font(LABEL)
+            .size(11.5)
+            .color(c)
+            .width(if kit::compact() { 40 } else { 60 })
+            .align_x(Alignment::End),
     ]
     .align_y(Alignment::Center);
     let line = container(head).padding(Padding { top: 10.0, right: 10.0, bottom: 10.0, left: 10.0 });
@@ -967,20 +1019,22 @@ fn ok_box<'a>(req: &'a Confirm, p: &'static Palette) -> El<'a, Msg> {
         words = words.push(row![kit::mono(k.to_uppercase(), 11.0, p.muted), kit::mono(v, 11.5, p.text)].spacing(10));
     }
     let keys = row![
-        kit::key("Allow", Key::Solid, Some(Msg::Decide(Decision::Allow)), p),
-        kit::key("Allow always", Key::Ghost, Some(Msg::Decide(Decision::AllowAlways)), p),
-        kit::key("Skip", Key::Ghost, Some(Msg::Decide(Decision::Deny)), p),
+        kit::ikey(kit::Icon::Check, "Allow", Key::Solid, Some(Msg::Decide(Decision::Allow)), p),
+        kit::ikey(kit::Icon::Check, "Allow always", Key::Ghost, Some(Msg::Decide(Decision::AllowAlways)), p),
+        kit::ikey(kit::Icon::Close, "Skip", Key::Ghost, Some(Msg::Decide(Decision::Deny)), p),
     ]
     .spacing(8);
-    let boxed = container(row![words, keys].spacing(16).align_y(Alignment::Center))
-        .padding(Padding::from([14, 16]))
-        .max_width(806)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(mix(p.panel, p.signal, 0.06))),
-            border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
-            ..Default::default()
-        });
-    row![Space::new().width(54), boxed].into()
+    let inside: El<'a, Msg> = if kit::compact() {
+        column![words, keys].spacing(12).into()
+    } else {
+        row![words, keys].spacing(16).align_y(Alignment::Center).into()
+    };
+    let boxed = container(inside).padding(Padding::from([14, 16])).max_width(806).style(move |_| container::Style {
+        background: Some(Background::Color(mix(p.panel, p.signal, 0.06))),
+        border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
+        ..Default::default()
+    });
+    row![Space::new().width(if kit::compact() { 0 } else { 54 }), boxed].into()
 }
 
 fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
@@ -993,7 +1047,7 @@ fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
                 row![
                     kit::label_c("No model yet", p.signal),
                     container(words).width(Length::Fill),
-                    kit::key("Set up AI", Key::Signal, Some(Msg::ModelSettings), p),
+                    kit::ikey(kit::Icon::Settings, "Set up AI", Key::Signal, Some(Msg::ModelSettings), p),
                 ]
                 .spacing(14)
                 .align_y(Alignment::Center),
@@ -1028,23 +1082,27 @@ fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
     } else {
         "NO MODEL".into()
     };
-    let model = button(container(kit::mono(label, 11.0, p.muted)).center_y(Length::Fill))
-        .padding(Padding::from([0, 14]))
+    let model_face: El<'a, Msg> = if kit::compact() {
+        kit::icon(kit::Icon::Spark, 15.0, p.muted)
+    } else {
+        kit::mono(kit::ellipsize(&label, 28), 11.0, p.muted)
+    };
+    let model = button(container(model_face).center_y(Length::Fill))
+        .padding(Padding::from([0, if kit::compact() { 10 } else { 14 }]))
         .height(Length::Fill)
         .style(move |_, s| button::Style { background: hover(s), ..Default::default() })
         .on_press(Msg::ModelSettings);
-    let icon = svg(svg::Handle::from_memory(MIC.as_bytes()))
-        .width(16)
-        .height(16)
-        .style(move |_, _| svg::Style { color: Some(p.text) });
-    let mic = button(container(icon).center(Length::Fill))
+    let model = kit::tip(model, format!("Model: {label}"), p);
+    let mic = button(container(kit::icon(kit::Icon::Mic, 16.0, p.text)).center(Length::Fill))
         .width(52)
         .height(Length::Fill)
         .padding(0)
         .style(move |_, s| button::Style { background: hover(s), ..Default::default() })
         .on_press(Msg::Dictate);
-    let (glyph, msg) = if t.running { ("■", Msg::Stop) } else { ("↑", Msg::Send) };
-    let send = button(container(text(glyph).font(LABEL_BOLD).size(18)).center(Length::Fill))
+    let mic = kit::tip(mic, "Dictate", p);
+    let (glyph, msg, word) =
+        if t.running { (kit::Icon::Stop, Msg::Stop, "Stop") } else { (kit::Icon::Send, Msg::Send, "Send") };
+    let send = button(container(kit::icon(glyph, 18.0, p.on_signal)).center(Length::Fill))
         .width(52)
         .height(Length::Fill)
         .style(move |_, s| button::Style {
@@ -1053,6 +1111,7 @@ fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
             ..Default::default()
         })
         .on_press(msg);
+    let send = kit::tip(send, word, p);
     let composer = container(
         row![
             prompt,
@@ -1075,7 +1134,7 @@ fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
     col.push(composer).into()
 }
 
-fn sidebar<'a>(t: &'a Tab, p: &'static Palette) -> El<'a, Msg> {
+fn sidebar<'a>(t: &'a Tab, width: Length, p: &'static Palette) -> El<'a, Msg> {
     let head = |s: String| {
         column![
             container(kit::label(s, p)).padding(Padding::from([12, 16])).width(Length::Fill),
@@ -1121,7 +1180,10 @@ fn sidebar<'a>(t: &'a Tab, p: &'static Palette) -> El<'a, Msg> {
             .spacing(8)
             .padding(Padding::from([12, 16])),
     ];
-    container(column![plan, Space::new().height(18), memory_box]).width(300).height(Length::Fill).into()
+    scrollable(container(column![plan, Space::new().height(18), memory_box]).width(width))
+        .width(width)
+        .height(Length::Fill)
+        .into()
 }
 
 #[cfg(test)]
@@ -1180,6 +1242,8 @@ mod tests {
             model: (String::new(), true),
             has_model: true,
             focused: Arc::new(AtomicBool::new(true)),
+            win_focus: true,
+            side_open: false,
         };
         a.close(0);
         assert_eq!(a.tabs.len(), 1);

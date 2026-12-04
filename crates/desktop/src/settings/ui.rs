@@ -23,7 +23,7 @@ pub fn work<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Task<T
 /// The first useful line of some output, short enough for one status line.
 pub fn one_line(s: &str) -> String {
     let l = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("it didn't say why");
-    l.chars().take(110).collect()
+    l.chars().take(110).collect::<String>()
 }
 
 /// `hyprctl keyword name value`: changes the running desktop. Fails plainly elsewhere.
@@ -38,6 +38,9 @@ pub fn hypr(name: &str, value: &str) -> Result<(), String> {
 
 /// A definition-list row whose value spans the page: LABEL | controls.
 pub fn spec<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
+    if kit::stacked() {
+        return kit::spec_row(k, v, p);
+    }
     column![
         row![
             container(kit::label(k, p)).width(220).padding(Padding { top: 21.0, bottom: 20.0, left: 32.0, right: 0.0 }),
@@ -47,6 +50,31 @@ pub fn spec<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette) ->
         kit::rule(p.line),
     ]
     .into()
+}
+
+/// A full-width section: its label on top, the content under it across the whole page.
+pub fn block<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
+    let side = if kit::stacked() { 16.0 } else { 32.0 };
+    column![
+        column![kit::label(k, p), v.into()].spacing(12).width(Length::Fill).padding(Padding {
+            top: 18.0,
+            bottom: 18.0,
+            left: side,
+            right: side
+        }),
+        kit::rule(p.line),
+    ]
+    .into()
+}
+
+/// Controls side by side that wrap onto the next line when there is no room.
+pub fn wrap_row<'a, M: 'a>(items: Vec<El<'a, M>>) -> El<'a, M> {
+    row(items).spacing(12).align_y(Alignment::Center).wrap().into()
+}
+
+/// A status line in the signal colour that wraps, for a result the person must see.
+pub fn note<'a, M: 'a>(msg: &str, p: &'static Palette) -> El<'a, M> {
+    text(msg.to_uppercase()).font(theme::LABEL).size(11.5).color(p.signal).into()
 }
 
 /// One line of a list: its cells side by side.
@@ -102,8 +130,9 @@ pub fn status<'a, M: 'a>(on: bool, word: &str, p: &'static Palette) -> El<'a, M>
 pub fn page<'a, M: 'a>(msg: &str, rows: Vec<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
     let mut c = column![].width(Length::Fill);
     if !msg.is_empty() {
+        let side = if kit::stacked() { 16.0 } else { 32.0 };
         c = c
-            .push(container(kit::mono(msg.to_uppercase(), 12.0, p.signal)).padding(Padding::from([14, 32])))
+            .push(container(note(msg, p)).padding(Padding { top: 14.0, bottom: 14.0, left: side, right: side }))
             .push(kit::rule(p.line));
     }
     for r in rows {
@@ -138,7 +167,7 @@ pub fn field<'a, M: Clone + 'a>(
     if let Some(m) = submit {
         t = t.on_submit(m);
     }
-    container(t).width(340).into()
+    container(t).width(Length::Fill).max_width(340).into()
 }
 
 /// A fader of 20 cells you click: the cell clicked sets that percentage.
@@ -162,7 +191,7 @@ pub fn fader<'a, M: Clone + 'a>(pct: u8, on: impl Fn(u8) -> M, lit: Color, p: &'
                     .on_press(on(((i + 1) * 100 / N) as u8)),
             );
     }
-    row![container(r).width(360), kit::mono(format!("{pct}%"), 12.0, p.text)]
+    row![container(r).width(Length::Fill).max_width(360), kit::mono(format!("{pct}%"), 12.0, p.text)]
         .spacing(16)
         .align_y(Alignment::Center)
         .into()
@@ -226,10 +255,13 @@ pub fn progress<'a, M: 'a>(dl: &Dl, p: &'static Palette) -> El<'a, M> {
         Some(Progress::Checking) => (1.0, "checking".to_string()),
         None => (0.0, "starting".to_string()),
     };
-    row![container(kit::cells(20, (frac * 20.0).round() as usize, p.signal, p)).width(200), muted(words, p)]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .into()
+    row![
+        container(kit::cells(20, (frac * 20.0).round() as usize, p.signal, p)).width(Length::Fill).max_width(200),
+        muted(words, p)
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 #[cfg(test)]

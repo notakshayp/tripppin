@@ -139,11 +139,13 @@ enum Msg {
     Job(RowId, Action, JobEvent),
     Confirm(RowId),
     Tick,
-    Close,
+    Win(kit::Win),
+    Ev(kit::WinEvent),
     Shot(iced::window::Screenshot),
 }
 
 struct Apps {
+    focused: bool,
     mode: Mode,
     tab: Tab,
     query: String,
@@ -167,6 +169,7 @@ pub fn run(query: Option<String>) -> anyhow::Result<()> {
     iced::application(
         move || {
             let app = Apps {
+                focused: true,
                 mode: Mode::load(),
                 tab: Tab::Discover,
                 query: query.clone(),
@@ -196,7 +199,7 @@ pub fn run(query: Option<String>) -> anyhow::Result<()> {
     .font(theme::INTER)
     .font(theme::MONO)
     .default_font(theme::UI)
-    .window_size((1280.0, 800.0))
+    .window_size(crate::shot::size((1280.0, 800.0)))
     .run()?;
     Ok(())
 }
@@ -211,11 +214,12 @@ fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> impl s
 }
 
 fn subscription(s: &Apps) -> Subscription<Msg> {
-    if s.jobs.values().any(|j| !j.queued && j.progress.is_none()) {
+    let tick = if s.jobs.values().any(|j| !j.queued && j.progress.is_none()) {
         iced::time::every(std::time::Duration::from_millis(90)).map(|_| Msg::Tick)
     } else {
         Subscription::none()
-    }
+    };
+    Subscription::batch([tick, kit::win_events().map(Msg::Ev)])
 }
 
 // ---------------------------------------------------------------- update
@@ -315,7 +319,9 @@ fn update(s: &mut Apps, m: Msg) -> Task<Msg> {
             }
         },
         Msg::Tick => s.tick = s.tick.wrapping_add(1),
-        Msg::Close => return iced::exit(),
+        Msg::Win(w) => return kit::win_task(w),
+        Msg::Ev(kit::WinEvent::Focus(f)) => s.focused = f,
+        Msg::Ev(kit::WinEvent::Escape) => return kit::win_task(kit::Win::Escape),
         Msg::Shot(sh) => return crate::shot::save(sh),
     }
     Task::none()
@@ -980,39 +986,66 @@ fn parse_upgrades(out: &str) -> Vec<String> {
 
 // ---------------------------------------------------------------- view
 
+/// How the list lays out for a window `w` px wide.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Layout {
+    cols: usize,
+    /// SOURCE and SIZE columns.
+    meta: bool,
+    /// Keys show icons only.
+    compact: bool,
+    /// Characters of description that fit.
+    chars: usize,
+}
+
+fn layout(w: f32) -> Layout {
+    let cols = if w >= 1000.0 { 2 } else { 1 };
+    let col_w = w / cols as f32;
+    let meta = col_w >= 620.0;
+    let compact = col_w < 480.0;
+    let action = if compact { 56.0 } else { 136.0 };
+    let avail = col_w - 75.0 - 32.0 - action - if meta { 170.0 } else { 0.0 };
+    Layout { cols, meta, compact, chars: (avail / 6.8).max(8.0) as usize }
+}
+
 fn view(s: &Apps) -> El<'_, Msg> {
     let p = s.mode.palette();
-    let rows = shown(s);
-    let list: El<'_, Msg> = if rows.is_empty() {
-        let words = match (s.tab, s.query.trim().is_empty()) {
-            (Tab::Installed, true) => "NO APPS INSTALLED YET",
-            (Tab::Updates, true) => "EVERYTHING IS UP TO DATE",
-            (_, true) if !s.status.is_empty() => "LOOKING",
-            _ => "NOTHING MATCHES",
-        };
-        container(kit::label(words, p)).padding(32).into()
-    } else {
-        let mut col = column![];
-        for pair in rows.chunks(2) {
-            let mut r = row![cell(s, pair[0], p)];
-            r = match pair.get(1) {
-                Some(second) => r.push(kit::vrule(p.line)).push(cell(s, second, p)),
-                None => r.push(kit::vrule(p.line)).push(Space::new().width(Length::Fill)),
+    let body = iced::widget::responsive(move |size| {
+        let lay = layout(size.width);
+        kit::set_layout(lay.compact, false);
+        let rows = shown(s);
+        let list: El<'_, Msg> = if rows.is_empty() {
+            let words = match (s.tab, s.query.trim().is_empty()) {
+                (Tab::Installed, true) => "NO APPS INSTALLED YET",
+                (Tab::Updates, true) => "EVERYTHING IS UP TO DATE",
+                (_, true) if !s.status.is_empty() => "LOOKING",
+                _ => "NOTHING MATCHES",
             };
-            col = col.push(r.height(84));
-            col = col.push(kit::rule(p.line));
-        }
-        scrollable(col).height(Length::Fill).into()
-    };
-    let body = column![tabs(s, p), kit::rule(p.line_strong), list, footer(s, p)];
-    container(column![kit::title_strip(6, "Apps", true, Some(Msg::Close), p), body])
+            container(kit::label(words, p)).padding(32).into()
+        } else {
+            let mut col = column![];
+            for group in rows.chunks(lay.cols) {
+                let mut r = row![];
+                for (i, one) in group.iter().enumerate() {
+                    if i > 0 {
+                        r = r.push(kit::vrule(p.line));
+                    }
+                    r = r.push(cell(s, one, lay, p));
+                }
+                if lay.cols == 2 && group.len() == 1 {
+                    r = r.push(kit::vrule(p.line)).push(Space::new().width(Length::Fill));
+                }
+                col = col.push(r.height(84));
+                col = col.push(kit::rule(p.line));
+            }
+            scrollable(col).width(Length::Fill).height(Length::Fill).into()
+        };
+        column![tabs(s, size.width < 900.0, p), kit::rule(p.line_strong), list, footer(s, p)].into()
+    });
+    container(column![kit::title_strip(6, "Apps", s.focused, Msg::Win, p), body])
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.panel)),
-            border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
-            ..Default::default()
-        })
+        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
         .into()
 }
 
@@ -1039,7 +1072,7 @@ fn is_installed(s: &Apps, r: &Row) -> bool {
     }
 }
 
-fn tabs<'a>(s: &'a Apps, p: &'static Palette) -> El<'a, Msg> {
+fn tabs<'a>(s: &'a Apps, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
     let tab = |t: Tab, name: String, accent: bool| {
         let on = s.tab == t;
         let (bg, fg) = if on {
@@ -1055,7 +1088,7 @@ fn tabs<'a>(s: &'a Apps, p: &'static Palette) -> El<'a, Msg> {
                     .height(Length::Fill)
                     .align_y(Alignment::Center)
             )
-            .padding(Padding::from([0, 18]))
+            .padding(Padding::from([0, if narrow { 10 } else { 18 }]))
             .height(Length::Fill)
             .style(move |_, status| button::Style {
                 background: Some(Background::Color(if !on && matches!(status, button::Status::Hovered) {
@@ -1092,18 +1125,29 @@ fn tabs<'a>(s: &'a Apps, p: &'static Palette) -> El<'a, Msg> {
     .spacing(10)
     .align_y(Alignment::Center)
     .padding(Padding::from([0, 14]))
-    .width(460)
     .height(Length::Fill);
-    row![
-        tab(Tab::Discover, "Discover".into(), false),
-        tab(Tab::Installed, format!("Installed {n_inst}"), false),
-        tab(Tab::Updates, format!("Updates {n_up}"), n_up > 0),
-        Space::new().width(Length::Fill),
-        kit::vrule(p.line_strong),
-        find,
-    ]
-    .height(44)
-    .into()
+    let tab_row = |extra: Vec<El<'a, Msg>>| {
+        let mut r = row![
+            tab(Tab::Discover, "Discover".into(), false),
+            tab(Tab::Installed, format!("Installed {n_inst}"), false),
+            tab(Tab::Updates, format!("Updates {n_up}"), n_up > 0),
+            Space::new().width(Length::Fill),
+        ];
+        for e in extra {
+            r = r.push(e);
+        }
+        r.height(44)
+    };
+    if narrow {
+        column![
+            tab_row(vec![]),
+            kit::rule(p.line_strong),
+            container(find.width(Length::Fill)).height(36).width(Length::Fill)
+        ]
+        .into()
+    } else {
+        tab_row(vec![kit::vrule(p.line_strong), container(find.width(460)).height(Length::Fill).into()]).into()
+    }
 }
 
 fn footer<'a>(s: &'a Apps, p: &'static Palette) -> El<'a, Msg> {
@@ -1113,11 +1157,12 @@ fn footer<'a>(s: &'a Apps, p: &'static Palette) -> El<'a, Msg> {
     } else {
         s.status.to_uppercase()
     };
-    let mut r = row![text(note).font(theme::LABEL).size(11).color(p.muted), Space::new().width(Length::Fill)]
+    let mut r = row![container(text(note).font(theme::LABEL).size(11).color(p.muted)).width(Length::Fill)]
+        .spacing(12)
         .align_y(Alignment::Center);
     if s.tab == Tab::Updates && !s.lists.updates.is_empty() {
         let busy = s.lists.updates.iter().any(|u| s.jobs.contains_key(&u.id()));
-        r = r.push(kit::key("Update all", Key::Signal, (!busy).then_some(Msg::UpdateAll), p));
+        r = r.push(kit::ikey(kit::Icon::Update, "Update all", Key::Signal, (!busy).then_some(Msg::UpdateAll), p));
     }
     column![kit::rule(p.line_strong), container(r).padding(Padding::from([12, 16]))].into()
 }
@@ -1153,47 +1198,64 @@ fn icon_tile<'a>(r: &Row, p: &'static Palette) -> El<'a, Msg> {
     .into()
 }
 
-fn cell<'a>(s: &'a Apps, r: &'a Row, p: &'static Palette) -> El<'a, Msg> {
+fn remove_button<'a>(s: &Apps, id: &RowId, p: &'static Palette) -> El<'a, Msg> {
+    let sure = s.confirm.as_ref() == Some(id);
+    let msg = if sure { Msg::Act(id.clone(), Action::Remove) } else { Msg::Confirm(id.clone()) };
+    button(text(if sure { "SURE?" } else { "REMOVE" }).font(theme::LABEL).size(9.5).color(if sure {
+        p.signal
+    } else {
+        p.dim
+    }))
+    .padding(0)
+    .style(|_, _| button::Style::default())
+    .on_press(msg)
+    .into()
+}
+
+fn cell<'a>(s: &'a Apps, r: &'a Row, lay: Layout, p: &'static Palette) -> El<'a, Msg> {
     let id = r.id();
-    let line: El<'a, Msg> = match s.errors.get(&id) {
-        Some(e) => text(e.clone()).font(theme::LABEL).size(11).color(p.signal).wrapping(text::Wrapping::None).into(),
-        None => text(r.desc.clone()).font(theme::LABEL).size(11).color(p.muted).wrapping(text::Wrapping::None).into(),
+    let shown_line = match s.errors.get(&id) {
+        Some(e) => (kit::ellipsize(e, lay.chars), p.signal),
+        None => (kit::ellipsize(&r.desc, lay.chars), p.muted),
     };
-    let name = text(r.name.clone()).font(UI_BOLD).size(16).color(p.text).wrapping(text::Wrapping::None);
-    let source = column![
-        text(r.source.word().to_uppercase()).font(theme::LABEL).size(10.5).color(p.muted),
-        text(r.source.note().to_uppercase()).font(theme::LABEL).size(9).color(p.dim),
-    ]
-    .spacing(2)
-    .width(90);
-    let mut size = column![text(r.size.clone()).font(theme::LABEL).size(10.5).color(p.muted)].spacing(6).width(80);
-    if s.tab == Tab::Installed && !s.jobs.contains_key(&id) {
-        let sure = s.confirm.as_ref() == Some(&id);
-        let msg = if sure { Msg::Act(id.clone(), Action::Remove) } else { Msg::Confirm(id.clone()) };
-        size = size.push(
-            button(text(if sure { "SURE?" } else { "REMOVE" }).font(theme::LABEL).size(9.5).color(if sure {
-                p.signal
-            } else {
-                p.dim
-            }))
-            .padding(0)
-            .style(|_, _| button::Style::default())
-            .on_press(msg),
-        );
-    }
-    row![
+    let line: El<'a, Msg> =
+        text(shown_line.0).font(theme::LABEL).size(11).color(shown_line.1).wrapping(text::Wrapping::None).into();
+    let name = text(kit::ellipsize(&r.name, (lay.chars * 6 / 5).max(8)))
+        .font(UI_BOLD)
+        .size(16)
+        .color(p.text)
+        .wrapping(text::Wrapping::None);
+    let removable = s.tab == Tab::Installed && !s.jobs.contains_key(&id);
+    let mut r_row = row![
         icon_tile(r, p),
         column![container(name).clip(true), container(line).clip(true)]
             .spacing(4)
             .width(Length::Fill)
-            .padding(Padding::from([0, 16])),
-        source,
-        size,
-        container(action_key(s, r, p)).width(120).padding(Padding { right: 16.0, ..Padding::ZERO }),
-    ]
-    .align_y(Alignment::Center)
-    .width(Length::Fill)
-    .into()
+            .padding(Padding::from([0, if lay.compact { 10 } else { 16 }])),
+    ];
+    if lay.meta {
+        let source = column![
+            text(r.source.word().to_uppercase()).font(theme::LABEL).size(10.5).color(p.muted),
+            text(r.source.note().to_uppercase()).font(theme::LABEL).size(9).color(p.dim),
+        ]
+        .spacing(2)
+        .width(90);
+        let mut size = column![text(r.size.clone()).font(theme::LABEL).size(10.5).color(p.muted)].spacing(6).width(80);
+        if removable {
+            size = size.push(remove_button(s, &id, p));
+        }
+        r_row = r_row.push(source).push(size);
+    }
+    let mut act = column![action_key(s, r, p)].spacing(4).align_x(Alignment::Center);
+    if !lay.meta && removable {
+        act = act.push(remove_button(s, &id, p));
+    }
+    let width = if lay.compact && !s.jobs.contains_key(&id) { Length::Shrink } else { Length::Fixed(120.0) };
+    r_row
+        .push(container(act).width(width).padding(Padding { right: 16.0, ..Padding::ZERO }))
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
 }
 
 /// The key at the end of a row: GET, OPEN, UPDATE, or a bar while the job runs.
@@ -1203,14 +1265,14 @@ fn action_key<'a>(s: &'a Apps, r: &Row, p: &'static Palette) -> El<'a, Msg> {
         return progress_key(job, s.tick, p);
     }
     let updating = s.tab == Tab::Updates;
-    if updating {
-        kit::key("Update", Key::Signal, Some(Msg::Act(id, Action::Update)), p)
+    let key = if updating {
+        kit::ikey(kit::Icon::Update, "Update", Key::Signal, Some(Msg::Act(id, Action::Update)), p)
     } else if is_installed(s, r) {
-        kit::key("Open", Key::Solid, Some(Msg::Act(id, Action::Open)), p)
+        kit::ikey(kit::Icon::Forward, "Open", Key::Solid, Some(Msg::Act(id, Action::Open)), p)
     } else {
-        kit::key("Get", Key::Ghost, Some(Msg::Act(id, Action::Install)), p)
-    }
-    .map_width()
+        kit::ikey(kit::Icon::Download, "Get", Key::Ghost, Some(Msg::Act(id, Action::Install)), p)
+    };
+    if kit::compact() { key } else { container(key).width(Length::Fill).into() }
 }
 
 /// A key-shaped bar: filled to the percentage, or a stripe sliding along when unknown.
@@ -1264,17 +1326,6 @@ fn progress_key<'a>(job: &Job, tick: u32, p: &'static Palette) -> El<'a, Msg> {
         .into()
 }
 
-/// Keys size themselves; in a row they all fill the 120 px slot.
-trait MapWidth<'a> {
-    fn map_width(self) -> El<'a, Msg>;
-}
-
-impl<'a> MapWidth<'a> for El<'a, Msg> {
-    fn map_width(self) -> El<'a, Msg> {
-        container(self).width(Length::Fill).into()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1289,6 +1340,17 @@ mod tests {
             icon: Icon::None,
             entry: None,
         }
+    }
+
+    #[test]
+    fn layout_follows_width() {
+        let wide = layout(1400.0);
+        assert_eq!((wide.cols, wide.meta, wide.compact), (2, true, false));
+        let mid = layout(800.0);
+        assert_eq!((mid.cols, mid.meta), (1, true));
+        let tiny = layout(400.0);
+        assert_eq!((tiny.cols, tiny.meta, tiny.compact), (1, false, true));
+        assert!(tiny.chars >= 8);
     }
 
     #[test]
