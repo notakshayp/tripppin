@@ -3,6 +3,7 @@
 mod apps;
 mod ask;
 mod files;
+mod installer;
 // The toolkit is shared by every screen; each uses part of it.
 #[allow(dead_code)]
 mod kit;
@@ -46,6 +47,8 @@ enum What {
     },
     /// The desktop shell: top bar, dock, quick settings and the notification log (Wayland).
     Shell,
+    /// The installer (the live ISO opens it on start).
+    Installer,
     /// Settings.
     Settings {
         /// The page to open, e.g. appearance.
@@ -62,6 +65,7 @@ fn main() -> anyhow::Result<()> {
         What::Ask { prompt } => ask::run(prompt),
         What::Files { path } => files::run(path.as_deref()),
         What::Apps { query } => apps::run(query),
+        What::Installer => installer::run(),
         What::Shell => shell::run(),
         What::Settings { page } => settings::run(page.as_deref()),
     }
