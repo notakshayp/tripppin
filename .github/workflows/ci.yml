@@ -29,13 +29,20 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # The desktop (Wayland, layer shell, session lock, PAM) and the widget host (GTK 4,
+      # WebKitGTK 6, gtk4-layer-shell) link these system libraries.
+      - name: System libraries
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends pkg-config clang libclang-dev \
+            libwayland-dev libxkbcommon-dev libpam0g-dev \
+            libgtk-4-dev libwebkitgtk-6.0-dev libgtk4-layer-shell-dev
       - name: Format
         run: cargo fmt --all --check
-      # The default members: everything but tripppin-ui, which needs Fedora's GTK (below).
       - name: Lint
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --locked
+        run: cargo test --workspace --locked
       - name: Run trip hw on the runner
         run: cargo run --locked -q -p trip -- hw
 
