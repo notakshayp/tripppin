@@ -36,6 +36,16 @@ pub struct State {
     /// The model a successful test found.
     tested: Option<String>,
     search: web::SearchConfig,
+    /// Key fields show their text (secure when false).
+    reveal: bool,
+}
+
+/// Which field a paste goes to.
+#[derive(Clone, Copy, Debug)]
+pub enum Slot {
+    Key,
+    Url,
+    Search,
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +67,10 @@ pub enum Msg {
     Search(usize),
     SearchKey(String),
     SaveSearch,
+    /// Reads the clipboard into a field.
+    Paste(Slot),
+    Pasted(Slot, Option<String>),
+    Reveal,
 }
 
 impl State {
@@ -159,13 +173,35 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             s.key = providers::saved_for(p.url).map(|k| k.key).unwrap_or_default();
             Task::none()
         }
+        Msg::Paste(slot) => iced::clipboard::read().map(move |t| Msg::Pasted(slot, t)),
+        Msg::Pasted(slot, text) => {
+            // Text copied from a browser often carries a newline or spaces at its ends.
+            let Some(t) = text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) else {
+                s.msg = "nothing to paste".into();
+                return Task::none();
+            };
+            s.msg.clear();
+            update(
+                s,
+                match slot {
+                    Slot::Key => Msg::Key(t),
+                    Slot::Url => Msg::Url(t),
+                    Slot::Search => Msg::SearchKey(t),
+                },
+            )
+        }
+        Msg::Reveal => {
+            s.reveal = !s.reveal;
+            Task::none()
+        }
         Msg::Key(k) => {
+            let k = k.trim().to_string();
             s.key = k;
             s.tested = None;
             Task::none()
         }
         Msg::Url(u) => {
-            s.url = u;
+            s.url = u.trim().to_string();
             s.tested = None;
             Task::none()
         }
@@ -223,6 +259,7 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             Task::none()
         }
         Msg::SearchKey(k) => {
+            let k = k.trim().to_string();
             if s.search.provider == "searxng" {
                 s.search.url = k;
             } else {
@@ -377,17 +414,22 @@ fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             );
         }
         if pr.url.is_empty() {
-            detail = detail.push(ui::field("http://192.168.1.20:8080/v1", &s.url, false, Msg::Url, None, p));
+            detail = detail.push(ui::wrap_row(vec![
+                ui::field("http://192.168.1.20:8080/v1", &s.url, false, Msg::Url, None, p),
+                kit::ikey(Icon::Paste, "Paste", Key::Ghost, Some(Msg::Paste(Slot::Url)), p),
+            ]));
         }
         let go = ui::wrap_row(vec![
             ui::field(
                 if pr.url.is_empty() { "key (if it needs one)" } else { "paste the key" },
                 &s.key,
-                true,
+                !s.reveal,
                 Msg::Key,
                 Some(Msg::Test),
                 p,
             ),
+            kit::ikey(Icon::Paste, "Paste", Key::Ghost, Some(Msg::Paste(Slot::Key)), p),
+            kit::ikey(Icon::Eye, if s.reveal { "Hide" } else { "Show" }, Key::Ghost, Some(Msg::Reveal), p),
             kit::ikey(
                 Icon::Update,
                 if s.testing { "Testing..." } else { "Test" },
@@ -442,7 +484,15 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     if cur != 0 {
         let (hint, v) = if cur == 2 { ("your server's address", &s.search.url) } else { ("api key", &s.search.key) };
         search = search.push(ui::wrap_row(vec![
-            ui::field(hint, v, cur != 2, Msg::SearchKey, Some(Msg::SaveSearch), p),
+            ui::field(hint, v, cur != 2 && !s.reveal, Msg::SearchKey, Some(Msg::SaveSearch), p),
+            kit::ikey(Icon::Paste, "Paste", Key::Ghost, Some(Msg::Paste(Slot::Search)), p),
+            kit::ikey(
+                Icon::Eye,
+                if s.reveal { "Hide" } else { "Show" },
+                Key::Ghost,
+                (cur != 2).then_some(Msg::Reveal),
+                p,
+            ),
             kit::ikey(Icon::Check, "Save", Key::Ghost, Some(Msg::SaveSearch), p),
         ]));
     }

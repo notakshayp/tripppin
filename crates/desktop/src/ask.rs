@@ -6,7 +6,7 @@ use crate::spring::Spring;
 use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI};
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iced::futures::{SinkExt, StreamExt};
-use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
+use iced::widget::{Space, button, column, container, row, scrollable, text, text_editor, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, keyboard, window};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -25,6 +25,21 @@ const MEMORY_CELLS: usize = 20;
 /// Output lines shown under an opened row.
 const OUTPUT_LINES: usize = 14;
 const COMPOSER: &str = "composer";
+/// The tab title for a widget chat.
+const WIDGET_TITLE: &str = "NEW WIDGET";
+/// Ends the hidden brief of a widget chat; what follows is the person's own words.
+const WIDGET_ASK: &str = "The person's request: ";
+/// Hidden in front of the first message of a widget chat. It matches `widget_create` in the
+/// agent's tools (trip/src/tools.rs) and the layouts in trip/src/widgets.rs.
+const WIDGET_BRIEF: &str = "[widget mode] You are creating a desktop widget with the widget_create tool. \
+Its fields: name (letters, numbers, spaces or dashes, up to 32 characters), layout (one of big, list, bars, \
+meter, text), command (one line, up to 600 characters), every_secs (refresh, at least 5), and optionally w \
+(3 to 16) and h (2 to 12) in 40 px cells. What each layout draws: big = line 1 is the value, line 2 a caption; \
+list = rows `label | value | ok/warn/bad`; bars = numbers, one per line; meter = rows `NAME 0-100 TEXT`; \
+text = plain lines. JSON works too. Pick exactly one layout that fits. The command must be one shell pipeline \
+using busybox or standard tools, printing JSON or lines in that layout's format. Test it with exec first and \
+fix it until the output is right. Do not install packages unless there is no other way. Call widget_create \
+once, then reply with a short line about what the widget shows. ";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Status {
@@ -58,17 +73,58 @@ enum Kind {
 struct Item {
     kind: Kind,
     born: Spring,
+    /// Read-only, selectable copies of the text: a reply or message in slot 0; a step's full
+    /// detail and its output in slots 0 and 1.
+    sel: [text_editor::Content; 2],
+    /// The lengths `sel` was built from, to know when it is stale.
+    stamp: (usize, usize),
+}
+
+impl Kind {
+    /// What the COPY key puts on the clipboard.
+    fn copy_text(&self) -> String {
+        match self {
+            Kind::You(s) | Kind::Text(s) | Kind::Note(s) | Kind::Error(s) => s.clone(),
+            Kind::Tool(t) => {
+                let detail = if t.full.trim().is_empty() { &t.detail } else { &t.full };
+                format!("{} {}\n{}", t.label, detail, t.output).trim().to_string()
+            }
+        }
+    }
 }
 
 impl Item {
     fn new(kind: Kind) -> Self {
         let mut born = Spring::new(0.0);
         born.to(1.0);
-        Item { kind, born }
+        Item { kind, born, sel: Default::default(), stamp: (usize::MAX, 0) }
     }
     /// One that was already there (a reopened chat): no entrance.
     fn old(kind: Kind) -> Self {
-        Item { kind, born: Spring::new(1.0) }
+        Item { kind, born: Spring::new(1.0), sel: Default::default(), stamp: (usize::MAX, 0) }
+    }
+
+    /// The texts the selectable widgets show.
+    fn texts(&self) -> (String, String) {
+        match &self.kind {
+            Kind::You(s) | Kind::Text(s) => (s.clone(), String::new()),
+            Kind::Tool(t) if t.expanded => {
+                let full = if t.full.trim() == t.detail.trim() { String::new() } else { t.full.clone() };
+                let lines: Vec<&str> = t.output.lines().collect();
+                (full, lines[lines.len().saturating_sub(OUTPUT_LINES)..].join("\n"))
+            }
+            _ => Default::default(),
+        }
+    }
+
+    /// Rebuilds the selectable text when what it shows has changed.
+    fn sync(&mut self) {
+        let (a, b) = self.texts();
+        let stamp = (a.len(), b.len());
+        if stamp != self.stamp {
+            self.sel = [text_editor::Content::with_text(&a), text_editor::Content::with_text(&b)];
+            self.stamp = stamp;
+        }
     }
 }
 
@@ -103,6 +159,9 @@ struct Tab {
     reply: Option<Sender<Decision>>,
     pending: Option<Confirm>,
     born: Spring,
+    /// A widget chat that has not sent its first message (which carries the hidden brief).
+    widget_first: bool,
+    widget: bool,
 }
 
 impl Tab {
@@ -124,7 +183,13 @@ impl Tab {
             reply: None,
             pending: None,
             born,
+            widget_first: false,
+            widget: false,
         }
+    }
+
+    fn sync(&mut self) {
+        self.items.iter_mut().for_each(Item::sync);
     }
 
     /// A tab showing a saved chat: every turn with its steps.
@@ -132,7 +197,14 @@ impl Tab {
         let mut t = Tab::new(id);
         t.born = Spring::new(1.0);
         for turn in &s.turns {
-            t.items.push(Item::old(Kind::You(turn.request.clone())));
+            let request = match turn.request.strip_prefix("[widget mode]") {
+                Some(rest) => {
+                    t.widget = true;
+                    rest.rsplit_once(WIDGET_ASK).map_or(rest, |(_, ask)| ask).to_string()
+                }
+                None => turn.request.clone(),
+            };
+            t.items.push(Item::old(Kind::You(request)));
             for st in &turn.steps {
                 t.items.push(Item::old(Kind::Tool(ToolRow {
                     label: st.tool.clone(),
@@ -152,7 +224,7 @@ impl Tab {
                 t.items.push(Item::old(Kind::Error(turn.error.clone())));
             }
         }
-        t.title = s.title().to_string();
+        t.title = if t.widget { WIDGET_TITLE.to_string() } else { s.title().to_string() };
         t.plan = s.plan.clone();
         t.done = s.turns.last().is_some_and(|x| x.ok == Some(true));
         t.session = Some(s);
@@ -419,6 +491,7 @@ impl Ui for AgentUi {
 
 #[derive(Clone, Debug)]
 pub enum Msg {
+    Look(Mode),
     Select(usize),
     New,
     Close(usize),
@@ -441,6 +514,9 @@ pub enum Msg {
     Side,
     ModelSettings,
     Shot(window::Screenshot),
+    /// A selection or caret move in a read-only text (item, slot).
+    Sel(usize, usize, text_editor::Action),
+    CopyItem(usize),
 }
 
 pub struct Ask {
@@ -458,17 +534,24 @@ pub struct Ask {
     side_open: bool,
 }
 
-pub fn run(prompt: Option<String>) -> anyhow::Result<()> {
+pub fn run(prompt: Option<String>, widget: bool) -> anyhow::Result<()> {
     let prompt = std::cell::RefCell::new(prompt);
     iced::application(
         move || {
             let mut a = Ask::start();
             let mut tasks = vec![iced::widget::operation::focus(COMPOSER), crate::shot::take(Msg::Shot)];
-            if let Some(text) = prompt.borrow_mut().take() {
+            let text = prompt.borrow_mut().take();
+            if text.is_some() || widget {
                 a.new_tab();
+                if widget {
+                    a.widget_tab();
+                }
+            }
+            if let Some(text) = text {
                 a.tabs[a.active].draft = text;
                 tasks.push(a.send());
             }
+            a.sync();
             (a, Task::batch(tasks))
         },
         update,
@@ -535,6 +618,18 @@ impl Ask {
         self.active = self.tabs.len() - 1;
     }
 
+    /// Makes the active tab a widget chat.
+    fn widget_tab(&mut self) {
+        let t = &mut self.tabs[self.active];
+        t.widget = true;
+        t.widget_first = true;
+        t.title = WIDGET_TITLE.to_string();
+    }
+
+    fn sync(&mut self) {
+        self.tabs.iter_mut().for_each(Tab::sync);
+    }
+
     fn close(&mut self, i: usize) {
         if i >= self.tabs.len() {
             return;
@@ -580,7 +675,12 @@ impl Ask {
         let t = &mut self.tabs[self.active];
         t.draft.clear();
         let mut session = t.session.take().unwrap_or_else(|| Session::new("gui"));
-        session.ask(&text);
+        let sent = if std::mem::take(&mut t.widget_first) {
+            format!("{WIDGET_BRIEF}{WIDGET_ASK}{text}")
+        } else {
+            text.clone()
+        };
+        session.ask(&sent);
         if t.title.is_empty() {
             t.title = text.clone();
         }
@@ -659,6 +759,7 @@ impl Ask {
             .collect();
         t.usage = Usage { prompt: 5570, context: 16384, ..Default::default() };
         self.tabs = chats;
+        self.sync();
         self.active = 0;
         self.model = ("qwen3.5 4b".into(), true);
         self.has_model = true;
@@ -666,12 +767,22 @@ impl Ask {
 }
 
 fn update(a: &mut Ask, m: Msg) -> Task<Msg> {
+    let quiet = matches!(m, Msg::Frame(_) | Msg::Look(_) | Msg::Sel(..));
+    let task = step(a, m);
+    if !quiet {
+        a.sync();
+    }
+    task
+}
+
+fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
     match m {
         Msg::Select(i) if i < a.tabs.len() => {
             a.active = i;
             return iced::widget::operation::focus(COMPOSER);
         }
         Msg::Select(_) => {}
+        Msg::Look(m) => a.mode = m,
         Msg::New => {
             a.new_tab();
             return iced::widget::operation::focus(COMPOSER);
@@ -744,6 +855,19 @@ fn update(a: &mut Ask, m: Msg) -> Task<Msg> {
             }
         }
         Msg::Shot(s) => return crate::shot::save(s),
+        Msg::Sel(i, slot, action) => {
+            // Selecting and copying only; typing never changes a reply.
+            if !action.is_edit()
+                && let Some(it) = a.tabs[a.active].items.get_mut(i)
+            {
+                it.sel[slot].perform(action);
+            }
+        }
+        Msg::CopyItem(i) => {
+            if let Some(it) = a.tabs[a.active].items.get(i) {
+                return iced::clipboard::write(it.kind.copy_text());
+            }
+        }
     }
     Task::none()
 }
@@ -764,7 +888,7 @@ fn subscription(a: &Ask) -> Subscription<Msg> {
         kit::WinEvent::Focus(on) => Msg::Focus(on),
         kit::WinEvent::Escape => Msg::Win(kit::Win::Escape),
     });
-    let mut subs = vec![Subscription::run(bus_stream), keys, focus];
+    let mut subs = vec![Subscription::run(bus_stream), keys, focus, theme::watch().map(Msg::Look)];
     if a.animating() {
         subs.push(window::frames().map(Msg::Frame));
     }
@@ -844,6 +968,7 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
             })
             .on_press(Msg::Close(i));
         let close = kit::tip(close, "Close chat", p);
+        let face: El<'a, Msg> = if t.title.is_empty() { face.into() } else { kit::tip(face, t.title.trim(), p) };
         let cell = container(row![face, close].align_y(Alignment::Center)).height(Length::Fill).style(move |_| {
             container::Style {
                 background: Some(Background::Color(if on { p.panel } else { Color::TRANSPARENT })),
@@ -917,16 +1042,12 @@ fn conversation<'a>(t: &'a Tab, p: &'static Palette) -> El<'a, Msg> {
         let v = item.born.value;
         let shift = ((1.0 - v) * 14.0).max(0.0);
         match &item.kind {
-            Kind::You(s) => {
-                let body = container(text(s.as_str()).font(UI).size(16).line_height(1.5).color(fade(p.text, v)))
-                    .max_width(760);
-                col = col.push(who("YOU", p.signal, body.into(), shift, v));
+            Kind::You(_) => {
+                col = col.push(who("YOU", p.signal, message(item, i, p), shift, v));
                 after_you = true;
             }
-            Kind::Text(s) => {
-                let body = container(text(s.as_str()).font(UI).size(16).line_height(1.5).color(fade(p.text, v)))
-                    .max_width(760);
-                col = col.push(who(if after_you { "TRIP" } else { "" }, p.spark, body.into(), shift, v));
+            Kind::Text(_) => {
+                col = col.push(who(if after_you { "TRIP" } else { "" }, p.spark, message(item, i, p), shift, v));
                 after_you = false;
             }
             Kind::Note(s) => {
@@ -946,7 +1067,7 @@ fn conversation<'a>(t: &'a Tab, p: &'static Palette) -> El<'a, Msg> {
                 for (j, it) in t.items.iter().enumerate().take(i + 1).skip(start) {
                     if let Kind::Tool(tool) = &it.kind {
                         n += 1;
-                        table = table.push(step_row(j, n, tool, it.born.value, p));
+                        table = table.push(step_row(j, n, it, tool, it.born.value, p));
                     }
                 }
                 let table = container(table).max_width(860).style(move |_| container::Style {
@@ -968,6 +1089,57 @@ fn conversation<'a>(t: &'a Tab, p: &'static Palette) -> El<'a, Msg> {
     scrollable(col).anchor_bottom().height(Length::Fill).width(Length::Fill).into()
 }
 
+/// Read-only text you can drag across and copy: a text editor that ignores every edit, drawn
+/// as plain text.
+fn selectable<'a>(
+    item: &'a Item,
+    i: usize,
+    slot: usize,
+    font: iced::Font,
+    size: f32,
+    color: Color,
+    p: &'static Palette,
+) -> El<'a, Msg> {
+    text_editor(&item.sel[slot])
+        .on_action(move |a| Msg::Sel(i, slot, a))
+        .font(font)
+        .size(size)
+        .line_height(1.5)
+        .padding(0)
+        .wrapping(text::Wrapping::Word)
+        .style(move |_, _| text_editor::Style {
+            background: Background::Color(Color::TRANSPARENT),
+            border: Border::default(),
+            placeholder: p.dim,
+            value: color,
+            selection: Color { a: 0.35, ..p.signal },
+        })
+        .into()
+}
+
+/// The small COPY key that sits beside a reply, a message or a step.
+fn copy_key<'a>(i: usize, p: &'static Palette) -> El<'a, Msg> {
+    let b = button(container(kit::icon(kit::Icon::Copy, 13.0, p.muted)).center(Length::Fill))
+        .width(28)
+        .height(28)
+        .padding(0)
+        .style(move |_, s| button::Style {
+            background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
+            ..Default::default()
+        })
+        .on_press(Msg::CopyItem(i));
+    kit::tip(b, "Copy", p)
+}
+
+/// A message or reply: selectable text and its COPY key.
+fn message<'a>(item: &'a Item, i: usize, p: &'static Palette) -> El<'a, Msg> {
+    let color = fade(p.text, item.born.value);
+    row![container(selectable(item, i, 0, UI, 16.0, color, p)).max_width(760), copy_key(i, p)]
+        .spacing(8)
+        .align_y(Alignment::Start)
+        .into()
+}
+
 fn who<'a>(name: &'static str, c: Color, body: El<'a, Msg>, shift: f32, v: f32) -> El<'a, Msg> {
     let tag = container(text(name).font(LABEL).size(crate::theme::T_LABEL).color(fade(c, v)))
         .width(if kit::compact() { 34 } else { 40 })
@@ -975,10 +1147,9 @@ fn who<'a>(name: &'static str, c: Color, body: El<'a, Msg>, shift: f32, v: f32) 
     row![tag, body].spacing(14).padding(Padding { left: shift, ..Padding::ZERO }).into()
 }
 
-fn step_row<'a>(index: usize, n: usize, t: &'a ToolRow, v: f32, p: &'static Palette) -> El<'a, Msg> {
+fn step_row<'a>(index: usize, n: usize, item: &'a Item, t: &'a ToolRow, v: f32, p: &'static Palette) -> El<'a, Msg> {
     let c = fade(if t.status == Status::Ok { p.spark } else { p.signal }, v);
-    let detail = if t.expanded { t.full.as_str() } else { t.detail.as_str() };
-    let wrap = if t.expanded { text::Wrapping::Word } else { text::Wrapping::None };
+    let detail = t.detail.as_str();
     let head = row![
         text(format!("{n:02}")).font(LABEL).size(crate::theme::T_LABEL).color(fade(p.dim, v)).width(34),
         text(t.label.to_uppercase()).font(LABEL).size(crate::theme::T_LABEL).color(c).width(if kit::compact() {
@@ -986,9 +1157,14 @@ fn step_row<'a>(index: usize, n: usize, t: &'a ToolRow, v: f32, p: &'static Pale
         } else {
             100
         }),
-        container(text(detail).font(LABEL).size(crate::theme::T_LABEL).color(fade(p.text, v * 0.85)).wrapping(wrap))
-            .width(Length::Fill)
-            .clip(true),
+        container(
+            text(detail)
+                .font(LABEL)
+                .size(crate::theme::T_LABEL)
+                .color(fade(p.text, v * 0.85))
+                .wrapping(text::Wrapping::WordOrGlyph)
+        )
+        .width(Length::Fill),
         text(state_label(t.status))
             .font(LABEL)
             .size(crate::theme::T_LABEL)
@@ -998,25 +1174,26 @@ fn step_row<'a>(index: usize, n: usize, t: &'a ToolRow, v: f32, p: &'static Pale
     ]
     .align_y(Alignment::Center);
     let line = container(head).padding(Padding { top: 10.0, right: 10.0, bottom: 10.0, left: 10.0 });
+    let face = button(line)
+        .padding(0)
+        .width(Length::Fill)
+        .style(move |_, s| button::Style {
+            background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
+            ..Default::default()
+        })
+        .on_press(Msg::Toggle(index));
     let mut col = column![
-        button(line)
-            .padding(0)
-            .width(Length::Fill)
-            .style(move |_, s| button::Style {
-                background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
-                ..Default::default()
-            })
-            .on_press(Msg::Toggle(index))
+        row![face, container(copy_key(index, p)).padding(Padding { top: 6.0, right: 6.0, ..Padding::ZERO })]
+            .align_y(Alignment::Start)
     ];
-    if t.expanded && !t.output.trim().is_empty() {
-        let lines: Vec<&str> = t.output.lines().collect();
-        let tail = lines[lines.len().saturating_sub(OUTPUT_LINES)..].join("\n");
-        col = col.push(container(kit::mono(tail, crate::theme::T_LABEL, p.muted)).padding(Padding {
-            top: 4.0,
-            right: 10.0,
-            bottom: 10.0,
-            left: 144.0,
-        }));
+    // Opened: the whole detail and the output, as text you can select.
+    let pad = Padding { top: 4.0, right: 10.0, bottom: 10.0, left: if kit::compact() { 44.0 } else { 144.0 } };
+    if t.expanded && item.stamp.0 > 0 && item.stamp.0 != usize::MAX {
+        col = col
+            .push(container(selectable(item, index, 0, LABEL, crate::theme::T_LABEL, fade(p.text, v), p)).padding(pad));
+    }
+    if t.expanded && item.stamp.1 > 0 {
+        col = col.push(container(selectable(item, index, 1, LABEL, crate::theme::T_LABEL, p.muted, p)).padding(pad));
     }
     column![col, kit::rule(p.line)].into()
 }
@@ -1155,6 +1332,14 @@ fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
         border: Border { color: p.text, width: 1.0, radius: 0.0.into() },
         ..Default::default()
     });
+    if t.widget {
+        col = col.push(
+            text("DESCRIBE A WIDGET · e.g. 'battery and Wi-Fi strength', 'next 3 calendar events', 'BTC price'")
+                .font(LABEL)
+                .size(crate::theme::T_LABEL)
+                .color(p.muted),
+        );
+    }
     col.push(composer).into()
 }
 

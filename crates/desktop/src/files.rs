@@ -25,6 +25,7 @@ fn panes(w: f32) -> (f32, f32) {
 
 #[derive(Clone, Debug)]
 pub enum Msg {
+    Look(Mode),
     Go(PathBuf),
     Back,
     Forward,
@@ -384,6 +385,7 @@ pub fn run(path: Option<&str>) -> anyhow::Result<()> {
             keyboard::listen().map(Msg::Key),
             iced::window::resize_events().map(|(_, size)| Msg::Resized(size.width)),
             kit::win_events().map(Msg::Ev),
+            theme::watch().map(Msg::Look),
         ])
     })
     .window_size(crate::shot::size((1280.0, 800.0)))
@@ -603,6 +605,7 @@ async fn load_thumb(p: PathBuf) -> Option<Handle> {
 
 fn update(s: &mut Files, m: Msg) -> Task<Msg> {
     match m {
+        Msg::Look(m) => s.mode = m,
         Msg::Go(p) => return s.go(p, true),
         Msg::Back => {
             let t = &mut s.tabs[s.active];
@@ -653,14 +656,8 @@ fn update(s: &mut Files, m: Msg) -> Task<Msg> {
         }
         Msg::Share => {
             let p = s.target();
-            use std::io::Write;
-            let child = std::process::Command::new("wl-copy").stdin(std::process::Stdio::piped()).spawn();
-            if let Ok(mut c) = child {
-                if let Some(mut i) = c.stdin.take() {
-                    let _ = i.write_all(p.to_string_lossy().as_bytes());
-                }
-                s.note = "PATH COPIED".into();
-            }
+            s.note = "PATH COPIED".into();
+            return Task::batch([iced::clipboard::write(p.to_string_lossy().to_string()), s.reload()]);
         }
         Msg::Ask => {
             let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tripppin-desktop"));
@@ -702,11 +699,7 @@ fn update(s: &mut Files, m: Msg) -> Task<Msg> {
             if let Some(p) = s.tab().sel.clone() {
                 s.clip = Some(p.clone());
                 s.note = "COPIED".into();
-                let _ = std::process::Command::new("wl-copy")
-                    .arg(p.to_string_lossy().as_ref())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
+                return Task::batch([iced::clipboard::write(p.to_string_lossy().to_string()), s.reload()]);
             }
         }
         Msg::Paste => {

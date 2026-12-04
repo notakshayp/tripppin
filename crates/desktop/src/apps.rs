@@ -129,6 +129,7 @@ struct Boot {
 
 #[derive(Clone, Debug)]
 enum Msg {
+    Look(Mode),
     Tab(Tab),
     Find(String),
     Boot(Box<Boot>),
@@ -219,13 +220,14 @@ fn subscription(s: &Apps) -> Subscription<Msg> {
     } else {
         Subscription::none()
     };
-    Subscription::batch([tick, kit::win_events().map(Msg::Ev)])
+    Subscription::batch([tick, kit::win_events().map(Msg::Ev), theme::watch().map(Msg::Look)])
 }
 
 // ---------------------------------------------------------------- update
 
 fn update(s: &mut Apps, m: Msg) -> Task<Msg> {
     match m {
+        Msg::Look(m) => s.mode = m,
         Msg::Tab(t) => {
             s.tab = t;
             s.confirm = None;

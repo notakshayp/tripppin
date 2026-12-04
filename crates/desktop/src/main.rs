@@ -35,6 +35,9 @@ enum What {
         /// Open a new chat with this request and send it.
         #[arg(long)]
         prompt: Option<String>,
+        /// Open a "NEW WIDGET" chat that builds a desktop widget from a description.
+        #[arg(long)]
+        widget: bool,
     },
     /// Files.
     Files {
@@ -78,7 +81,7 @@ fn main() -> anyhow::Result<()> {
         shot::set(path);
     }
     match cli.what {
-        What::Ask { prompt } => ask::run(prompt),
+        What::Ask { prompt, widget } => ask::run(prompt, widget),
         What::Files { path } => files::run(path.as_deref()),
         What::Apps { query } => apps::run(query),
         What::Shell { overview, layouts, apps, focus } => shell::run_with(overview, layouts, apps, focus),

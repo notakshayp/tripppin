@@ -48,6 +48,7 @@ const SIGNALS: [(&str, u32); 5] = [
 
 #[derive(Clone, Debug)]
 pub enum Msg {
+    Look(Mode),
     Page(usize),
     Find(String),
     Theme(Option<Mode>),
@@ -177,7 +178,7 @@ fn subscription(s: &Settings) -> iced::Subscription<Msg> {
     } else {
         iced::Subscription::none()
     };
-    iced::Subscription::batch([tick, kit::win_events().map(Msg::Ev)])
+    iced::Subscription::batch([tick, kit::win_events().map(Msg::Ev), theme::watch().map(Msg::Look)])
 }
 
 pub fn run(page: Option<&str>) -> anyhow::Result<()> {
@@ -206,6 +207,7 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
             return open(i);
         }
         Msg::Tick => {}
+        Msg::Look(m) => s.look.mode = m,
         Msg::Find(t) => s.find = t,
         Msg::Theme(mode) => {
             s.look.auto = mode.is_none();

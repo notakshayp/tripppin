@@ -607,6 +607,7 @@ pub enum Hot {
 
 #[derive(Clone, Debug)]
 pub enum Msg {
+    Look(Mode),
     Start,
     Try,
     Back,
@@ -887,6 +888,7 @@ impl App {
 
 fn update(a: &mut App, m: Msg) -> Task<Msg> {
     match m {
+        Msg::Look(m) => a.mode = m,
         Msg::Start => {
             a.w.goto(Step::Disk);
             a.go(1.0);
@@ -1094,6 +1096,7 @@ fn subscription(a: &App) -> Subscription<Msg> {
             _ => None,
         }
     });
+    let keys = Subscription::batch([keys, theme::watch().map(Msg::Look)]);
     if a.animating() { Subscription::batch([keys, window::frames().map(Msg::Frame)]) } else { keys }
 }
 

@@ -20,6 +20,7 @@ pub enum Msg {
     Removed(String),
     Arrange,
     Arranged(String),
+    New,
 }
 
 pub fn open() -> Task<Msg> {
@@ -53,6 +54,12 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             }
         })
         .map(Msg::Arranged),
+        Msg::New => {
+            if let Ok(me) = std::env::current_exe() {
+                let _ = std::process::Command::new(me).args(["ask", "--widget"]).spawn();
+            }
+            Task::none()
+        }
         Msg::Arranged(t) => {
             s.msg = t;
             Task::none()
@@ -82,6 +89,7 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     };
     let arrange: El<'_, Msg> = iced::widget::row![
         kit::key("Arrange", Key::Signal, Some(Msg::Arrange), p),
+        kit::key("+ New widget", Key::Ghost, Some(Msg::New), p),
         ui::muted("drag widgets on the desktop · snaps to a 40 px grid · corner resizes · Super+W", p),
     ]
     .spacing(16)

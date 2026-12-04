@@ -247,9 +247,12 @@ pub enum Icon {
     Stop,
     Check,
     Warning,
+    Copy,
+    Paste,
+    Eye,
 }
 
-const ICONS: [Icon; 36] = [
+const ICONS: [Icon; 39] = [
     Icon::Close,
     Icon::Maximise,
     Icon::Restore,
@@ -286,6 +289,9 @@ const ICONS: [Icon; 36] = [
     Icon::Stop,
     Icon::Check,
     Icon::Warning,
+    Icon::Copy,
+    Icon::Paste,
+    Icon::Eye,
 ];
 
 impl Icon {
@@ -332,6 +338,9 @@ impl Icon {
             Icon::Stop => "M6 6H18V18H6Z",
             Icon::Check => "M4 12L10 18L20 6",
             Icon::Warning => "M12 3L22 20H2ZM12 10V14M12 17H12.01",
+            Icon::Copy => "M9 9H20V21H9ZM5 16H4V3H15V5",
+            Icon::Paste => "M8 4H16V8H8ZM6 6H4V21H20V6H18M8 13H16M8 17H13",
+            Icon::Eye => "M2 12C5 6 19 6 22 12C19 18 5 18 2 12ZM12 10a2 2 0 1 0 0 4a2 2 0 0 0 0-4",
         }
     }
 

@@ -126,6 +126,37 @@ impl Mode {
     }
 }
 
+/// Tells an app when the system light/dark choice changes: a thread looks at the saved file's
+/// modified time once a second and only wakes the window when it moved.
+pub fn watch() -> iced::Subscription<Mode> {
+    iced::Subscription::run(|| {
+        iced::stream::channel(4, async |mut out: iced::futures::channel::mpsc::Sender<Mode>| {
+            use iced::futures::{SinkExt, StreamExt};
+            let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<Mode>();
+            std::thread::spawn(move || {
+                let path = trip::paths::config_dir().join("appearance.json");
+                let stamp = || std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                let mut last = stamp();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    let now = stamp();
+                    if now != last {
+                        last = now;
+                        if tx.unbounded_send(Mode::load()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            while let Some(m) = rx.next().await {
+                if out.send(m).await.is_err() {
+                    break;
+                }
+            }
+        })
+    })
+}
+
 /// An iced theme carrying the palette, for the widgets that read it.
 pub fn iced_theme(mode: Mode) -> iced::Theme {
     let p = mode.palette();
