@@ -253,6 +253,14 @@ const RAIL: f32 = 52.0;
 
 fn view(s: &Settings) -> El<'_, Msg> {
     let p = s.look.mode.palette();
+    iced::widget::responsive(move |size| {
+        if kit::is_tiny(size) { kit::tiny(kit::Icon::Settings, "Settings", Msg::Win, p) } else { full_view(s) }
+    })
+    .into()
+}
+
+fn full_view(s: &Settings) -> El<'_, Msg> {
+    let p = s.look.mode.palette();
     let body = iced::widget::responsive(move |size| {
         let rail = size.width <= RAIL_AT;
         let content = size.width - if rail { RAIL } else { 280.0 };
@@ -292,7 +300,7 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
         text_input("or say what to change", &s.find)
             .on_input(Msg::Find)
             .font(theme::LABEL)
-            .size(11.5)
+            .size(crate::theme::T_LABEL)
             .padding(0)
             .style(move |_, _| text_input::Style {
                 background: Background::Color(Color::TRANSPARENT),
@@ -305,7 +313,7 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
     ]
     .spacing(10)
     .align_y(Alignment::Center)
-    .padding(Padding::from([14, 14]));
+    .padding(Padding::from([16, 16]));
     let q = s.find.to_lowercase();
     let mut list = column![find, kit::rule(p.line)];
     for (i, name) in PAGES.iter().enumerate() {
@@ -315,10 +323,14 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
         let on = i == s.page;
         let item = button(
             row![
-                text(format!("{:02}", i + 1)).font(theme::LABEL).size(11.5).color(p.dim).width(30),
+                text(format!("{:02}", i + 1)).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.dim).width(30),
                 container(kit::icon(PAGE_ICONS[i], 14.0, if on { p.text } else { p.muted }))
                     .padding(Padding { right: 10.0, ..Padding::ZERO }),
-                text(name.to_uppercase()).font(theme::LABEL).size(11.5).color(if on { p.text } else { p.muted }),
+                text(name.to_uppercase()).font(theme::LABEL).size(crate::theme::T_LABEL).color(if on {
+                    p.text
+                } else {
+                    p.muted
+                }),
             ]
             .align_y(Alignment::Center),
         )
@@ -336,11 +348,11 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
         .on_press(Msg::Page(i));
         // The chosen page is marked by a signal bar on its left edge.
         let marker =
-            container(Space::new().width(2).height(Length::Fill)).height(34).style(move |_| container::Style {
+            container(Space::new().width(2).height(Length::Fill)).height(40).style(move |_| container::Style {
                 background: Some(Background::Color(if on { p.signal } else { Color::TRANSPARENT })),
                 ..Default::default()
             });
-        list = list.push(column![row![marker, item].height(34), kit::rule(p.line)]);
+        list = list.push(column![row![marker, item].height(40), kit::rule(p.line)]);
     }
     container(scrollable(list)).width(280).height(Length::Fill).into()
 }
@@ -353,7 +365,7 @@ fn nav_rail<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
         let b =
             button(container(kit::icon(PAGE_ICONS[i], 18.0, if on { p.text } else { p.muted })).center(Length::Fill))
                 .width(Length::Fill)
-                .height(40)
+                .height(44)
                 .padding(0)
                 .style(move |_, status| button::Style {
                     background: Some(Background::Color(if on || matches!(status, button::Status::Hovered) {
@@ -364,7 +376,7 @@ fn nav_rail<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
                     ..Default::default()
                 })
                 .on_press(Msg::Page(i));
-        let marker = container(Space::new().width(2).height(40)).style(move |_| container::Style {
+        let marker = container(Space::new().width(2).height(44)).style(move |_| container::Style {
             background: Some(Background::Color(if on { p.signal } else { Color::TRANSPARENT })),
             ..Default::default()
         });
@@ -380,7 +392,7 @@ fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
     ]
     .spacing(16)
     .align_y(Alignment::End)
-    .padding(if narrow { Padding::from([14, 16]) } else { Padding::from([22, 32]) });
+    .padding(if narrow { Padding::from([16, 18]) } else { Padding::from([22, 32]) });
     let content: El<'a, Msg> = match s.page {
         0 => wifi::view(&s.wifi, p).map(Msg::Wifi),
         1 => bluetooth::view(&s.bluetooth, p).map(Msg::Bluetooth),
@@ -475,19 +487,23 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
     .align_y(Alignment::Center)
     .wrap();
 
-    let grid = row![kit::toggle(look.grid, Msg::Grid, p), kit::mono("ON · 40 PX · WIDGETS SNAP TO IT", 12.0, p.text)]
-        .spacing(14)
-        .align_y(Alignment::Center);
+    let grid = row![
+        kit::toggle(look.grid, Msg::Grid, p),
+        kit::mono("ON · 40 PX · WIDGETS SNAP TO IT", crate::theme::T_LABEL, p.text)
+    ]
+    .spacing(14)
+    .align_y(Alignment::Center);
     let corners = row![
         container(Space::new().width(30).height(30)).style(move |_| container::Style {
             border: Border { color: p.text, width: 2.0, radius: 0.0.into() },
             ..Default::default()
         }),
-        kit::mono("SHARP · 0 PX", 12.0, p.text),
+        kit::mono("SHARP · 0 PX", crate::theme::T_LABEL, p.text),
     ]
     .spacing(14)
     .align_y(Alignment::Center);
-    let lock = row![kit::mono("THE MARK, LARGE · READOUT ON", 12.0, p.text), kit::label("Edit ›", p)].spacing(14);
+    let lock = row![kit::mono("THE MARK, LARGE · READOUT ON", crate::theme::T_LABEL, p.text), kit::label("Edit ›", p)]
+        .spacing(14);
 
     column![
         kit::spec_row("Theme", themes, p),

@@ -863,6 +863,14 @@ fn flat(
 
 fn view(s: &Files) -> El<'_, Msg> {
     let p = s.mode.palette();
+    iced::widget::responsive(move |size| {
+        if kit::is_tiny(size) { kit::tiny(kit::Icon::Folder, "Files", Msg::Win, p) } else { full_view(s) }
+    })
+    .into()
+}
+
+fn full_view(s: &Files) -> El<'_, Msg> {
+    let p = s.mode.palette();
     let (_, det) = panes(s.win_w);
     let narrow = s.win_w < 760.0;
     kit::set_layout(s.win_w < 900.0, narrow);
@@ -888,25 +896,29 @@ fn tabs<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     for (i, t) in s.tabs.iter().enumerate() {
         let on = i == s.active;
         let label = row![
-            text(format!("{:02}", i + 1)).font(theme::LABEL).size(11.5).color(p.dim),
+            text(format!("{:02}", i + 1)).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.dim),
             text(ellipsize(&t.name(), if s.win_w < 760.0 { 10 } else { 18 }))
                 .font(theme::LABEL)
-                .size(11.5)
+                .size(crate::theme::T_LABEL)
                 .color(if on { p.text } else { p.muted }),
         ]
         .spacing(8);
         let cell = row![
             flat(
-                container(label).padding(Padding { top: 0.0, bottom: 0.0, left: 16.0, right: 8.0 }).center_y(34),
+                container(label).padding(Padding { top: 0.0, bottom: 0.0, left: 16.0, right: 8.0 }).center_y(38),
                 None,
                 p.raised,
                 Some(Msg::Tab(i))
             ),
-            flat(
-                container(kit::icon(kit::Icon::Close, 10.0, p.muted)).center(28).height(34),
-                None,
-                p.raised,
-                Some(Msg::CloseTab(i))
+            kit::tip(
+                flat(
+                    container(kit::icon(kit::Icon::Close, 11.0, p.muted)).center(32).height(38),
+                    None,
+                    p.raised,
+                    Some(Msg::CloseTab(i))
+                ),
+                "Close tab",
+                p
             ),
         ];
         let cell = container(cell).style(move |_| container::Style {
@@ -916,14 +928,14 @@ fn tabs<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         r = r.push(cell).push(kit::vrule(p.line));
     }
     let plus = flat(
-        container(kit::icon(kit::Icon::Plus, 12.0, p.text)).center(40).height(34),
+        container(kit::icon(kit::Icon::Plus, 12.0, p.text)).center(40).height(38),
         None,
         p.raised,
         Some(Msg::NewTab),
     );
     r = r.push(kit::tip(plus, "New tab", p));
     column![
-        container(r.height(34))
+        container(r.height(38))
             .width(Length::Fill)
             .style(move |_| container::Style { background: Some(Background::Color(p.inset)), ..Default::default() }),
         kit::rule(p.line)
@@ -1019,9 +1031,13 @@ fn sidebar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         let count = if *n > 0 || *name == "Trash" { n.to_string() } else { String::new() };
         let count = if *n >= 1000 { format!("{:.1}K", *n as f32 / 1000.0) } else { count };
         let item = row![
-            text(name.to_uppercase()).font(theme::LABEL).size(11.5).color(if on { p.text } else { p.muted }),
+            text(name.to_uppercase()).font(theme::LABEL).size(crate::theme::T_LABEL).color(if on {
+                p.text
+            } else {
+                p.muted
+            }),
             Space::new().width(Length::Fill),
-            text(count).font(theme::LABEL).size(11.5).color(p.dim),
+            text(count).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.dim),
         ];
         let marker = container(Space::new().width(2).height(Length::Fill)).style(move |_| container::Style {
             background: on.then_some(Background::Color(p.signal)),
@@ -1040,18 +1056,20 @@ fn sidebar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
                 )
                 .width(Length::Fill)
             ]
-            .height(34),
+            .height(38),
             kit::rule(p.line)
         ]);
     }
-    col = col.push(container(kit::mono("DEVICES", 11.5, p.dim)).padding(Padding {
+    col = col.push(container(kit::mono("DEVICES", crate::theme::T_LABEL, p.dim)).padding(Padding {
         top: 16.0,
         bottom: 6.0,
         left: 14.0,
         right: 14.0,
     }));
     if s.devices.is_empty() {
-        col = col.push(container(kit::mono("NONE PLUGGED IN", 11.0, p.dim)).padding(Padding::from([6, 14])));
+        col = col.push(
+            container(kit::mono("NONE PLUGGED IN", crate::theme::T_LABEL, p.dim)).padding(Padding::from([6, 14])),
+        );
     }
     for (name, path) in &s.devices {
         let on = s.tab().path == *path;
@@ -1060,16 +1078,15 @@ fn sidebar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
                 container(
                     row![
                         kit::led(p.spark, 6.0),
-                        text(ellipsize(&name.to_uppercase(), 20)).font(theme::LABEL).size(11.5).color(if on {
-                            p.text
-                        } else {
-                            p.muted
-                        })
+                        text(ellipsize(&name.to_uppercase(), 20))
+                            .font(theme::LABEL)
+                            .size(crate::theme::T_LABEL)
+                            .color(if on { p.text } else { p.muted })
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
                 )
-                .padding(Padding::from([9, 14]))
+                .padding(Padding::from([11, 16]))
                 .width(Length::Fill),
                 on.then_some(p.raised),
                 p.raised,
@@ -1102,7 +1119,7 @@ fn sidebar_rail<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
             Some(Msg::Go(path.clone())),
         )
         .width(Length::Fill)
-        .height(38);
+        .height(42);
         col = col.push(kit::tip(b, *name, p));
     }
     for (name, path) in &s.devices {
@@ -1113,7 +1130,7 @@ fn sidebar_rail<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
             Some(Msg::Go(path.clone())),
         )
         .width(Length::Fill)
-        .height(38);
+        .height(42);
         col = col.push(kit::tip(b, name.clone(), p));
     }
     container(scrollable(col)).width(RAIL).height(Length::Fill).into()
@@ -1165,9 +1182,9 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     } else {
         format!("{} MATCHES · FOUND BY NAME OR KIND · ON THIS COMPUTER", vis.len())
     };
-    let mut words = column![kit::mono(status, 11.0, p.muted)].spacing(2);
+    let mut words = column![kit::mono(status, crate::theme::T_LABEL, p.muted)].spacing(2);
     if !s.note.is_empty() {
-        words = words.push(kit::mono(format!("· {}", s.note), 11.0, p.spark));
+        words = words.push(kit::mono(format!("· {}", s.note), crate::theme::T_LABEL, p.spark));
     }
     let mut head = row![container(words).width(Length::Fill)].align_y(Alignment::Center).spacing(8);
     let small = |i: kit::Icon, label: &'static str, m: Option<Msg>| kit::ikey(i, label, Key::Ghost, m, p);
@@ -1186,7 +1203,7 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         head = head.push(small(kit::Icon::Plus, "New folder", Some(Msg::NewFolder)));
     }
 
-    let mut col = column![head].spacing(14);
+    let mut col = column![head].spacing(18);
     match &s.edit {
         Mode_::Rename(_, v) | Mode_::NewFolder(v) => {
             let what = if matches!(s.edit, Mode_::Rename(..)) { "Rename" } else { "New folder" };
@@ -1208,7 +1225,7 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
                     .spacing(12)
                     .align_y(Alignment::Center),
                 )
-                .padding(Padding::from([6, 12]))
+                .padding(Padding::from([8, 14]))
                 .style(move |_| container::Style {
                     border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
                     ..Default::default()
@@ -1230,7 +1247,7 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
                     .spacing(12)
                     .align_y(Alignment::Center),
                 )
-                .padding(Padding::from([6, 12]))
+                .padding(Padding::from([8, 14]))
                 .style(move |_| container::Style {
                     border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
                     ..Default::default()
@@ -1279,11 +1296,10 @@ fn grid<'a>(s: &'a Files, vis: &[&'a Entry], sel: Option<&PathBuf>, p: &'static 
             );
             let t = column![
                 art,
-                text(ellipsize(&e.name, ((tile / 6.6) as usize).max(8))).font(theme::LABEL).size(10.5).color(if on {
-                    p.text
-                } else {
-                    p.muted
-                })
+                text(ellipsize(&e.name, ((tile / 6.6) as usize).max(8)))
+                    .font(theme::LABEL)
+                    .size(crate::theme::T_LABEL)
+                    .color(if on { p.text } else { p.muted })
             ]
             .spacing(6)
             .width(tile + 4.0);
@@ -1295,7 +1311,8 @@ fn grid<'a>(s: &'a Files, vis: &[&'a Entry], sel: Option<&PathBuf>, p: &'static 
 }
 
 fn list_rows<'a>(s: &'a Files, vis: &[&'a Entry], sel: Option<&PathBuf>, p: &'static Palette) -> El<'a, Msg> {
-    let cell = |t: String, w: Length, c: Color| text(t).font(theme::LABEL).size(11.5).color(c).width(w);
+    let cell =
+        |t: String, w: Length, c: Color| text(t).font(theme::LABEL).size(crate::theme::T_LABEL).color(c).width(w);
     let narrow = s.win_w < 760.0;
     let mut head =
         row![cell("NAME".into(), Length::FillPortion(5), p.dim), cell("SIZE".into(), Length::FillPortion(2), p.dim),];
@@ -1323,7 +1340,7 @@ fn list_rows<'a>(s: &'a Files, vis: &[&'a Entry], sel: Option<&PathBuf>, p: &'st
                 fg,
             ));
         }
-        let r = r.padding(Padding::from([9, 12]));
+        let r = r.padding(Padding::from([10, 14]));
         let r = container(r).style(move |_| container::Style {
             background: on.then_some(Background::Color(p.raised)),
             border: Border { color: if on { p.signal } else { Color::TRANSPARENT }, width: 0.0, radius: 0.0.into() },
@@ -1334,7 +1351,7 @@ fn list_rows<'a>(s: &'a Files, vis: &[&'a Entry], sel: Option<&PathBuf>, p: &'st
             ..Default::default()
         });
         col = col.push(column![
-            mouse_area(row![marker, r].height(34))
+            mouse_area(row![marker, r].height(40))
                 .on_press(Msg::Select(e.path.clone()))
                 .on_double_click(Msg::Open(e.path.clone())),
             kit::rule(p.line)
@@ -1371,17 +1388,22 @@ fn details<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     for (k, v) in rows {
         dl = dl.push(column![
             row![
-                container(kit::mono(k, 11.0, p.muted)).width(90),
-                text(ellipsize(&v, 28)).font(theme::LABEL).size(11).color(p.text)
+                container(kit::mono(k, crate::theme::T_LABEL, p.muted)).width(90),
+                text(ellipsize(&v, 28)).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.text)
             ]
-            .padding(Padding::from([9, 14])),
+            .padding(Padding::from([11, 16])),
             kit::rule(p.line)
         ]);
     }
     let act = |label: &'static str, fg: Color, bg: Option<Color>, bold: bool, m: Msg| {
         flat(
-            container(text(label).font(if bold { theme::LABEL_BOLD } else { theme::LABEL }).size(11).color(fg))
-                .center(Length::Fill),
+            container(
+                text(label)
+                    .font(if bold { theme::LABEL_BOLD } else { theme::LABEL })
+                    .size(crate::theme::T_LABEL)
+                    .color(fg),
+            )
+            .center(Length::Fill),
             bg,
             p.raised,
             Some(m),

@@ -1,7 +1,7 @@
 //! The building blocks every screen is made of, drawn the Industrial way: square corners,
 //! hairline borders, small monospace labels, square status lights, keys instead of pills.
 
-use crate::theme::{LABEL, LABEL_BOLD, Palette, UI, UI_BOLD};
+use crate::theme::{self, LABEL, LABEL_BOLD, Palette, UI, UI_BOLD};
 use iced::widget::{Space, button, column, container, mouse_area, row, svg, text, tooltip};
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Subscription, Task, Vector, keyboard,
@@ -18,16 +18,16 @@ fn border(color: Color) -> Border {
 
 /// A small uppercase monospace label: "W.01 — CHROME", "SIGNAL COLOUR".
 pub fn label<'a, M: 'a>(s: impl ToString, p: &'static Palette) -> El<'a, M> {
-    text(s.to_string().to_uppercase()).font(LABEL).size(11).color(p.muted).into()
+    text(s.to_string().to_uppercase()).font(LABEL).size(crate::theme::T_LABEL).color(p.muted).into()
 }
 
 pub fn label_c<'a, M: 'a>(s: impl ToString, c: Color) -> El<'a, M> {
-    text(s.to_string().to_uppercase()).font(LABEL).size(11).color(c).into()
+    text(s.to_string().to_uppercase()).font(LABEL).size(crate::theme::T_LABEL).color(c).into()
 }
 
 /// Body text, and a heading.
 pub fn body<'a, M: 'a>(s: impl ToString, p: &'static Palette) -> El<'a, M> {
-    text(s.to_string()).font(UI).size(14).color(p.text).into()
+    text(s.to_string()).font(UI).size(theme::T_BODY).line_height(theme::LINE).color(p.text).into()
 }
 
 pub fn heading<'a, M: 'a>(s: impl ToString, size: f32, p: &'static Palette) -> El<'a, M> {
@@ -108,13 +108,13 @@ fn key_with_icon<'a, M: Clone + 'a>(
     let font = if kind == Key::Ghost { LABEL } else { LABEL_BOLD };
     let mut face = row![].spacing(8).align_y(Alignment::Center);
     if let Some(i) = i {
-        face = face.push(icon(i, 14.0, fg));
+        face = face.push(icon(i, 15.0, fg));
     }
     if !s.is_empty() {
-        face = face.push(text(s.to_uppercase()).font(font).size(11.5).color(fg));
+        face = face.push(text(s.to_uppercase()).font(font).size(crate::theme::T_LABEL).color(fg));
     }
     button(face)
-        .padding(Padding::from(if s.is_empty() { [9, 10] } else { [9, 16] }))
+        .padding(Padding::from(if s.is_empty() { [10, 11] } else { [10, 18] }))
         .style(move |_, status| {
             let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
             button::Style {
@@ -144,11 +144,11 @@ pub fn segmented<'a, M: Clone + 'a>(
 
 /// A square toggle: a block that slides.
 pub fn toggle<'a, M: Clone + 'a>(on: bool, msg: M, p: &'static Palette) -> El<'a, M> {
-    let knob = container(Space::new().width(16).height(16))
+    let knob = container(Space::new().width(18).height(18))
         .style(move |_| container::Style { background: Some(Background::Color(p.inset)), ..Default::default() });
     let track = container(knob)
-        .width(44)
-        .height(22)
+        .width(48)
+        .height(26)
         .padding(3)
         .align_x(if on { Alignment::End } else { Alignment::Start })
         .style(move |_| container::Style {
@@ -164,7 +164,7 @@ pub fn cells<'a, M: 'a>(count: usize, filled: usize, lit: Color, p: &'static Pal
     for i in 0..count {
         let c = if i < filled { lit } else { p.line };
         r = r.push(
-            container(Space::new().width(Length::Fill).height(14))
+            container(Space::new().width(Length::Fill).height(16))
                 .width(Length::Fill)
                 .style(move |_| container::Style { background: Some(Background::Color(c)), ..Default::default() }),
         );
@@ -358,10 +358,10 @@ pub fn icon<'a, M: 'a>(i: Icon, size: f32, c: Color) -> El<'a, M> {
     svg(i.handle()).width(size).height(size).style(move |_, _| svg::Style { color: Some(c) }).into()
 }
 
-/// A tooltip in the Industrial style: inset ground, hairline, 11 px mono.
+/// A tooltip in the Industrial style: inset ground, hairline, 12 px mono.
 pub fn tip<'a, M: 'a>(content: impl Into<El<'a, M>>, label: impl ToString, p: &'static Palette) -> El<'a, M> {
-    let words = container(text(label.to_string()).font(LABEL).size(11).color(p.text))
-        .padding(Padding::from([4, 8]))
+    let words = container(text(label.to_string()).font(LABEL).size(theme::T_LABEL).color(p.text))
+        .padding(Padding::from([6, 10]))
         .style(move |_| container::Style {
             background: Some(Background::Color(p.inset)),
             border: border(p.line_strong),
@@ -382,8 +382,8 @@ pub fn ikey<'a, M: Clone + 'a>(i: Icon, s: impl ToString, kind: Key, on: Option<
 /// A square icon-only button with a tooltip.
 pub fn icon_button<'a, M: Clone + 'a>(i: Icon, label: impl ToString, on: Option<M>, p: &'static Palette) -> El<'a, M> {
     let b = button(container(icon(i, 16.0, p.text)).center(Length::Fill))
-        .width(34)
-        .height(34)
+        .width(theme::HIT)
+        .height(theme::HIT)
         .padding(0)
         .style(move |_, status| button::Style {
             background: matches!(status, button::Status::Hovered).then_some(Background::Color(p.raised)),
@@ -410,6 +410,8 @@ pub enum Win {
     Drag,
     /// Esc: leave full screen.
     Escape,
+    /// The tiny-window tile was clicked: maximise and focus.
+    Expand,
 }
 
 /// Where the window is: tiled, maximised (fills the work area, bar and dock stay, border shows)
@@ -477,6 +479,11 @@ pub fn win_task<M: Send + 'static>(w: Win) -> Task<M> {
     match w {
         Win::Close => iced::exit(),
         Win::Drag => window::latest().and_then(window::drag),
+        Win::Expand => {
+            WIN_STATE.store(to_u8(WinState::Maximised), Ordering::Relaxed);
+            hypr(&["fullscreenstate", "1", "0"]);
+            Task::none()
+        }
         Win::Minimise => {
             hypr(&["movetoworkspacesilent", "special:minimized"]);
             Task::none()
@@ -530,11 +537,12 @@ pub fn title_strip<'a, M: Clone + 'a>(
     p: &'static Palette,
 ) -> El<'a, M> {
     let (bg, fg) = if focused { (p.signal, p.on_signal) } else { (p.raised, p.text) };
-    let title = text(format!("W.{number:02} — {}", name.to_uppercase())).font(LABEL_BOLD).size(11).color(fg);
+    let title =
+        text(format!("W.{number:02} — {}", name.to_uppercase())).font(LABEL_BOLD).size(theme::T_LABEL).color(fg);
     let wkey = |i: Icon, tip_text: &'static str, w: Win| {
-        let b = button(container(icon(i, 13.0, fg)).center(Length::Fill))
-            .width(30)
-            .height(30)
+        let b = button(container(icon(i, 14.0, fg)).center(Length::Fill))
+            .width(34)
+            .height(34)
             .padding(0)
             .style(move |_, status| button::Style {
                 background: matches!(status, button::Status::Hovered)
@@ -549,8 +557,8 @@ pub fn title_strip<'a, M: Clone + 'a>(
     let drag = mouse_area(
         container(row![Space::new().width(10), title].align_y(Alignment::Center))
             .width(Length::Fill)
-            .height(30)
-            .center_y(30),
+            .height(34)
+            .center_y(34),
     )
     .on_press(on(Win::Drag))
     .on_double_click(on(Win::Toggle));
@@ -566,25 +574,60 @@ pub fn title_strip<'a, M: Clone + 'a>(
             wkey(Icon::Close, "Close", Win::Close),
         ]
         .align_y(Alignment::Center)
-        .height(30),
+        .height(34),
     )
     .style(move |_| container::Style { background: Some(Background::Color(bg)), ..Default::default() })
     .into()
+}
+
+/// Below this the window shows only its tile (see `tiny`).
+pub const TINY_W: f32 = 360.0;
+pub const TINY_H: f32 = 260.0;
+
+pub fn is_tiny(size: iced::Size) -> bool {
+    size.width < TINY_W || size.height < TINY_H
+}
+
+/// The whole window when it is too small to use: the app's glyph, its name and CLICK TO EXPAND.
+/// Clicking it maximises the window.
+pub fn tiny<'a, M: Clone + 'a>(i: Icon, name: &str, on: fn(Win) -> M, p: &'static Palette) -> El<'a, M> {
+    let face = column![
+        container(icon(i, 40.0, p.signal)).padding(14).style(move |_| container::Style {
+            border: border(p.line_strong),
+            background: Some(Background::Color(p.raised)),
+            ..Default::default()
+        }),
+        label_c(name, p.text),
+        label("Click to expand", p),
+    ]
+    .spacing(theme::GAP_S)
+    .align_x(Alignment::Center);
+    let tile = mouse_area(
+        container(face)
+            .center(Length::Fill)
+            .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() }),
+    )
+    .on_press(on(Win::Expand))
+    .interaction(iced::mouse::Interaction::Pointer);
+    container(tile).width(Length::Fill).height(Length::Fill).into()
 }
 
 /// Rows of a definition list: LABEL | value, hairlines between. Narrow: label above value.
 pub fn spec_row<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
     if stacked() {
         return column![
-            column![label(k, p), v.into()].spacing(10).padding(Padding::from([14, 16])).width(Length::Fill),
+            column![label(k, p), v.into()]
+                .spacing(theme::GAP_S)
+                .padding(Padding::from([theme::ROW_V, 18.0]))
+                .width(Length::Fill),
             rule(p.line),
         ]
         .into();
     }
     column![
         row![
-            container(label(k, p)).width(220).padding(Padding::from([20, 32])),
-            container(v).width(Length::Fill).padding(Padding::from([14, 0]))
+            container(label(k, p)).width(220).padding(Padding::from([22, 32])),
+            container(v).width(Length::Fill).padding(Padding::from([theme::ROW_V, 0.0]))
         ]
         .align_y(Alignment::Center),
         rule(p.line),

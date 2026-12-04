@@ -12,6 +12,30 @@ pub const UI_BOLD: Font = Font { weight: font::Weight::Semibold, ..UI };
 pub const LABEL: Font = Font::with_name("JetBrains Mono");
 pub const LABEL_BOLD: Font = Font { weight: font::Weight::Bold, ..LABEL };
 
+// --- type scale (px) ---
+/// Mono labels (uppercase; no letter-spacing in iced, so the size does the work).
+pub const T_LABEL: f32 = 12.0;
+/// Secondary text.
+pub const T_SMALL: f32 = 13.5;
+/// Body text (line height 1.45).
+pub const T_BODY: f32 = 15.0;
+pub const T_H3: f32 = 18.0;
+pub const T_H2: f32 = 22.0;
+pub const T_H1: f32 = 28.0;
+/// Line height for body copy.
+pub const LINE: f32 = 1.45;
+
+// --- spacing scale (px) ---
+pub const GAP_S: f32 = 10.0;
+pub const GAP_M: f32 = 14.0;
+pub const GAP_L: f32 = 20.0;
+/// Vertical padding of a list row.
+pub const ROW_V: f32 = 15.0;
+/// Padding inside a panel.
+pub const PANEL: f32 = 22.0;
+/// Smallest hit target.
+pub const HIT: f32 = 36.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {

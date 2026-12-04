@@ -1202,7 +1202,7 @@ fn big_key<'a>(s: &str, kind: Key, on: Option<Msg>, p: &'static Palette) -> El<'
         Key::Signal => (p.signal, p.on_signal, p.signal),
         Key::Ghost => (Color::TRANSPARENT, p.text, p.line_strong),
     };
-    button(text(s.to_uppercase()).font(LABEL_BOLD).size(13).color(fg))
+    button(text(s.to_uppercase()).font(LABEL_BOLD).size(crate::theme::T_SMALL).color(fg))
         .padding(Padding::from([16, 28]))
         .style(move |_, st| {
             let hover = matches!(st, button::Status::Hovered | button::Status::Pressed);
@@ -1250,7 +1250,7 @@ fn welcome<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     if !w.uefi {
         readout = readout.push(
             text("This computer started in legacy (BIOS) mode. Tripppin needs UEFI to start from its disk. Restart, open the boot menu (often F12, F10 or Esc), pick the UEFI entry for this USB stick, then come back.")
-                .size(13)
+                .size(crate::theme::T_SMALL)
                 .color(p.signal),
         );
     }
@@ -1308,7 +1308,7 @@ fn rail<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
                 bar,
                 container(
                     row![
-                        text(format!("{n:02}")).font(LABEL).size(11.5).color(p.dim).width(30),
+                        text(format!("{n:02}")).font(LABEL).size(crate::theme::T_LABEL).color(p.dim).width(30),
                         text(name.to_uppercase()).font(LABEL).size(12).color(c).width(Length::Fill),
                         mark,
                     ]
@@ -1341,7 +1341,8 @@ fn stepped<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     let (title, sub) = titles(w.step);
     let head = row![
         text(format!("{:02}", w.step.number().unwrap_or(0))).font(LABEL).size(12).color(p.dim),
-        column![text(title).font(UI_BOLD).size(32).color(p.text), text(sub).size(14).color(p.muted)].spacing(4),
+        column![text(title).font(UI_BOLD).size(32).color(p.text), text(sub).size(crate::theme::T_BODY).color(p.muted)]
+            .spacing(4),
     ]
     .spacing(16)
     .align_y(Alignment::End)
@@ -1407,7 +1408,7 @@ fn disk_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
     if !w.uefi {
         col = col.push(
             text("This computer started in legacy (BIOS) mode. Tripppin needs UEFI to start from its disk. Restart, open the boot menu (often F12, F10 or Esc), pick the UEFI entry for this USB stick, then come back.")
-                .size(14)
+                .size(crate::theme::T_BODY)
                 .color(p.signal),
         );
     }
@@ -1582,7 +1583,7 @@ fn region_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
         for (i, name) in items {
             let on = i == sel;
             c = c.push(
-                button(text(name).size(14).color(if on { p.on_signal } else { p.text }))
+                button(text(name).size(crate::theme::T_BODY).color(if on { p.on_signal } else { p.text }))
                     .width(Length::Fill)
                     .height(ROW_H)
                     .padding(Padding::from([8, 12]))
@@ -1709,10 +1710,10 @@ fn install_page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
         };
         steps = steps.push(column![
             row![
-                text(format!("{:02}", i + 1)).font(LABEL).size(11.5).color(p.dim).width(30),
+                text(format!("{:02}", i + 1)).font(LABEL).size(crate::theme::T_LABEL).color(p.dim).width(30),
                 mark,
                 text(name.to_uppercase()).font(LABEL).size(12).color(c).width(220),
-                text(*what).size(13).color(p.muted),
+                text(*what).size(crate::theme::T_SMALL).color(p.muted),
             ]
             .spacing(14)
             .align_y(Alignment::Center)
@@ -1743,8 +1744,13 @@ fn install_page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     ]
     .spacing(18);
     if a.log_open {
-        let lines =
-            r.log.iter().rev().take(200).rev().fold(column![], |c, l| c.push(kit::mono(l.clone(), 11.5, p.muted)));
+        let lines = r
+            .log
+            .iter()
+            .rev()
+            .take(200)
+            .rev()
+            .fold(column![], |c, l| c.push(kit::mono(l.clone(), crate::theme::T_LABEL, p.muted)));
         col = col.push(container(scrollable(lines.padding(12)).anchor_bottom().height(200).width(Length::Fill)).style(
             move |_| container::Style {
                 background: Some(Background::Color(p.inset)),

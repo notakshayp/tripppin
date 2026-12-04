@@ -10,7 +10,7 @@
 use crate::kit::{self, El, Key};
 use crate::spring::Spring;
 use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI};
-use iced::widget::{Space, button, canvas, container, responsive, stack, svg, text};
+use iced::widget::{Space, button, canvas, container, responsive, stack, svg, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Point, Rectangle, Size, Subscription, Task};
 use iced::{event, keyboard, mouse};
 use std::time::{Duration, Instant};
@@ -19,6 +19,12 @@ use trip::timex::{Clock, Local, MONTHS, WEEKDAYS};
 /// The mock's sheet.
 const W: f32 = 1440.0;
 const H: f32 = 900.0;
+
+const FIELD: &str = "lock-password";
+
+fn field_id() -> iced::widget::Id {
+    iced::widget::Id::new(FIELD)
+}
 
 pub fn run() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
@@ -70,6 +76,10 @@ struct Lock {
     shake: Spring,
     swings: Vec<f32>,
     readout: Readout,
+    /// Caps lock looks to be on (guessed from the letters typed).
+    caps: bool,
+    /// Short name of the active keyboard layout, e.g. "US".
+    layout: String,
 }
 
 /// The four rows under the clock.
@@ -106,6 +116,10 @@ enum Msg {
     Frame(Instant),
     Key(keyboard::Event),
     Submit,
+    /// The password field's text.
+    Pw(String),
+    /// A click anywhere: put the cursor in the password field.
+    Focus,
     Checked(bool),
     Run(&'static str),
     Shot(iced::window::Screenshot),
@@ -126,8 +140,10 @@ impl Lock {
             shake: Spring::new(0.0),
             swings: Vec::new(),
             readout: readout(),
+            caps: false,
+            layout: layout_name(),
         };
-        (lock, crate::shot::take(Msg::Shot))
+        (lock, Task::batch([iced::widget::operation::focus(field_id()), crate::shot::take(Msg::Shot)]))
     }
 }
 
@@ -146,29 +162,26 @@ fn update(s: &mut Lock, m: Msg) -> Task<Msg> {
                 s.shake.to(next);
             }
         }
-        Msg::Key(keyboard::Event::KeyPressed { key, text, .. }) if s.phase != Phase::Checking => {
-            use keyboard::key::Named;
-            match key.as_ref() {
-                keyboard::Key::Named(Named::Enter) => return update(s, Msg::Submit),
-                keyboard::Key::Named(Named::Backspace) => {
-                    s.password.pop();
-                    s.phase = Phase::Typing;
-                }
-                keyboard::Key::Named(Named::Escape) => {
-                    s.password.clear();
-                    s.phase = Phase::Typing;
-                }
-                _ => {
-                    if let Some(t) = text {
-                        let t: String = t.chars().filter(|c| !c.is_control()).collect();
-                        if !t.is_empty() {
-                            s.password.push_str(&t);
-                            s.phase = Phase::Typing;
-                        }
-                    }
-                }
+        Msg::Key(keyboard::Event::KeyPressed { key, text, modifiers, .. }) => {
+            // Caps lock: a capital letter without Shift, or a small one with it.
+            if let Some(c) = text.as_deref().and_then(|t| t.chars().next()).filter(|c| c.is_alphabetic()) {
+                s.caps = c.is_uppercase() != modifiers.shift();
+            }
+            if s.phase == Phase::Checking {
+                return Task::none();
+            }
+            if matches!(key.as_ref(), keyboard::Key::Named(keyboard::key::Named::Escape)) {
+                s.password.clear();
+                s.phase = Phase::Typing;
             }
         }
+        Msg::Pw(v) => {
+            if s.phase != Phase::Checking {
+                s.password = v;
+                s.phase = Phase::Typing;
+            }
+        }
+        Msg::Focus => return iced::widget::operation::focus(field_id()),
         Msg::Key(_) => {}
         Msg::Submit => {
             if s.password.is_empty() || s.phase == Phase::Checking {
@@ -227,11 +240,30 @@ fn check(_user: &str, password: &str) -> bool {
     password == "tripppin"
 }
 
+/// The active keyboard layout as a short code ("US"), from Hyprland; "--" when unknown.
+fn layout_name() -> String {
+    let out = std::process::Command::new("hyprctl").args(["devices", "-j"]).output().ok();
+    let json = out.and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok());
+    let name = json
+        .as_ref()
+        .and_then(|v| v["keyboards"].as_array())
+        .and_then(|k| k.iter().find(|k| k["main"].as_bool() == Some(true)).or_else(|| k.first()))
+        .and_then(|k| k["active_keymap"].as_str().map(str::to_string));
+    match name {
+        Some(n) => match (n.find('('), n.find(')')) {
+            (Some(a), Some(b)) if b > a + 1 => n[a + 1..b].to_uppercase(),
+            _ => n.chars().take(2).collect::<String>().to_uppercase(),
+        },
+        None => "--".into(),
+    }
+}
+
 fn subscription(s: &Lock) -> Subscription<Msg> {
     let mut subs = vec![
         iced::time::every(Duration::from_secs(2)).map(|_| Msg::Tick),
         event::listen_with(|e, _, _| match e {
             iced::Event::Keyboard(k) => Some(Msg::Key(k)),
+            iced::Event::Mouse(mouse::Event::ButtonPressed(_)) => Some(Msg::Focus),
             _ => None,
         }),
     ];
@@ -373,13 +405,24 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
     .width(520.0 * k);
 
     // The password field: dots, and the orange arrow key.
-    let dots: String = "•".repeat(s.password.chars().count());
-    let shown: El<'a, Msg> = if s.password.is_empty() {
-        text("PASSWORD").font(LABEL).size(14.0 * k).color(p.dim).into()
-    } else {
-        text(dots).font(LABEL).size(14.0 * k).color(p.text).into()
-    };
-    let arrow = button(container(text("→").font(LABEL_BOLD).size(18.0 * k).color(p.on_signal)).center(Length::Fill))
+    let input = text_input("PASSWORD", &s.password)
+        .id(field_id())
+        .secure(true)
+        .on_input(Msg::Pw)
+        .on_submit(Msg::Submit)
+        .font(LABEL)
+        .size(15.0 * k)
+        .padding(0)
+        .style(move |_, _| text_input::Style {
+            background: Background::Color(Color::TRANSPARENT),
+            border: Border::default(),
+            icon: p.muted,
+            placeholder: p.dim,
+            value: p.text,
+            selection: Color { a: 0.35, ..p.signal },
+        });
+    let shown: El<'a, Msg> = input.into();
+    let arrow = button(container(kit::icon(kit::Icon::Forward, 22.0 * k, p.on_signal)).center(Length::Fill))
         .width(52.0 * k)
         .height(Length::Fill)
         .padding(0)
@@ -406,10 +449,14 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
         ..Default::default()
     });
     let hint = match s.phase {
-        Phase::Wrong => text("WRONG PASSWORD").font(LABEL_BOLD).size(11.0 * k).color(p.signal),
-        Phase::Checking => text("CHECKING…").font(LABEL).size(11.0 * k).color(p.muted),
+        Phase::Wrong => text("WRONG PASSWORD").font(LABEL_BOLD).size(12.0 * k).color(p.signal),
+        Phase::Checking => text("CHECKING…").font(LABEL).size(12.0 * k).color(p.muted),
         Phase::Typing => {
-            text("OR FINGERPRINT · OR SAY \"UNLOCK\" (VOICE MATCH OFF)").font(LABEL).size(11.0 * k).color(p.dim)
+            if s.caps {
+                text("CAPS LOCK IS ON").font(LABEL_BOLD).size(12.0 * k).color(p.signal)
+            } else {
+                text("OR FINGERPRINT · OR SAY \"UNLOCK\" (VOICE MATCH OFF)").font(LABEL).size(12.0 * k).color(p.dim)
+            }
         }
     };
     // The field shakes; the label and hint stay put.
@@ -424,14 +471,19 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
     stack![
         backdrop,
         at(80.0, 70.0, logo.into()),
-        at(60.0, 28.0, small("FIG. 01 — POWER, WITH INTELLIGENCE INSIDE", 10.5, p.muted)),
-        at(60.0, 842.0, small("R60 · STROKE 22 · GAP 44° · SPARK 4PT", 10.5, p.muted)),
+        at(60.0, 28.0, small("FIG. 01 — POWER, WITH INTELLIGENCE INSIDE", 11.5, p.muted)),
+        at(60.0, 842.0, small("R60 · STROKE 22 · GAP 44° · SPARK 4PT", 11.5, p.muted)),
         at(800.0, 120.0, small(&date, 12.0, p.muted)),
         at(800.0, 142.0, clock.into()),
         at(800.0, 380.0, readout.into()),
-        at(800.0, 610.0, small(&format!("USER 01 / {}", s.user.to_uppercase()), 11.0, p.dim)),
+        at(800.0, 610.0, small(&format!("USER 01 / {}", s.user.to_uppercase()), 12.0, p.dim)),
         at(800.0 + shake, 634.0, field.into()),
         at(800.0, 696.0, hint.into()),
+        at(
+            800.0 + 520.0 - 70.0,
+            610.0,
+            container(small(&format!("KB {}", s.layout), 12.0, p.muted)).width(70.0 * k).align_x(Alignment::End).into()
+        ),
         at(800.0, 826.0, keys.into()),
     ]
     .into()
@@ -448,17 +500,8 @@ mod tests {
     #[test]
     fn typing_builds_the_password_and_a_wrong_one_shakes() {
         let (mut s, _) = Lock::new();
-        let press = |c: &str| keyboard::Event::KeyPressed {
-            key: keyboard::Key::Character(c.into()),
-            modified_key: keyboard::Key::Character(c.into()),
-            physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
-            location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::default(),
-            text: Some(c.into()),
-            repeat: false,
-        };
-        let _ = update(&mut s, Msg::Key(press("a")));
-        let _ = update(&mut s, Msg::Key(press("b")));
+        let _ = update(&mut s, Msg::Pw("a".into()));
+        let _ = update(&mut s, Msg::Pw("ab".into()));
         assert_eq!(s.password, "ab");
         let _ = update(&mut s, Msg::Checked(false));
         assert!(s.phase == Phase::Wrong && s.password.is_empty());

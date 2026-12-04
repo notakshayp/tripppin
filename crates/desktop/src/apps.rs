@@ -999,16 +999,24 @@ struct Layout {
 }
 
 fn layout(w: f32) -> Layout {
-    let cols = if w >= 1000.0 { 2 } else { 1 };
+    let cols = if w >= 1100.0 { 2 } else { 1 };
     let col_w = w / cols as f32;
     let meta = col_w >= 620.0;
     let compact = col_w < 480.0;
     let action = if compact { 56.0 } else { 136.0 };
     let avail = col_w - 75.0 - 32.0 - action - if meta { 170.0 } else { 0.0 };
-    Layout { cols, meta, compact, chars: (avail / 6.8).max(8.0) as usize }
+    Layout { cols, meta, compact, chars: (avail / 7.4).max(8.0) as usize }
 }
 
 fn view(s: &Apps) -> El<'_, Msg> {
+    let p = s.mode.palette();
+    iced::widget::responsive(move |size| {
+        if kit::is_tiny(size) { kit::tiny(kit::Icon::Apps, "Apps", Msg::Win, p) } else { full_view(s) }
+    })
+    .into()
+}
+
+fn full_view(s: &Apps) -> El<'_, Msg> {
     let p = s.mode.palette();
     let body = iced::widget::responsive(move |size| {
         let lay = layout(size.width);
@@ -1035,7 +1043,7 @@ fn view(s: &Apps) -> El<'_, Msg> {
                 if lay.cols == 2 && group.len() == 1 {
                     r = r.push(kit::vrule(p.line)).push(Space::new().width(Length::Fill));
                 }
-                col = col.push(r.height(84));
+                col = col.push(r.height(96));
                 col = col.push(kit::rule(p.line));
             }
             scrollable(col).width(Length::Fill).height(Length::Fill).into()
@@ -1084,9 +1092,13 @@ fn tabs<'a>(s: &'a Apps, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
         };
         row![
             button(
-                container(text(name.to_uppercase()).font(if on { theme::LABEL_BOLD } else { theme::LABEL }).size(11.5))
-                    .height(Length::Fill)
-                    .align_y(Alignment::Center)
+                container(
+                    text(name.to_uppercase())
+                        .font(if on { theme::LABEL_BOLD } else { theme::LABEL })
+                        .size(crate::theme::T_LABEL)
+                )
+                .height(Length::Fill)
+                .align_y(Alignment::Center)
             )
             .padding(Padding::from([0, if narrow { 10 } else { 18 }]))
             .height(Length::Fill)
@@ -1111,7 +1123,7 @@ fn tabs<'a>(s: &'a Apps, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
             .id(FIND)
             .on_input(Msg::Find)
             .font(theme::LABEL)
-            .size(11.5)
+            .size(crate::theme::T_LABEL)
             .padding(0)
             .style(move |_, _| text_input::Style {
                 background: Background::Color(Color::TRANSPARENT),
@@ -1136,13 +1148,13 @@ fn tabs<'a>(s: &'a Apps, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
         for e in extra {
             r = r.push(e);
         }
-        r.height(44)
+        r.height(46)
     };
     if narrow {
         column![
             tab_row(vec![]),
             kit::rule(p.line_strong),
-            container(find.width(Length::Fill)).height(36).width(Length::Fill)
+            container(find.width(Length::Fill)).height(40).width(Length::Fill)
         ]
         .into()
     } else {
@@ -1157,14 +1169,15 @@ fn footer<'a>(s: &'a Apps, p: &'static Palette) -> El<'a, Msg> {
     } else {
         s.status.to_uppercase()
     };
-    let mut r = row![container(text(note).font(theme::LABEL).size(11).color(p.muted)).width(Length::Fill)]
-        .spacing(12)
-        .align_y(Alignment::Center);
+    let mut r =
+        row![container(text(note).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.muted)).width(Length::Fill)]
+            .spacing(12)
+            .align_y(Alignment::Center);
     if s.tab == Tab::Updates && !s.lists.updates.is_empty() {
         let busy = s.lists.updates.iter().any(|u| s.jobs.contains_key(&u.id()));
         r = r.push(kit::ikey(kit::Icon::Update, "Update all", Key::Signal, (!busy).then_some(Msg::UpdateAll), p));
     }
-    column![kit::rule(p.line_strong), container(r).padding(Padding::from([12, 16]))].into()
+    column![kit::rule(p.line_strong), container(r).padding(Padding::from([14, 20]))].into()
 }
 
 fn icon_tile<'a>(r: &Row, p: &'static Palette) -> El<'a, Msg> {
@@ -1201,12 +1214,12 @@ fn icon_tile<'a>(r: &Row, p: &'static Palette) -> El<'a, Msg> {
 fn remove_button<'a>(s: &Apps, id: &RowId, p: &'static Palette) -> El<'a, Msg> {
     let sure = s.confirm.as_ref() == Some(id);
     let msg = if sure { Msg::Act(id.clone(), Action::Remove) } else { Msg::Confirm(id.clone()) };
-    button(text(if sure { "SURE?" } else { "REMOVE" }).font(theme::LABEL).size(9.5).color(if sure {
+    button(text(if sure { "SURE?" } else { "REMOVE" }).font(theme::LABEL).size(crate::theme::T_LABEL).color(if sure {
         p.signal
     } else {
         p.dim
     }))
-    .padding(0)
+    .padding(Padding::from([8, 0]))
     .style(|_, _| button::Style::default())
     .on_press(msg)
     .into()
@@ -1218,11 +1231,15 @@ fn cell<'a>(s: &'a Apps, r: &'a Row, lay: Layout, p: &'static Palette) -> El<'a,
         Some(e) => (kit::ellipsize(e, lay.chars), p.signal),
         None => (kit::ellipsize(&r.desc, lay.chars), p.muted),
     };
-    let line: El<'a, Msg> =
-        text(shown_line.0).font(theme::LABEL).size(11).color(shown_line.1).wrapping(text::Wrapping::None).into();
+    let line: El<'a, Msg> = text(shown_line.0)
+        .font(theme::LABEL)
+        .size(crate::theme::T_LABEL)
+        .color(shown_line.1)
+        .wrapping(text::Wrapping::None)
+        .into();
     let name = text(kit::ellipsize(&r.name, (lay.chars * 6 / 5).max(8)))
         .font(UI_BOLD)
-        .size(16)
+        .size(crate::theme::T_H3)
         .color(p.text)
         .wrapping(text::Wrapping::None);
     let removable = s.tab == Tab::Installed && !s.jobs.contains_key(&id);
@@ -1235,12 +1252,14 @@ fn cell<'a>(s: &'a Apps, r: &'a Row, lay: Layout, p: &'static Palette) -> El<'a,
     ];
     if lay.meta {
         let source = column![
-            text(r.source.word().to_uppercase()).font(theme::LABEL).size(10.5).color(p.muted),
-            text(r.source.note().to_uppercase()).font(theme::LABEL).size(9).color(p.dim),
+            text(r.source.word().to_uppercase()).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.muted),
+            text(r.source.note().to_uppercase()).font(theme::LABEL).size(11).color(p.dim),
         ]
         .spacing(2)
         .width(90);
-        let mut size = column![text(r.size.clone()).font(theme::LABEL).size(10.5).color(p.muted)].spacing(6).width(80);
+        let mut size = column![text(r.size.clone()).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.muted)]
+            .spacing(6)
+            .width(80);
         if removable {
             size = size.push(remove_button(s, &id, p));
         }
@@ -1309,7 +1328,7 @@ fn progress_key<'a>(job: &Job, tick: u32, p: &'static Palette) -> El<'a, Msg> {
             bar(30, 70 - offset, offset)
         }
     };
-    let text_el = container(text(label).font(theme::LABEL_BOLD).size(10.5).color(p.text))
+    let text_el = container(text(label).font(theme::LABEL_BOLD).size(crate::theme::T_LABEL).color(p.text))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Center)

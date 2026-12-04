@@ -268,7 +268,7 @@ fn local_table<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             };
             let fit = row![
                 kit::led(if m.fits { p.spark } else { p.signal }, 8.0),
-                kit::mono(if m.fits { "FITS" } else { "TOO BIG" }, 11.0, p.muted)
+                kit::mono(if m.fits { "FITS" } else { "TOO BIG" }, crate::theme::T_LABEL, p.muted)
             ]
             .spacing(6)
             .align_y(Alignment::Center);
@@ -369,8 +369,11 @@ fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         let mut detail = column![].spacing(10);
         if !pr.keys.is_empty() {
             detail = detail.push(
-                row![ui::muted("get a key", p), text(pr.keys).font(crate::theme::LABEL).size(11.5).color(p.text)]
-                    .spacing(14),
+                row![
+                    ui::muted("get a key", p),
+                    text(pr.keys).font(crate::theme::LABEL).size(crate::theme::T_LABEL).color(p.text)
+                ]
+                .spacing(14),
             );
         }
         if pr.url.is_empty() {
