@@ -124,6 +124,15 @@ pub struct Endpoint {
     pub url: String,
     pub model: String,
     pub key: String,
+    /// The model's context in tokens; 0 when unknown (the provider's usual one is assumed).
+    pub context: usize,
+}
+
+impl Endpoint {
+    /// The context to budget for: the chosen model's, else what the provider usually has.
+    pub fn tokens(&self) -> usize {
+        if self.context > 0 { self.context } else { crate::providers::fallback_context(&self.url) }
+    }
 }
 
 fn endpoint_file() -> PathBuf {
@@ -143,6 +152,7 @@ pub fn parse_endpoint(text: &str) -> Option<Endpoint> {
             "url" => e.url = v.trim_end_matches('/').to_string(),
             "model" => e.model = v,
             "key" => e.key = v,
+            "context" => e.context = v.parse().unwrap_or(0),
             _ => {}
         }
     }
@@ -167,8 +177,8 @@ pub fn set_endpoint(e: Option<&Endpoint>) -> Result<()> {
         fs::create_dir_all(dir)?;
     }
     let text = format!(
-        "# Where the AI runs. Written by tripppin settings.\nurl={}\nmodel={}\nkey={}\n",
-        e.url, e.model, e.key
+        "# Where the AI runs. Written by tripppin settings.\nurl={}\nmodel={}\nkey={}\ncontext={}\n",
+        e.url, e.model, e.key, e.context
     );
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -179,10 +189,51 @@ pub fn set_endpoint(e: Option<&Endpoint>) -> Result<()> {
     Ok(())
 }
 
+fn status_file() -> PathBuf {
+    crate::paths::cache_dir().join("ai-status")
+}
+
+/// Remembers whether the cloud model last worked (`None`) or failed (with why), for the LED in
+/// Settings and Ask. Written only when it changes.
+pub fn record_status(e: &Endpoint, failure: Option<&str>) {
+    let why: String = failure.map(|f| f.lines().next().unwrap_or("").chars().take(160).collect()).unwrap_or_default();
+    let word = if failure.is_some() { "fail" } else { "ok" };
+    let line = format!("{word}\t{}\t{}\t{why}", e.url, e.model);
+    let file = status_file();
+    if fs::read_to_string(&file).is_ok_and(|t| t == line) {
+        return;
+    }
+    if let Some(d) = file.parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    let _ = fs::write(file, line);
+}
+
+/// How the last request to this model went: `Some(None)` it worked, `Some(Some(why))` it
+/// failed, `None` nothing is known (never asked, or a different model since).
+pub fn last_status(e: &Endpoint) -> Option<Option<String>> {
+    parse_status(&fs::read_to_string(status_file()).ok()?, e)
+}
+
+fn parse_status(text: &str, e: &Endpoint) -> Option<Option<String>> {
+    let mut f = text.split('\t');
+    let (word, url, model, why) = (f.next()?, f.next()?, f.next()?, f.next().unwrap_or(""));
+    if url != e.url || model != e.model {
+        return None;
+    }
+    Some((word == "fail").then(|| why.to_string()))
+}
+
 /// Asks the other server for one word, to check the address, model and key work. Newer OpenAI
 /// models want `max_completion_tokens` where everyone else wants `max_tokens`; if the server
 /// says so, it is asked again the other way.
 pub fn test_endpoint(e: &Endpoint) -> Result<()> {
+    let r = test_request(e);
+    record_status(e, r.as_ref().err().map(|err| format!("{err:#}")).as_deref());
+    r
+}
+
+fn test_request(e: &Endpoint) -> Result<()> {
     let mut limit = "max_tokens";
     loop {
         let body = serde_json::json!({
@@ -589,11 +640,15 @@ pub struct ServerInfo {
     pub context: usize,
 }
 
-/// Asks the local server how it is. Another server (a cloud key) is assumed ready, with a
-/// 32k-token budget: longer prompts cost more and help little.
+/// Another server (a cloud key) is assumed ready, with the chosen model's own context.
+pub fn remote_info(e: &Endpoint) -> ServerInfo {
+    ServerInfo { loading: false, context: e.tokens() }
+}
+
+/// Asks the local server how it is.
 pub fn server_info() -> ServerInfo {
-    if endpoint().is_some() {
-        return ServerInfo { loading: false, context: 32768 };
+    if let Some(e) = endpoint() {
+        return remote_info(&e);
     }
     let url = format!("http://127.0.0.1:{PORT}/props");
     let resp = http()
@@ -736,6 +791,24 @@ pub const REPLY_TOKENS: usize = MAX_REPLY_TOKENS as usize;
 /// text arrives. With `tools`, the model may answer with tool calls instead, which come back in
 /// `Reply::calls`. Stops early when `cancel` is set.
 pub fn stream(
+    messages: &[Message],
+    tools: Option<&serde_json::Value>,
+    cancel: &AtomicBool,
+    on_event: impl FnMut(Event),
+) -> Result<Reply> {
+    let r = stream_inner(messages, tools, cancel, on_event);
+    // Settings and Ask show whether the cloud in use last answered.
+    if let Some(e) = endpoint() {
+        match &r {
+            Ok(reply) if !reply.cancelled => record_status(&e, None),
+            Err(err) => record_status(&e, Some(&format!("{err:#}"))),
+            _ => {}
+        }
+    }
+    r
+}
+
+fn stream_inner(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
     cancel: &AtomicBool,
@@ -963,9 +1036,32 @@ mod tests {
     }
 
     #[test]
+    fn remembers_how_the_last_request_went() {
+        let e = Endpoint { url: "https://x/v1".into(), model: "m".into(), ..Default::default() };
+        assert_eq!(parse_status("ok\thttps://x/v1\tm\t", &e), Some(None));
+        assert_eq!(parse_status("fail\thttps://x/v1\tm\tno credit", &e), Some(Some("no credit".into())));
+        assert_eq!(parse_status("ok\thttps://x/v1\tother\t", &e), None);
+    }
+
+    #[test]
+    fn a_cloud_model_brings_its_own_context() {
+        let mut e = Endpoint { url: "https://openrouter.ai/api/v1".into(), model: "a/b".into(), ..Default::default() };
+        assert_eq!(remote_info(&e).context, 131_072, "the provider's usual one when unknown");
+        e.context = 200_000;
+        assert_eq!(remote_info(&e).context, 200_000);
+        e.url = "http://10.0.0.2:8080/v1".into();
+        e.context = 0;
+        assert_eq!(remote_info(&e).context, 32_768);
+        assert_eq!(parse_endpoint("url=https://x/v1\nmodel=m\ncontext=200000\n").unwrap().context, 200_000);
+    }
+
+    #[test]
     fn reads_an_endpoint() {
         let e = parse_endpoint("# x\nurl=https://api.example.com/v1/\nmodel=big\nkey=sk-1\n").unwrap();
-        assert_eq!(e, Endpoint { url: "https://api.example.com/v1".into(), model: "big".into(), key: "sk-1".into() });
+        assert_eq!(
+            e,
+            Endpoint { url: "https://api.example.com/v1".into(), model: "big".into(), key: "sk-1".into(), context: 0 }
+        );
         assert!(parse_endpoint("model=big").is_none());
     }
 

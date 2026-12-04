@@ -8,6 +8,7 @@ mod installer;
 #[allow(dead_code)]
 mod kit;
 mod lock;
+mod picker;
 mod settings;
 mod shell;
 mod shot;

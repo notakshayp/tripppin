@@ -1,17 +1,37 @@
-//! 08 AI and models: the model in use, local models (download, use, delete), a cloud provider
-//! (key, test, use) and web search.
+//! 08 AI and models: what answers now (with a light for whether it works), then two tabs: LOCAL
+//! models (download, use, delete) and CLOUD providers (key, test, use, and a searchable list of
+//! the provider's models), then web search.
 
 use super::ui::{self, Dl, work};
 use crate::kit::{self, El, Icon, Key};
+use crate::picker;
 use crate::theme::Palette;
 use iced::widget::{column, row, text};
 use iced::{Alignment, Length, Task};
 use trip::models::{self, LocalModel};
-use trip::providers::{self, PROVIDERS, Provider};
+use trip::providers::{self, PROVIDERS, Provider, RemoteModel};
 use trip::{model, web};
 
 const SEARCH: [(&str, &str); 4] =
     [("", "DuckDuckGo"), ("brave", "Brave"), ("searxng", "SearXNG"), ("tavily", "Tavily")];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Tab {
+    #[default]
+    Local,
+    Cloud,
+}
+
+/// The cloud model answering now (never carries the key).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InUse {
+    pub url: String,
+    pub provider: String,
+    pub model: String,
+    pub context: usize,
+    /// How the last test or answer went: `None` unknown, `Some(None)` worked, `Some(Some(why))` failed.
+    pub status: Option<Option<String>>,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Data {
@@ -19,6 +39,7 @@ pub struct Data {
     pub models: Vec<LocalModel>,
     pub error: Option<String>,
     pub connected: Vec<String>,
+    pub in_use: Option<InUse>,
 }
 
 #[derive(Default)]
@@ -28,6 +49,9 @@ pub struct State {
     dl: Option<Dl>,
     busy: bool,
     msg: String,
+    tab: Tab,
+    /// The person (or the saved choice) has settled the tab; the first load must not override it.
+    tab_set: bool,
     // cloud
     pick: Option<usize>,
     key: String,
@@ -38,6 +62,10 @@ pub struct State {
     search: web::SearchConfig,
     /// Key fields show their text (secure when false).
     reveal: bool,
+    /// The picked provider's models, and the search over them.
+    models: Vec<RemoteModel>,
+    listing: bool,
+    query: String,
 }
 
 /// Which field a paste goes to.
@@ -57,11 +85,19 @@ pub enum Msg {
     Delete(String),
     Finished(Result<(), String>),
     Done(String),
+    Tab(usize),
     Provider(usize),
     Key(String),
     Url(String),
     Test,
-    Tested(Result<String, String>),
+    Tested(Result<(String, Vec<RemoteModel>), String>),
+    Listed(String, Result<Vec<RemoteModel>, String>),
+    Refresh,
+    Query(String),
+    /// Makes this model of the picked provider the one in use.
+    UseModel(String),
+    /// Turns a connected provider's saved key on (its last model).
+    UseSaved,
     UseCloud,
     UseLocal,
     Search(usize),
@@ -79,15 +115,42 @@ impl State {
     }
 }
 
+fn tab_file() -> std::path::PathBuf {
+    trip::paths::config_dir().join("ai-tab")
+}
+
+fn remembered_tab() -> Option<Tab> {
+    match std::fs::read_to_string(tab_file()).ok()?.trim() {
+        "local" => Some(Tab::Local),
+        "cloud" => Some(Tab::Cloud),
+        _ => None,
+    }
+}
+
+fn remember_tab(t: Tab) {
+    let file = tab_file();
+    if let Some(d) = file.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(file, if t == Tab::Cloud { "cloud" } else { "local" });
+}
+
 fn load() -> Data {
     let (models, error) = match models::list() {
         Ok(m) => (m, None),
         Err(e) => (Vec::new(), Some(ui::one_line(&format!("{e:#}")))),
     };
-    let current = model::endpoint().map(|e| e.url);
-    let connected = providers::saved().into_iter().map(|s| s.url).chain(current).collect();
+    let endpoint = model::endpoint();
+    let in_use = endpoint.as_ref().map(|e| InUse {
+        url: e.url.clone(),
+        provider: providers::for_url(&e.url).name.split(" (").next().unwrap_or("").to_string(),
+        model: e.model.clone(),
+        context: e.tokens(),
+        status: model::last_status(e),
+    });
+    let connected = providers::saved().into_iter().map(|s| s.url).chain(endpoint.map(|e| e.url)).collect();
     models::forget_label();
-    Data { label: models::model_label(), models, error, connected }
+    Data { label: models::model_label(), models, error, connected, in_use }
 }
 
 pub fn open() -> Task<Msg> {
@@ -102,9 +165,30 @@ fn failed(e: &anyhow::Error) -> String {
     ui::one_line(&format!("{e:#}"))
 }
 
-fn endpoint_for(p: &Provider, key: &str, url: &str, model: &str) -> model::Endpoint {
+fn endpoint_for(p: &Provider, key: &str, url: &str, model: &str, context: usize) -> model::Endpoint {
     let url = if p.url.is_empty() { url.trim().trim_end_matches('/') } else { p.url };
-    model::Endpoint { url: url.to_string(), model: model.to_string(), key: key.trim().to_string() }
+    model::Endpoint { url: url.to_string(), model: model.to_string(), key: key.trim().to_string(), context }
+}
+
+/// The address the picked provider is reached at (the typed one for "your own server").
+fn pick_url(s: &State) -> Option<String> {
+    let p = &PROVIDERS[s.pick?];
+    let url = if p.url.is_empty() { s.url.trim().trim_end_matches('/').to_string() } else { p.url.to_string() };
+    (!url.is_empty()).then_some(url)
+}
+
+fn connected(s: &State, url: &str) -> bool {
+    s.data.connected.iter().any(|u| u == url)
+}
+
+/// A model's context as the picker knows it (0 when the list isn't loaded or doesn't have it).
+fn context_of(s: &State, id: &str) -> usize {
+    s.models.iter().find(|m| m.id == id).map_or(0, |m| m.context)
+}
+
+fn list_task(url: String, fresh: bool) -> Task<Msg> {
+    let u = url.clone();
+    picker::work(move || picker::load(u, fresh)).map(move |r| Msg::Listed(url.clone(), r))
 }
 
 pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
@@ -116,6 +200,26 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             s.data = d;
             s.loaded = true;
             s.busy = false;
+            let mut tasks = Vec::new();
+            if !s.tab_set {
+                s.tab_set = true;
+                s.tab = remembered_tab().unwrap_or(if s.data.label.1 { Tab::Local } else { Tab::Cloud });
+            }
+            // Open ready to switch: the provider in use is picked and its models listed.
+            if s.pick.is_none()
+                && let Some(u) = s.data.in_use.clone()
+                && let Some(i) = PROVIDERS.iter().position(|p| p.id == providers::for_url(&u.url).id)
+            {
+                tasks.push(update(s, Msg::Provider(i)));
+                if PROVIDERS[i].url.is_empty() {
+                    s.url = u.url;
+                }
+            }
+            Task::batch(tasks)
+        }
+        Msg::Tab(i) => {
+            s.tab = if i == 1 { Tab::Cloud } else { Tab::Local };
+            remember_tab(s.tab);
             Task::none()
         }
         Msg::Use(id) => {
@@ -168,9 +272,53 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
         Msg::Provider(i) => {
             s.pick = Some(i);
             s.tested = None;
+            s.models.clear();
+            s.query.clear();
+            s.msg.clear();
             s.url.clear();
             let p = &PROVIDERS[i];
-            s.key = providers::saved_for(p.url).map(|k| k.key).unwrap_or_default();
+            let saved = if p.url.is_empty() {
+                // Your own server: the saved one, when there is one.
+                providers::saved().into_iter().find(|k| providers::for_url(&k.url).id == "own")
+            } else {
+                providers::saved_for(p.url)
+            };
+            s.key = saved.as_ref().map(|k| k.key.clone()).unwrap_or_default();
+            if p.url.is_empty()
+                && let Some(k) = &saved
+            {
+                s.url = k.url.clone();
+            }
+            match pick_url(s).filter(|u| connected(s, u)) {
+                Some(url) => {
+                    s.listing = true;
+                    list_task(url, false)
+                }
+                None => Task::none(),
+            }
+        }
+        Msg::Listed(url, r) => {
+            // An answer for a provider that is no longer the picked one is stale.
+            if pick_url(s).as_deref() != Some(url.as_str()) {
+                return Task::none();
+            }
+            s.listing = false;
+            match r {
+                Ok(m) => s.models = m,
+                Err(e) => {
+                    s.models.clear();
+                    s.msg = ui::one_line(&e);
+                }
+            }
+            Task::none()
+        }
+        Msg::Refresh => {
+            let Some(url) = pick_url(s) else { return Task::none() };
+            s.listing = true;
+            list_task(url, true)
+        }
+        Msg::Query(q) => {
+            s.query = q;
             Task::none()
         }
         Msg::Paste(slot) => iced::clipboard::read().map(move |t| Msg::Pasted(slot, t)),
@@ -212,21 +360,22 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             s.msg = "testing the key".into();
             work(move || {
                 providers::validate_key(p, &key)?;
-                let probe = endpoint_for(p, &key, &url, "");
+                let probe = endpoint_for(p, &key, &url, "", 0);
                 let models = providers::list_models(&probe).map_err(|e| failed(&e))?;
                 let at = providers::default_model(p, &models).ok_or("that account lists no chat models")?;
-                let e = endpoint_for(p, &key, &url, &models[at].id);
+                let e = endpoint_for(p, &key, &url, &models[at].id, models[at].context);
                 model::test_endpoint(&e).map_err(|e| failed(&e))?;
-                Ok(models[at].id.clone())
+                Ok((models[at].id.clone(), models))
             })
             .map(Msg::Tested)
         }
         Msg::Tested(r) => {
             s.testing = false;
             match r {
-                Ok(model) => {
-                    s.msg = format!("key works · {model}");
+                Ok((model, models)) => {
+                    s.msg = format!("key works · {} models", models.len());
                     s.tested = Some(model);
+                    s.models = models;
                 }
                 Err(e) => {
                     s.msg = e;
@@ -235,13 +384,38 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             }
             Task::none()
         }
-        Msg::UseCloud => {
-            let (Some(i), Some(model)) = (s.pick, s.tested.clone()) else { return Task::none() };
-            let e = endpoint_for(&PROVIDERS[i], &s.key, &s.url, &model);
+        Msg::UseCloud => match s.tested.clone() {
+            Some(model) => update(s, Msg::UseModel(model)),
+            None => Task::none(),
+        },
+        Msg::UseSaved => {
+            let Some(i) = s.pick else { return Task::none() };
+            let Some(url) = pick_url(s) else { return Task::none() };
+            let saved = providers::saved_for(&url).map(|k| k.model).filter(|m| !m.is_empty());
+            let by_default = providers::default_model(&PROVIDERS[i], &s.models).map(|at| s.models[at].id.clone());
+            match saved.or(by_default) {
+                Some(id) => update(s, Msg::UseModel(id)),
+                None => {
+                    s.msg = "pick a model from the list below".into();
+                    Task::none()
+                }
+            }
+        }
+        Msg::UseModel(id) => {
+            let Some(i) = s.pick else { return Task::none() };
+            let context = context_of(s, &id);
+            let e = endpoint_for(&PROVIDERS[i], &s.key, &s.url, &id, context);
             s.busy = true;
-            work(move || match model::set_endpoint(Some(&e)).and_then(|()| providers::save(&e).map_err(Into::into)) {
-                Ok(()) => format!("now using {}", e.model),
-                Err(e) => failed(&e),
+            s.msg = format!("switching to {id}");
+            work(move || {
+                if let Err(err) = model::set_endpoint(Some(&e)).and_then(|()| providers::save(&e).map_err(Into::into)) {
+                    return failed(&err);
+                }
+                // A light request, so the light says whether this model works for this key.
+                match model::test_endpoint(&e) {
+                    Ok(()) => format!("now using {}", e.model),
+                    Err(err) => format!("using {} but it didn't answer: {}", e.model, failed(&err)),
+                }
             })
             .map(Msg::Done)
         }
@@ -367,25 +541,47 @@ fn local_table<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
 }
 
 fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
+    let using_id = s.data.in_use.as_ref().map(|u| providers::for_url(&u.url).id);
     let lines: Vec<El<'a, Msg>> = PROVIDERS
         .iter()
         .enumerate()
         .map(|(i, pr)| {
-            let on = !pr.url.is_empty() && s.data.connected.iter().any(|u| u == pr.url);
+            let on = if pr.url.is_empty() {
+                s.data.connected.iter().any(|u| providers::for_url(u).id == "own")
+            } else {
+                connected(s, pr.url)
+            };
+            let using = using_id == Some(pr.id);
             let chosen = s.pick == Some(i);
-            let connect = kit::ikey(
+            let open = kit::ikey(
                 Icon::Forward,
-                if chosen { "Chosen" } else { "Connect" },
+                if chosen {
+                    "Chosen"
+                } else if on {
+                    "Models"
+                } else {
+                    "Connect"
+                },
                 if chosen { Key::Solid } else { Key::Ghost },
                 Some(Msg::Provider(i)),
                 p,
             );
-            let saved = ui::status(on, if on { "key saved" } else { "no key" }, p);
+            let state = ui::status(
+                using,
+                if using {
+                    "in use"
+                } else if on {
+                    "connected"
+                } else {
+                    "no key"
+                },
+                p,
+            );
             if kit::stacked() {
                 column![
                     ui::name(pr.name, pr.about, p),
                     ui::muted(pr.tag.label(), p),
-                    row![saved, connect].spacing(14).align_y(Alignment::Center)
+                    row![state, open].spacing(14).align_y(Alignment::Center)
                 ]
                 .spacing(8)
                 .into()
@@ -394,23 +590,46 @@ fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
                 ui::line(vec![
                     ui::cell(ui::name(pr.name, pr.about, p), Length::Fill),
                     ui::cell(ui::muted(pr.tag.label(), p), Length::Shrink),
-                    ui::cell(saved, Length::Shrink),
-                    connect,
+                    ui::cell(state, 130),
+                    open,
                 ])
             }
         })
         .collect();
-    let mut c = column![ui::table(lines, p)].spacing(14);
+    let table = ui::table(lines, p);
+    let mut c = column![].spacing(14);
     if let Some(i) = s.pick {
         let pr = &PROVIDERS[i];
-        let mut detail = column![].spacing(10);
+        let url = pick_url(s);
+        let is_connected = url.as_deref().is_some_and(|u| connected(s, u));
+        let using = s.data.in_use.as_ref().filter(|u| Some(&u.url) == url.as_ref());
+        let mut detail = column![kit::label(pr.name, p)].spacing(10);
+        if is_connected {
+            // "Key saved" is not enough: say whether it answers now, and give the switch.
+            let line: El<'a, Msg> = match using {
+                Some(u) => ui::wrap_row(vec![
+                    ui::status(true, "in use", p),
+                    ui::muted(
+                        format!("{} · {} context", kit::ellipsize(&u.model, 40), providers::context_label(u.context)),
+                        p,
+                    ),
+                    kit::ikey(Icon::Stop, "Stop using", Key::Ghost, (!s.busy).then_some(Msg::UseLocal), p),
+                ]),
+                None => ui::wrap_row(vec![
+                    ui::status(false, "key saved · not in use", p),
+                    kit::ikey(Icon::Check, "Use", Key::Signal, (!s.busy).then_some(Msg::UseSaved), p),
+                ]),
+            };
+            detail = detail.push(line);
+        }
         if !pr.keys.is_empty() {
             detail = detail.push(
                 row![
                     ui::muted("get a key", p),
                     text(pr.keys).font(crate::theme::LABEL).size(crate::theme::T_LABEL).color(p.text)
                 ]
-                .spacing(14),
+                .spacing(14)
+                .wrap(),
             );
         }
         if pr.url.is_empty() {
@@ -421,7 +640,13 @@ fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         }
         let go = ui::wrap_row(vec![
             ui::field(
-                if pr.url.is_empty() { "key (if it needs one)" } else { "paste the key" },
+                if pr.url.is_empty() {
+                    "key (if it needs one)"
+                } else if is_connected {
+                    "paste a new key to replace it"
+                } else {
+                    "paste the key"
+                },
                 &s.key,
                 !s.reveal,
                 Msg::Key,
@@ -437,48 +662,93 @@ fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
                 (!s.testing).then_some(Msg::Test),
                 p,
             ),
-            kit::ikey(Icon::Check, "Use", Key::Signal, (s.tested.is_some() && !s.busy).then_some(Msg::UseCloud), p),
+            kit::ikey(Icon::Check, "Use key", Key::Signal, (s.tested.is_some() && !s.busy).then_some(Msg::UseCloud), p),
         ]);
         detail = detail.push(go);
-        if s.tested.is_none() && !s.testing {
+        if s.tested.is_none() && !s.testing && !is_connected {
             detail = detail.push(ui::muted("test the key first; Use turns on once it works", p));
         }
         if !s.msg.is_empty() {
             detail = detail.push(ui::note(&s.msg, p));
         }
-        if let Some(m) = &s.tested {
-            detail = detail.push(ui::muted(format!("model: {m}"), p));
+        if s.listing {
+            detail = detail.push(ui::muted("loading models...", p));
+        } else if !s.models.is_empty() {
+            let current = using.map(|u| u.model.as_str()).unwrap_or("");
+            detail = detail.push(
+                row![
+                    ui::muted(format!("{} models", s.models.len()), p),
+                    kit::ikey(Icon::Update, "Refresh list", Key::Ghost, Some(Msg::Refresh), p)
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center)
+                .wrap(),
+            );
+            detail = detail.push(picker::list(
+                &s.models,
+                &s.query,
+                current,
+                if kit::stacked() { 300.0 } else { 380.0 },
+                Msg::Query,
+                Msg::UseModel,
+                p,
+            ));
         }
         c = c.push(kit::panel(detail.padding(14), p.inset, p.line));
+    }
+    c = c.push(table);
+    c.into()
+}
+
+/// The top line: what answers now, whether it works, and the way back to local.
+fn in_use<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
+    if !s.loaded {
+        return ui::muted("reading...", p);
+    }
+    let (name, local) = &s.data.label;
+    let mut c = column![].spacing(10);
+    match &s.data.in_use {
+        Some(u) => {
+            let (led, why) = match &u.status {
+                Some(None) => (p.spark, None),
+                Some(Some(why)) => (p.signal, Some(why.clone())),
+                None => (p.dim, None),
+            };
+            let provider = if u.provider.is_empty() { name.as_str() } else { u.provider.as_str() };
+            let words = format!(
+                "{provider} · {} · {} context · cloud",
+                kit::ellipsize(&u.model, 32),
+                providers::context_label(u.context)
+            );
+            c = c.push(
+                row![
+                    kit::led(led, 10.0),
+                    ui::value(words, p),
+                    kit::ikey(Icon::Stop, "Stop using", Key::Ghost, (!s.busy).then_some(Msg::UseLocal), p),
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center)
+                .wrap(),
+            );
+            if let Some(why) = why {
+                c = c.push(ui::note(&format!("last answer failed: {why}"), p));
+            }
+        }
+        None => {
+            let ok = *local && name != "no model";
+            let words = if ok { format!("{name} · on this computer") } else { "no model yet".to_string() };
+            c = c.push(
+                row![kit::led(if ok { p.spark } else { p.signal }, 10.0), ui::value(words, p)]
+                    .spacing(14)
+                    .align_y(Alignment::Center)
+                    .wrap(),
+            );
+        }
     }
     c.into()
 }
 
 pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
-    let (name, local) = &s.data.label;
-    let now = row![
-        kit::led(p.spark, 10.0),
-        ui::value(if s.loaded { name.as_str() } else { "reading..." }, p),
-        ui::muted(
-            if !s.loaded {
-                ""
-            } else if *local {
-                "on this computer"
-            } else {
-                "cloud"
-            },
-            p
-        ),
-        if *local || !s.loaded {
-            ui::muted("", p)
-        } else {
-            kit::ikey(Icon::Home, "Use local", Key::Ghost, (!s.busy).then_some(Msg::UseLocal), p)
-        },
-    ]
-    .spacing(14)
-    .align_y(Alignment::Center)
-    .wrap();
-
     let cur = SEARCH.iter().position(|x| x.0 == s.search.provider).unwrap_or(0);
     let mut search = column![kit::segmented(&SEARCH.map(|x| x.1), cur, Msg::Search, p)].spacing(12);
     if cur != 0 {
@@ -496,15 +766,15 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             kit::ikey(Icon::Check, "Save", Key::Ghost, Some(Msg::SaveSearch), p),
         ]));
     }
+    let tabs = kit::segmented(&["LOCAL", "CLOUD"], usize::from(s.tab == Tab::Cloud), Msg::Tab, p);
+    let body = match s.tab {
+        Tab::Local => ui::block("Local models", local_table(s, p), p),
+        Tab::Cloud => ui::block("Cloud", cloud(s, p), p),
+    };
 
     ui::page(
         &s.msg,
-        vec![
-            ui::spec("In use", now, p),
-            ui::block("Local models", local_table(s, p), p),
-            ui::block("Cloud", cloud(s, p), p),
-            ui::spec("Web search", search, p),
-        ],
+        vec![ui::spec("In use", in_use(s, p), p), ui::spec("Run it", tabs, p), body, ui::spec("Web search", search, p)],
         p,
     )
 }

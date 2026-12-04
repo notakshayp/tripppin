@@ -1697,6 +1697,18 @@ mod tests {
     }
 
     #[test]
+    fn the_budget_follows_the_chosen_models_context() {
+        let mut e =
+            model::Endpoint { url: "https://openrouter.ai/api/v1".into(), model: "a/b".into(), ..Default::default() };
+        let usual = Budget::new(model::remote_info(&e).context);
+        e.context = 200_000;
+        let big = Budget::new(model::remote_info(&e).context);
+        assert_eq!(big.context, 200_000);
+        assert_eq!(big.room(), 200_000 - model::REPLY_TOKENS - 256);
+        assert!(big.compact_at() > usual.compact_at() && usual.compact_at() > Budget::new(32768).compact_at());
+    }
+
+    #[test]
     fn notices_a_stuck_model() {
         let mut s = Session::new("test");
         s.ask("x");

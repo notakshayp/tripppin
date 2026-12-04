@@ -2,11 +2,14 @@
 //! several can work at once; a square light on the tab says which one needs you.
 
 use crate::kit::{self, El, Key};
+use crate::picker;
 use crate::spring::Spring;
 use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI};
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iced::futures::{SinkExt, StreamExt};
-use iced::widget::{Space, button, column, container, row, scrollable, text, text_editor, text_input};
+use iced::widget::{
+    Space, button, column, container, mouse_area, opaque, row, scrollable, stack, text, text_editor, text_input,
+};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, keyboard, window};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -14,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use trip::agent::{self, Ui};
 use trip::model::{PlanStep, Usage};
+use trip::providers::{self, RemoteModel};
 use trip::session::{self, Session};
 use trip::tools::{Confirm, Decision};
 
@@ -513,13 +517,39 @@ pub enum Msg {
     /// Shows or hides the plan and memory panel (narrow windows).
     Side,
     ModelSettings,
+    /// Opens (or closes) the model list over the composer.
+    PickOpen,
+    PickClose,
+    PickTab(usize),
+    PickQuery(String),
+    PickLocals(Vec<trip::models::LocalModel>),
+    PickListed(String, Result<Vec<RemoteModel>, String>),
+    PickUse(String),
+    PickLocal(String),
+    PickDone(Result<String, String>),
     Shot(window::Screenshot),
     /// A selection or caret move in a read-only text (item, slot).
     Sel(usize, usize, text_editor::Action),
     CopyItem(usize),
 }
 
+/// The model list over the composer: this computer's models, and each connected provider's.
+struct Pop {
+    sources: Vec<picker::Source>,
+    /// 0 is this computer; n is `sources[n - 1]`.
+    tab: usize,
+    query: String,
+    models: Vec<RemoteModel>,
+    locals: Vec<trip::models::LocalModel>,
+    loading: bool,
+    busy: bool,
+    note: String,
+    /// What answers now, to mark it in the list.
+    using: Option<(String, String)>,
+}
+
 pub struct Ask {
+    pop: Option<Pop>,
     mode: Mode,
     tabs: Vec<Tab>,
     active: usize,
@@ -571,6 +601,7 @@ pub fn run(prompt: Option<String>, widget: bool) -> anyhow::Result<()> {
 impl Ask {
     fn start() -> Self {
         let mut a = Ask {
+            pop: None,
             mode: Mode::load(),
             tabs: Vec::new(),
             active: 0,
@@ -847,8 +878,117 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
             a.focused.store(on, Ordering::Relaxed);
             a.win_focus = on;
         }
+        Msg::Win(kit::Win::Escape) if a.pop.is_some() => {
+            a.pop = None;
+            return iced::widget::operation::focus(COMPOSER);
+        }
         Msg::Win(w) => return kit::win_task(w),
         Msg::Side => a.side_open = !a.side_open,
+        Msg::PickOpen => {
+            if a.pop.take().is_some() {
+                return iced::widget::operation::focus(COMPOSER);
+            }
+            let sources = picker::sources();
+            let using = trip::model::endpoint().map(|e| (e.url, e.model));
+            let tab = using.as_ref().and_then(|(u, _)| sources.iter().position(|s| &s.url == u)).map_or(0, |i| i + 1);
+            let url = (tab > 0).then(|| sources[tab - 1].url.clone());
+            a.pop = Some(Pop {
+                sources,
+                tab,
+                query: String::new(),
+                models: Vec::new(),
+                locals: Vec::new(),
+                loading: url.is_some(),
+                busy: false,
+                note: String::new(),
+                using,
+            });
+            let mut tasks = vec![
+                iced::widget::operation::focus(picker::SEARCH_ID),
+                picker::work(|| trip::models::list().unwrap_or_default()).map(Msg::PickLocals),
+            ];
+            if let Some(url) = url {
+                tasks.push(list_models(url));
+            }
+            return Task::batch(tasks);
+        }
+        Msg::PickClose => {
+            a.pop = None;
+            return iced::widget::operation::focus(COMPOSER);
+        }
+        Msg::PickTab(i) => {
+            let Some(pop) = a.pop.as_mut() else { return Task::none() };
+            pop.tab = i;
+            pop.query.clear();
+            pop.models.clear();
+            pop.note.clear();
+            if i > 0 {
+                pop.loading = true;
+                return list_models(pop.sources[i - 1].url.clone());
+            }
+            pop.loading = false;
+        }
+        Msg::PickQuery(q) => {
+            if let Some(pop) = a.pop.as_mut() {
+                pop.query = q;
+            }
+        }
+        Msg::PickLocals(l) => {
+            if let Some(pop) = a.pop.as_mut() {
+                pop.locals = l;
+            }
+        }
+        Msg::PickListed(url, r) => {
+            let Some(pop) = a.pop.as_mut() else { return Task::none() };
+            // A late answer for a tab that is no longer open is dropped.
+            if pop.tab == 0 || pop.sources[pop.tab - 1].url != url {
+                return Task::none();
+            }
+            pop.loading = false;
+            match r {
+                Ok(m) => pop.models = m,
+                Err(e) => pop.note = e.lines().next().unwrap_or("").to_string(),
+            }
+        }
+        Msg::PickUse(id) => {
+            let Some(pop) = a.pop.as_mut().filter(|p| p.tab > 0 && !p.busy) else { return Task::none() };
+            let Some(m) = pop.models.iter().find(|m| m.id == id).cloned() else { return Task::none() };
+            let url = pop.sources[pop.tab - 1].url.clone();
+            pop.busy = true;
+            return picker::work(move || providers::use_model(&url, &m).map(|e| e.model).map_err(|e| format!("{e:#}")))
+                .map(Msg::PickDone);
+        }
+        Msg::PickLocal(id) => {
+            let Some(pop) = a.pop.as_mut().filter(|p| !p.busy) else { return Task::none() };
+            let Some(t) = pop.locals.iter().find(|m| m.tier.id == id).map(|m| m.tier.clone()) else {
+                return Task::none();
+            };
+            pop.busy = true;
+            return picker::work(move || {
+                trip::models::activate(&t)
+                    .and_then(|()| trip::model::set_endpoint(None))
+                    .map(|()| t.model.clone())
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .map(Msg::PickDone);
+        }
+        Msg::PickDone(r) => {
+            trip::models::forget_label();
+            a.model = trip::models::model_label();
+            a.has_model = trip::models::has_model();
+            match r {
+                Ok(_) => {
+                    a.pop = None;
+                    return iced::widget::operation::focus(COMPOSER);
+                }
+                Err(e) => {
+                    if let Some(pop) = a.pop.as_mut() {
+                        pop.busy = false;
+                        pop.note = e.lines().next().unwrap_or("").chars().take(120).collect();
+                    }
+                }
+            }
+        }
         Msg::ModelSettings => {
             if let Ok(me) = std::env::current_exe() {
                 let _ = std::process::Command::new(me).args(["settings", "AI and models"]).spawn();
@@ -930,11 +1070,121 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
         };
         column![tab_bar(a, narrow, p), kit::rule(p.line_strong), container(inner).height(Length::Fill)].into()
     });
-    container(column![kit::title_strip(1, "Ask", a.win_focus, Msg::Win, p), body])
+    let base = container(column![kit::title_strip(1, "Ask", a.win_focus, Msg::Win, p), body])
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
-        .into()
+        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() });
+    let Some(pop) = &a.pop else { return base.into() };
+    // The list sits above the composer's model key; a click anywhere else closes it.
+    let side = if kit::compact() { 12.0 } else { 32.0 };
+    stack![
+        base,
+        mouse_area(Space::new().width(Length::Fill).height(Length::Fill)).on_press(Msg::PickClose),
+        container(opaque(popover(pop, p)))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::End)
+            .padding(Padding { top: 12.0, right: side, bottom: 90.0, left: side }),
+    ]
+    .into()
+}
+
+fn list_models(url: String) -> Task<Msg> {
+    let u = url.clone();
+    picker::work(move || picker::load(u, false)).map(move |r| Msg::PickListed(url.clone(), r))
+}
+
+/// The model list: This computer first, then each connected provider.
+fn popover<'a>(pop: &'a Pop, p: &'static Palette) -> El<'a, Msg> {
+    let mut names: Vec<String> = vec!["THIS COMPUTER".into()];
+    names.extend(pop.sources.iter().map(|s| s.label.to_uppercase()));
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let head = row![
+        container(kit::label("Model", p)).width(Length::Fill),
+        kit::ikey(kit::Icon::Settings, "Settings", Key::Ghost, Some(Msg::ModelSettings), p),
+        kit::ikey(kit::Icon::Close, "Close", Key::Ghost, Some(Msg::PickClose), p),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let tabs = scrollable(kit::segmented(&names, pop.tab, Msg::PickTab, p))
+        .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3).scroller_width(3)));
+    let body: El<'a, Msg> = if pop.tab == 0 {
+        let mut rows = column![].width(Length::Fill);
+        let on_remote = pop.using.is_some();
+        let installed: Vec<_> = pop.locals.iter().filter(|m| m.installed).collect();
+        for m in &installed {
+            let on = m.active && !on_remote;
+            let key: El<'a, Msg> = if on {
+                row![kit::led(p.spark, 8.0), kit::mono("IN USE", crate::theme::T_LABEL, p.text)]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into()
+            } else {
+                kit::ikey(
+                    kit::Icon::Check,
+                    "Use",
+                    Key::Ghost,
+                    (!pop.busy).then(|| Msg::PickLocal(m.tier.id.clone())),
+                    p,
+                )
+            };
+            let sub = if m.tier.about.is_empty() { "on this computer".to_string() } else { m.tier.about.clone() };
+            rows = rows
+                .push(
+                    container(
+                        row![
+                            column![
+                                text(m.tier.model.clone()).font(UI).size(crate::theme::T_BODY).color(p.text),
+                                text(kit::ellipsize(&sub, 80)).font(LABEL).size(crate::theme::T_LABEL).color(p.muted)
+                            ]
+                            .spacing(3)
+                            .width(Length::Fill),
+                            key
+                        ]
+                        .spacing(14)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding(Padding::from([9, 12])),
+                )
+                .push(kit::rule(p.line));
+        }
+        if installed.is_empty() {
+            rows = rows.push(
+                container(kit::mono(
+                    "NO MODEL DOWNLOADED. SETTINGS, AI AND MODELS, LOCAL.",
+                    crate::theme::T_LABEL,
+                    p.muted,
+                ))
+                .padding(14),
+            );
+        }
+        container(scrollable(rows)).height(300).width(Length::Fill).into()
+    } else if pop.loading {
+        container(kit::mono("LOADING MODELS...", crate::theme::T_LABEL, p.muted)).padding(14).height(300).into()
+    } else {
+        let current = pop
+            .using
+            .as_ref()
+            .filter(|(u, _)| *u == pop.sources[pop.tab - 1].url)
+            .map(|(_, m)| m.as_str())
+            .unwrap_or("");
+        picker::list(&pop.models, &pop.query, current, 300.0, Msg::PickQuery, Msg::PickUse, p)
+    };
+    let mut c = column![head, tabs, body].spacing(12);
+    if pop.sources.is_empty() && pop.tab == 0 {
+        c = c.push(kit::mono(
+            "NO CLOUD CONNECTED YET: SETTINGS, AI AND MODELS, CLOUD.",
+            crate::theme::T_LABEL,
+            p.muted,
+        ));
+    }
+    if pop.busy {
+        c = c.push(kit::mono("SWITCHING...", crate::theme::T_LABEL, p.signal));
+    } else if !pop.note.is_empty() {
+        c = c.push(text(pop.note.to_uppercase()).font(LABEL).size(crate::theme::T_LABEL).color(p.signal));
+    }
+    container(kit::floating(c.padding(14), p)).max_width(580).into()
 }
 
 fn tab_bar<'a>(a: &'a Ask, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
@@ -1292,8 +1542,8 @@ fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
         .padding(Padding::from([0, if kit::compact() { 10 } else { 14 }]))
         .height(Length::Fill)
         .style(move |_, s| button::Style { background: hover(s), ..Default::default() })
-        .on_press(Msg::ModelSettings);
-    let model = kit::tip(model, format!("Model: {label}"), p);
+        .on_press(Msg::PickOpen);
+    let model = kit::tip(model, format!("Model: {label}. Click to switch"), p);
     let mic = button(container(kit::icon(kit::Icon::Mic, 16.0, p.text)).center(Length::Fill))
         .width(52)
         .height(Length::Fill)
@@ -1444,6 +1694,7 @@ mod tests {
     #[test]
     fn closing_the_last_tab_leaves_a_fresh_one() {
         let mut a = Ask {
+            pop: None,
             mode: Mode::Dark,
             tabs: vec![Tab::new(1)],
             active: 0,

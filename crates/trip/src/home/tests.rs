@@ -507,7 +507,7 @@ fn cloud_section_lists_providers_then_walks_through_one() {
     a.provider_done(Ok(models::Checked {
         models: ["claude-haiku-5-5", "claude-sonnet-5-5"]
             .iter()
-            .map(|m| crate::providers::RemoteModel { id: m.to_string(), name: m.to_string() })
+            .map(|m| crate::providers::RemoteModel::new(m, m))
             .collect(),
         default: 1,
     }));
@@ -540,6 +540,7 @@ fn every_provider_pane_draws_in_small_and_large_windows() {
                     .map(|n| crate::providers::RemoteModel {
                         id: format!("vendor/{}-{n}", "long".repeat(40)),
                         name: String::new(),
+                        ..Default::default()
                     })
                     .collect(),
                 default: 39,

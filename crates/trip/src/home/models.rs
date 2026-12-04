@@ -415,7 +415,7 @@ impl App {
         let Some(m) = f.models.get(f.sel) else { return };
         let p = &providers::PROVIDERS[f.idx];
         let url = if p.id == "own" { f.url.text.trim().trim_end_matches('/').to_string() } else { p.url.to_string() };
-        let e = model::Endpoint { url, model: m.id.clone(), key: f.key.text.trim().to_string() };
+        let e = model::Endpoint { url, model: m.id.clone(), key: f.key.text.trim().to_string(), context: m.context };
         let name = p.name;
         self.models.message = match model::set_endpoint(Some(&e)).and_then(|()| Ok(providers::save(&e)?)) {
             Ok(()) => {
@@ -437,7 +437,7 @@ impl App {
     pub fn cloud_use(&mut self, i: usize) {
         let Some(p) = providers::PROVIDERS.get(i) else { return };
         let Some(s) = providers::saved_for(p.url) else { return };
-        let e = model::Endpoint { url: s.url, model: s.model, key: s.key };
+        let e = model::Endpoint { url: s.url, model: s.model, key: s.key, context: s.context };
         self.models.message = match model::set_endpoint(Some(&e)) {
             Ok(()) => {
                 crate::models::forget_label();
@@ -946,14 +946,14 @@ pub struct Checked {
 /// The slow part of "test": lists models (which proves the key), then asks the preferred one
 /// for a word. Every failure becomes one plain sentence.
 fn connect_check(url: String, key: String, wanted: String) -> Result<Checked, String> {
-    let e = model::Endpoint { url, model: String::new(), key };
+    let e = model::Endpoint { url, model: String::new(), key, context: 0 };
     let list = providers::list_models(&e).map_err(|x| format!("{x:#}"))?;
     let p = providers::for_url(&e.url);
     let mut default = providers::default_model(p, &list).ok_or("The server lists no models that can chat.")?;
     if let Some(i) = list.iter().position(|m| !wanted.is_empty() && m.id == wanted) {
         default = i;
     }
-    let probe = model::Endpoint { model: list[default].id.clone(), ..e };
+    let probe = model::Endpoint { model: list[default].id.clone(), context: list[default].context, ..e };
     if !matches!(p.listing, providers::Listing::Fixed(_)) {
         model::test_endpoint(&probe)
             .map_err(|x| providers::friendly_test_error(&x.to_string(), &probe.key).to_string())?;
