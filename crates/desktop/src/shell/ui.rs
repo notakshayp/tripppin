@@ -308,6 +308,8 @@ impl Shell {
         .to_uppercase()
     }
 
+    /// The panel itself (not the full-screen catcher) takes the keyboard, so Esc reaches it while
+    /// the catcher still only catches clicks.
     fn open_panel(&mut self, menu: bool) -> Task<Msg> {
         let (catcher, quick, log) = (Id::unique(), Id::unique(), Id::unique());
         let mut ids = vec![catcher];
@@ -336,7 +338,7 @@ impl Shell {
                     size,
                     Anchor::Top | Anchor::Left,
                     (BAR_H as i32, 0, 0, 0),
-                    KeyboardInteractivity::None,
+                    KeyboardInteractivity::Exclusive,
                     "tripppin-menu",
                 ),
                 quick,
@@ -351,7 +353,7 @@ impl Shell {
                     (PANEL_W as u32 + GAP + SHADOW, PANEL_H + SHADOW),
                     Anchor::Top | Anchor::Right,
                     (PANEL_TOP, 0, 0, 0),
-                    KeyboardInteractivity::None,
+                    KeyboardInteractivity::Exclusive,
                     "tripppin-quick",
                 ),
                 quick,
@@ -499,23 +501,6 @@ enum DockAct {
 
 /// The overview's messages are handled here; everything else is `update_main`.
 fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
-    if std::env::var_os("TRIPPPIN_MSGLOG").is_some()
-        && !matches!(
-            m,
-            Msg::Tick
-                | Msg::Frame(_)
-                | Msg::Hypr(_)
-                | Msg::HyprEvent
-                | Msg::Wm(_)
-                | Msg::Status(_)
-                | Msg::Desk(_)
-                | Msg::Noop
-                | Msg::Dict(_)
-                | Msg::DictTick(_)
-        )
-    {
-        trip::quiet::log(&format!("msg {:.90}", format!("{m:?}")));
-    }
     match m {
         Msg::Wm(ev) => return wm_update(s, ev),
         Msg::OvToggle => return ov_toggle(s),
@@ -637,7 +622,7 @@ fn open_dock_menu(s: &mut Shell, i: usize) -> Task<Msg> {
             anchor: Anchor::Bottom | Anchor::Left,
             exclusive_zone: Some(-1),
             margin: Some((0, 0, DOCK_SURFACE.1 as i32 + 4, left as i32)),
-            keyboard_interactivity: KeyboardInteractivity::None,
+            keyboard_interactivity: KeyboardInteractivity::Exclusive,
             namespace: Some("tripppin-menu".into()),
             ..Default::default()
         },
@@ -679,7 +664,7 @@ fn open_ws_menu(s: &mut Shell, n: i64) -> Task<Msg> {
             anchor: Anchor::Top | Anchor::Left,
             exclusive_zone: Some(-1),
             margin: Some((BAR_H as i32, 0, 0, left)),
-            keyboard_interactivity: KeyboardInteractivity::None,
+            keyboard_interactivity: KeyboardInteractivity::Exclusive,
             namespace: Some("tripppin-menu".into()),
             ..Default::default()
         },
@@ -985,12 +970,10 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
         Msg::FaderRelease => s.fader_drag = None,
         Msg::Volume(p) => {
             s.st.vol = Some((p, false));
-            trip::quiet::log(&format!("shell: volume {p}"));
             return Task::perform(
                 async move {
                     trip::sysx::set_mute(false);
                     let ok = trip::sysx::set_volume(p);
-                    trip::quiet::log(&format!("shell: volume {p} -> {ok}"));
                     (!ok).then(|| "SOUND: wpctl FAILED".to_string())
                 },
                 Msg::QuickDone,

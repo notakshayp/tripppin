@@ -15,7 +15,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 const SAMPLE_RATE: u32 = 16_000;
@@ -230,10 +229,6 @@ fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
 }
 
-pub fn socket_path() -> PathBuf {
-    runtime_dir().join("tripppin-tui.sock")
-}
-
 /// The desktop shell's socket: it draws the pill from what `trip dictate` sends here.
 pub fn shell_socket_path() -> PathBuf {
     runtime_dir().join("tripppin-dictate.sock")
@@ -245,12 +240,6 @@ pub fn ask_socket_path() -> PathBuf {
 }
 
 // ---- the interface's end: listen for a dictation ------------------------------------------
-
-/// Listens for `trip dictate` on a socket and forwards what it sends. `focused` says whether the
-/// interface has the keyboard; it answers "focused" or "away" to the first line it's sent.
-pub fn listen<T: Send + 'static>(focused: std::sync::Arc<AtomicBool>, tx: Sender<T>, wrap: fn(Pill) -> T) {
-    listen_at(socket_path(), focused, move |p| tx.send(wrap(p)).is_ok());
-}
 
 /// The same on any socket; `on` gets each pill and says whether to keep listening.
 pub fn listen_at(path: PathBuf, focused: std::sync::Arc<AtomicBool>, on: impl Fn(Pill) -> bool + Send + 'static) {
@@ -344,7 +333,7 @@ fn alive(pid: &str) -> bool {
 }
 
 /// The command: starts recording, or finishes (or with `cancel`, drops) the one that is.
-pub fn run(cancel: bool, from_tui: bool) -> anyhow::Result<()> {
+pub fn run(cancel: bool, from_ask: bool) -> anyhow::Result<()> {
     let pid_file = control_file("pid");
     if let Ok(pid) = std::fs::read_to_string(&pid_file)
         && alive(&pid)
@@ -358,7 +347,7 @@ pub fn run(cancel: bool, from_tui: bool) -> anyhow::Result<()> {
     std::fs::write(&pid_file, std::process::id().to_string())?;
     let _ = std::fs::remove_file(control_file("stop"));
     let _ = std::fs::remove_file(control_file("cancel"));
-    let mut sink = Out::new(from_tui);
+    let mut sink = Out::new(from_ask);
     let result = session(&mut sink);
     let _ = std::fs::remove_file(&pid_file);
     if let Err(e) = &result {

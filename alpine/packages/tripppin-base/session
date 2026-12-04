@@ -1,5 +1,5 @@
 #!/bin/sh
-# Start the invisible compositor on the console. Returns only when the person logs out.
+# Start the desktop (Hyprland) on the console, with a plain sway terminal as the fallback. Returns only when the person logs out.
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
 # Programs the person built or installed for themselves come first.
 export PATH="$HOME/.local/bin:$PATH"
@@ -56,8 +56,8 @@ if awk '$2=="/" && ($3=="tmpfs"||$3=="overlay"||$3=="rootfs"||$3=="ramfs"){f=1} 
     : >"$XDG_RUNTIME_DIR/tripppin-live"
 fi
 
-# The desktop (Hyprland and the Tripppin shell) unless the person chose the classic text
-# screen, or this machine can't run it: three quick failures in a row fall back for this boot.
+# The desktop (Hyprland and the Tripppin shell) unless the person chose "classic"
+# (the sway terminal), or this machine can't run it: three quick failures in a row fall back for this boot.
 desktop() {
     [ "$(cat "$HOME/.config/tripppin/session" 2>/dev/null)" != classic ] || return 1
     command -v Hyprland >/dev/null && command -v tripppin-desktop >/dev/null || return 1

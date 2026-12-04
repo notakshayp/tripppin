@@ -9,8 +9,8 @@ The full picture, with diagrams, is in `site/roadmap.html`. This file is the wor
 | Base | **Alpine Linux 3.24** (musl, OpenRC), minimal, from 2026-11-26 (see "Alpine switch" below). Replaces Fedora bootc; the old image in `os/` stays until the Alpine one is accepted. |
 | Language | Rust for everything we write (edition 2024, MSRV 1.85). |
 | Model engine | llama.cpp server as a supervised child process; Vulkan by default, NVIDIA image variant later. |
-| Desktop | **None** (from 2026-11-26): one full-screen TUI, `trip home`, in `foot` inside an invisible sway. Before that: KDE Plasma 6 on KWin (Wayland), restyled end to end ("Tripppin" look-and-feel, colour scheme, Plasma style, Konsole profile), with our own screens in Rust (orb, login, Settings hub). Replaced niri on 2026-11-25: niri lacked desktop icons, right-click menus and a complete file manager. Hyprland was the first plan; COSMIC was dropped as too generic. |
-| Shell | Plain text goes to the model. `!cmd` runs a raw command; `/term` opens a classic shell. |
+| Desktop | **Hyprland with the Tripppin shell** (from 2026-12; see "Desktop GUI" below). The full-screen TUI (`trip home`, 2026-11-26) is removed; sway with a plain terminal is the fallback ("classic"). Before that: KDE Plasma 6 on KWin (Wayland), restyled end to end ("Tripppin" look-and-feel, colour scheme, Plasma style, Konsole profile), with our own screens in Rust (orb, login, Settings hub). Replaced niri on 2026-11-25: niri lacked desktop icons, right-click menus and a complete file manager. Hyprland was the first plan; COSMIC was dropped as too generic. |
+| Shell | The desktop's Ask app; `trip ask` and `trip do` for scripts. The old `trip shell` and `trip home` are gone. |
 | Safety | Code is the boundary (taint labels, policy engine, sandbox); an AI verifier checks intent on top. YOLO keeps two exceptions. |
 | Minimum | 16 GB memory for local AI; below that, a cloud key or the user's own server. |
 | Registry | `ghcr.io/notakshayp/tripppin`, tags `nightly`, `<sha>`; later `testing`, `beta`, `stable`. |
@@ -213,3 +213,14 @@ Owner decision: Tripppin becomes a minimal Alpine Linux distribution with no des
 - `[ terminal ]` on the bottom bar, and `/terminal`, `/models`, `/settings`, `/files`, `/packages`, `/new`, `/help` in any ask bar.
 - Links (cloud key pages) open in the installed browser; with none, one click installs Firefox and opens it.
 - Updates from the internet: CI signs packages with a fixed key (`alpine/keys/tripppin.rsa.pub`, secret `ABUILD_PRIVKEY`), numbers them by run, and publishes the repository to R2 (`/repo/v3.24/tripppin/<arch>`). `doas trip-update` (or Settings → update) upgrades everything; a computer installed before this runs `wget -qO- https://trippp.in/update | doas sh` once.
+
+## Desktop GUI (branch `gui-final`)
+
+The TUI is removed (`trip home`, `trip shell`, braille/follow helpers, ratatui and reedline). What exists now, all Rust (iced):
+
+- Session: `session` starts Hyprland (`/etc/tripppin/hyprland.conf`) with `tripppin-desktop shell`; three quick failures, or `~/.config/tripppin/session` = `classic`, give a sway session with one full-screen terminal that prints "the desktop couldn't start - log: ..." (log in `$XDG_RUNTIME_DIR/hyprland.log`).
+- Shell (`tripppin-desktop shell`): top bar, dock, overview, quick settings with the notification log, Tripppin menu, dictation pill; Esc closes any open panel.
+- Apps: Ask (chat and the agent harness), Files, Apps (store and launcher), Settings (Wi-Fi, Bluetooth, sound, display, updates, widgets, AI permissions, about).
+- Web widgets (`crates/widgets`): HTML/JS widgets in layer-shell hosts; built-in CLOCK, WEATHER, SYSTEM.
+- Installer: `tripppin-desktop installer` opens full screen on the live ISO (backend `trip-install`).
+- CLI kept: `trip ask`, `trip do`, `trip model`, `trip store`, `trip dictate`, `trip logo`, `trip hw`.

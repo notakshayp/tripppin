@@ -1,6 +1,6 @@
 # Tripppin on Alpine
 
-Tripppin is a minimal Alpine Linux system with no desktop. The whole interface is a full-screen TUI (`trip home`) running in one terminal inside an invisible Wayland compositor, so text is crisp, colour is truecolor, the mouse works, and GUI apps you install can open full screen on top.
+Tripppin is a minimal Alpine Linux system whose desktop is Hyprland with the Tripppin shell (top bar, dock, Ask, Files, Apps, Settings and web widgets). If the desktop can't start, or you pick "classic", a plain sway session with one full-screen terminal takes over.
 
 Priorities, in order: speed on low-power devices, small image, a strong AI harness.
 
@@ -21,9 +21,9 @@ Priorities, in order: speed on low-power devices, small image, a strong AI harne
 | AI | `llama.cpp` (Vulkan, runtime CPU dispatch), `whisper.cpp` (CPU), `trip` | built from pinned tags; models are downloaded on first boot by `trip` from `models/catalog.toml` |
 | Extras | `doas`, `openssh` (off by default), `tzdata`, `ca-certificates`, `curl`, `btrfs-progs`, `brightnessctl` | |
 
-Session: autologin on tty1 (busybox `getty -l`) logs in the user `trip`; `/etc/profile.d/tripppin.sh` starts `sway`; sway starts the audio stack and `foot --app-id trip-home` running `trip home`. If `trip` exits you land in a shell inside the same terminal.
+Session: autologin on tty1 (busybox `getty -l`) logs in the user `trip`; `/etc/profile.d/tripppin.sh` runs `/usr/libexec/tripppin/session`, which starts Hyprland and the Tripppin shell. Three quick failures in a row (or `~/.config/tripppin/session` containing `classic`) start `sway` instead: one full-screen `foot` terminal that says why the desktop isn't running.
 
-Keys: `Super+Tab` next app, `Super+Shift+Tab` previous, `Super+Esc` home, `Super+Q` close the focused app (never home), `Super+Enter` a plain shell. Every window is forced full screen. Brightness and volume keys work. Local sway overrides go in `/etc/tripppin/sway.d/*.conf` (HiDPI scale, keyboard layout).
+Fallback (sway) keys: `Super+Tab` next window, `Super+Q` close, `Super+Enter` another terminal. Local sway overrides go in `/etc/tripppin/sway.d/*.conf`.
 
 Default login on the live ISO: user `trip`, password `tripppin`. On an installed system the primary user is whoever the installer created (`/etc/tripppin/user`); `doas` asks for that user's password.
 
@@ -54,7 +54,7 @@ echo "screendump /tmp/shot.ppm" | nc -U alpine/out/qemu-mon.sock
 
 ## Install to disk
 
-Boot the USB stick (UEFI). `trip home` opens on a welcome screen with `[ install tripppin ]` and `[ try it first ]`; an `install` tab and a status-line button stay available while you try it. The wizard (mouse and keyboard, Esc goes back):
+Boot the USB stick (UEFI). The desktop opens the installer full screen (`tripppin-desktop installer`); closing it lets you try the system first. The wizard (mouse and keyboard):
 
 1. disk: internal disks only (never the stick you booted from, nothing under 8 GB), with model, size and what is on it; the largest is pre-selected
 2. Wi-Fi: optional, skipped when already online; the network is kept on the installed system

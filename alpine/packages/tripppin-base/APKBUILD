@@ -2,7 +2,7 @@
 pkgname=tripppin-base
 pkgver=0.1.0
 pkgrel=8
-pkgdesc="Tripppin base system: invisible sway compositor, foot, autologin, fonts, tuning"
+pkgdesc="Tripppin base system: desktop session with a sway fallback, foot, autologin, fonts, tuning"
 url="https://trippp.in"
 arch="noarch"
 license="Apache-2.0"
@@ -77,7 +77,6 @@ source="
 	trip-update
 	iwd.conf
 	session
-	home
 	audio
 	autologin
 	setup-user
@@ -101,7 +100,6 @@ package() {
 	install -Dm600 "$srcdir"/doas.conf "$pkgdir"/etc/doas.d/tripppin.conf
 	install -Dm644 "$srcdir"/iwd.conf "$pkgdir"/usr/share/tripppin/iwd-main.conf
 	install -Dm755 "$srcdir"/session "$pkgdir"/usr/libexec/tripppin/session
-	install -Dm755 "$srcdir"/home "$pkgdir"/usr/libexec/tripppin/home
 	install -Dm755 "$srcdir"/audio "$pkgdir"/usr/libexec/tripppin/audio
 	install -Dm755 "$srcdir"/autologin "$pkgdir"/usr/libexec/tripppin/autologin
 	install -Dm755 "$srcdir"/setup-user "$pkgdir"/usr/libexec/tripppin/setup-user
