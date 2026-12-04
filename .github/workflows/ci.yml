@@ -29,13 +29,27 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # The desktop (Wayland, layer shell, session lock, PAM) and the widget host (GTK 4,
+      # WebKitGTK 6, gtk4-layer-shell) link these system libraries.
+      - name: System libraries
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends pkg-config clang libclang-dev \
+            libwayland-dev libxkbcommon-dev libpam0g-dev wayland-protocols meson ninja-build \
+            libgtk-4-dev libwebkitgtk-6.0-dev
+          # Ubuntu 24.04 doesn't package gtk4-layer-shell: build the release Alpine ships.
+          curl -sfL -o /tmp/gls.tar.gz https://github.com/wmww/gtk4-layer-shell/archive/refs/tags/v1.3.0.tar.gz
+          echo "1ebb01ab14e98afd1727f68f64981c37bd23305b1f131f5667c02b94cf593192  /tmp/gls.tar.gz" | sha256sum -c
+          tar -xzf /tmp/gls.tar.gz -C /tmp
+          cd /tmp/gtk4-layer-shell-1.3.0
+          meson setup build --prefix=/usr -Dintrospection=false -Dvapi=false -Dexamples=false -Ddocs=false -Dtests=false
+          sudo ninja -C build install
       - name: Format
         run: cargo fmt --all --check
-      # The default members: everything but tripppin-ui, which needs Fedora's GTK (below).
       - name: Lint
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --locked
+        run: cargo test --workspace --locked
       - name: Run trip hw on the runner
         run: cargo run --locked -q -p trip -- hw
 

@@ -47,7 +47,7 @@ jobs:
           printf '%s\n' "$ABUILD_KEY" > "$RUNNER_TEMP/tripppin.rsa"
           export ABUILD_PRIVKEY="$RUNNER_TEMP/tripppin.rsa"
           # Every published build is an upgrade of the last one.
-          export PKGREL=$(( 100 + ${{ github.run_number }} ))
+          export PKGREL=$(( 200 + ${{ github.run_number }} ))
           alpine/build-packages.sh ${{ matrix.arch }}
           cmp alpine/out/keys/tripppin.rsa.pub alpine/keys/tripppin.rsa.pub || { echo "the ABUILD_PRIVKEY secret doesn't match alpine/keys/tripppin.rsa.pub"; exit 1; }
       - name: Build the ISO

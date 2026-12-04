@@ -2,12 +2,12 @@
 pkgname=trip
 pkgver=0.1.0
 pkgrel=0
-pkgdesc="Tripppin AI harness, TUI and hardware detection (hwdetect is a library inside it)"
+pkgdesc="Tripppin: the AI harness, the desktop shell and its apps"
 url="https://trippp.in"
 arch="x86_64 aarch64"
 license="Apache-2.0"
-makedepends="cargo rust"
-depends="ca-certificates"
+makedepends="cargo rust linux-pam-dev clang-dev gtk4.0-dev webkit2gtk-6.0-dev gtk4-layer-shell-dev"
+depends="ca-certificates linux-pam gtk4.0 webkit2gtk-6.0 gtk4-layer-shell"
 options="net !check"
 # The tarball is made from the working tree by alpine/build-packages.sh (git archive).
 source="tripppin-$pkgver.tar.gz"
@@ -15,11 +15,15 @@ builddir="$srcdir/tripppin-$pkgver"
 
 build() {
 	cd "$builddir"
-	cargo build --release --locked -p trip
+	cargo build --release --locked -p trip -p desktop -p widgets
 }
 
 package() {
 	install -Dm755 "$builddir"/target/release/trip "$pkgdir"/usr/bin/trip
+	install -Dm755 "$builddir"/target/release/tripppin-desktop "$pkgdir"/usr/bin/tripppin-desktop
+	install -Dm755 "$builddir"/target/release/tripppin-widgets "$pkgdir"/usr/bin/tripppin-widgets
+	install -Dm644 "$builddir"/crates/desktop/fonts/OFL-InterTight.txt "$pkgdir"/usr/share/licenses/$pkgname/OFL-InterTight.txt
+	install -Dm644 "$builddir"/crates/desktop/fonts/OFL-JetBrainsMono.txt "$pkgdir"/usr/share/licenses/$pkgname/OFL-JetBrainsMono.txt
 }
 
 sha512sums="SKIP"

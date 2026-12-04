@@ -1,0 +1,28 @@
+[package]
+name = "widgets"
+description = "The Tripppin widget host: web widgets (HTML and JavaScript) on the desktop, one layer-shell surface each."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tripppin-widgets"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+trip = { path = "../trip" }
+
+# The host is Linux-only (GTK, WebKitGTK and the layer-shell protocol); elsewhere main is a stub.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk4 = { version = "0.10", features = ["v4_12"] }
+webkit6 = "0.5"
+gtk4-layer-shell = "0.7"
+async-channel = "2"
+ureq.workspace = true
+
+[lints]
+workspace = true

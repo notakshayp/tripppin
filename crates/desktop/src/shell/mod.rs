@@ -1,0 +1,81 @@
+//! The shell: a top bar, a dock, quick settings and the notification log, each a Wayland layer
+//! surface of one process, on Hyprland.
+
+// The drawing is Linux-only; on other systems the parts it uses (and their tests) still build.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+mod desk;
+mod dictate;
+mod dock;
+mod hypr;
+mod launcher;
+mod layouts;
+mod notify;
+mod overlay;
+mod overview;
+mod status;
+mod systheme;
+#[cfg(target_os = "linux")]
+mod ui;
+mod wm;
+mod wmui;
+
+use trip::timex::{Local, WEEKDAYS};
+
+/// Starts or ends widget arranging: the shell hears the submap event this makes.
+pub const ARRANGE_CMD: &str = "hyprctl dispatch submap arrange && hyprctl dispatch submap reset";
+
+#[cfg(target_os = "linux")]
+pub fn run() -> anyhow::Result<()> {
+    ui::run()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run() -> anyhow::Result<()> {
+    eprintln!("the shell runs on Linux (Wayland)");
+    std::process::exit(1);
+}
+
+/// What `tripppin-desktop shell` was asked: the shell itself, or one of its overlays.
+pub fn run_with(overview: bool, layouts: bool, apps: bool, focus: bool) -> anyhow::Result<()> {
+    if focus {
+        // The running shell toggles focus mode; with none running there is nothing to do.
+        overview::signal("tripppin-shell", "focus");
+        return Ok(());
+    }
+    if apps {
+        if overlay::toggle_running_apps() {
+            return Ok(());
+        }
+        return overlay::run_apps();
+    }
+    if layouts {
+        return overlay::run_layouts();
+    }
+    if overview {
+        // The running shell (or an overview already open) toggles it; otherwise it runs alone.
+        if overlay::toggle_running_overview() {
+            return Ok(());
+        }
+        return overlay::run_overview();
+    }
+    run()
+}
+
+/// "THU 03.12": the weekday and day.month the bar shows beside the clock.
+pub fn short_date(t: &Local) -> String {
+    format!("{} {:02}.{:02}", WEEKDAYS[t.weekday as usize % 7][..3].to_uppercase(), t.day, t.month)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bar_date_is_weekday_then_day_and_month() {
+        // 2026-12-03 was a Thursday.
+        let t = trip::timex::from_unix(trip::timex::days_from_civil(2026, 12, 3) * 86400 + 9 * 3600 + 41 * 60);
+        assert_eq!(short_date(&t), "THU 03.12");
+        assert_eq!(t.hhmm(), "09:41");
+    }
+}

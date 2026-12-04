@@ -1,6 +1,8 @@
 #!/bin/sh
-# Start the invisible compositor on the console. Returns only when the person logs out.
+# Start the desktop (Hyprland) on the console, with a plain sway terminal as the fallback. Returns only when the person logs out.
 export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+# Programs the person built or installed for themselves come first.
+export PATH="$HOME/.local/bin:$PATH"
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=sway
 export LIBSEAT_BACKEND=seatd
@@ -45,6 +47,36 @@ settle
 # Up to 20 s for the real driver; otherwise go with whatever screen exists.
 wait_for real_kms 40 || wait_for any_card 20
 settle
+
+# Booted from the live ISO or stick (root in RAM and the medium mounted under /media)? The
+# desktop then opens the installer first (hyprland.conf checks this marker).
+rm -f "$XDG_RUNTIME_DIR/tripppin-live"
+if awk '$2=="/" && ($3=="tmpfs"||$3=="overlay"||$3=="rootfs"||$3=="ramfs"){f=1} END{exit !f}' /proc/mounts \
+    && ls -d /media/*/apks >/dev/null 2>&1; then
+    : >"$XDG_RUNTIME_DIR/tripppin-live"
+fi
+
+# The desktop (Hyprland and the Tripppin shell) unless the person chose "classic"
+# (the sway terminal), or this machine can't run it: three quick failures in a row fall back for this boot.
+desktop() {
+    [ "$(cat "$HOME/.config/tripppin/session" 2>/dev/null)" != classic ] || return 1
+    command -v Hyprland >/dev/null && command -v tripppin-desktop >/dev/null || return 1
+    mkdir -p "$HOME/.config/tripppin"
+    [ -f "$HOME/.config/tripppin/hyprland.conf" ] || : >"$HOME/.config/tripppin/hyprland.conf"
+    tries=0
+    while [ "$tries" -lt 3 ]; do
+        start=$(date +%s)
+        XDG_CURRENT_DESKTOP=Hyprland dbus-run-session Hyprland -c /etc/tripppin/hyprland.conf \
+            >"$XDG_RUNTIME_DIR/hyprland.log" 2>&1
+        [ $? -eq 0 ] && exit 0
+        if [ $(( $(date +%s) - start )) -gt 30 ]; then tries=0; else tries=$((tries + 1)); fi
+        settle
+        wait_for any_card 20
+    done
+    echo "tripppin: the desktop wouldn't start here; using the classic screen. Log: $XDG_RUNTIME_DIR/hyprland.log"
+    return 1
+}
+desktop
 
 cfg=/etc/tripppin/sway.conf
 [ -f "$HOME/.config/tripppin/sway.conf" ] && cfg="$HOME/.config/tripppin/sway.conf"

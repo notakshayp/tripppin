@@ -1,0 +1,178 @@
+//! The Industrial look: graphite or bone, hairlines, one signal colour. Every colour the
+//! desktop draws comes from a `Palette`, so dark and light are the same design.
+
+use iced::{Color, Font, font};
+
+/// The interface face (Inter Tight) and the label face (JetBrains Mono), bundled.
+pub const INTER: &[u8] = include_bytes!("../fonts/InterTight.ttf");
+pub const MONO: &[u8] = include_bytes!("../fonts/JetBrainsMono.ttf");
+
+pub const UI: Font = Font::with_name("Inter Tight");
+pub const UI_BOLD: Font = Font { weight: font::Weight::Semibold, ..UI };
+pub const LABEL: Font = Font::with_name("JetBrains Mono");
+pub const LABEL_BOLD: Font = Font { weight: font::Weight::Bold, ..LABEL };
+
+// --- type scale (px) ---
+/// Mono labels (uppercase; no letter-spacing in iced, so the size does the work).
+pub const T_LABEL: f32 = 12.0;
+/// Secondary text.
+pub const T_SMALL: f32 = 13.5;
+/// Body text (line height 1.45).
+pub const T_BODY: f32 = 15.0;
+pub const T_H3: f32 = 18.0;
+pub const T_H2: f32 = 22.0;
+pub const T_H1: f32 = 28.0;
+/// Line height for body copy.
+pub const LINE: f32 = 1.45;
+
+// --- spacing scale (px) ---
+pub const GAP_S: f32 = 10.0;
+pub const GAP_M: f32 = 14.0;
+pub const GAP_L: f32 = 20.0;
+/// Vertical padding of a list row.
+pub const ROW_V: f32 = 15.0;
+/// Padding inside a panel.
+pub const PANEL: f32 = 22.0;
+/// Smallest hit target.
+pub const HIT: f32 = 36.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Dark,
+    Light,
+}
+
+/// The colours of one theme, named by what they're for.
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    /// The desktop behind everything (the grid is drawn over it).
+    pub ground: Color,
+    pub grid: Color,
+    /// Window and panel bodies, and the darker strips inside them.
+    pub panel: Color,
+    pub inset: Color,
+    pub raised: Color,
+    /// Hairlines: between rows, around windows.
+    pub line: Color,
+    pub line_strong: Color,
+    pub text: Color,
+    pub muted: Color,
+    pub dim: Color,
+    /// Focus, "needs you", progress: the one signal colour.
+    pub signal: Color,
+    /// The AI and the logo's spark.
+    pub spark: Color,
+    /// Text on a signal-coloured fill.
+    pub on_signal: Color,
+    pub shadow: Color,
+}
+
+const fn hex(rgb: u32) -> Color {
+    Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
+}
+
+pub const DARK: Palette = Palette {
+    ground: hex(0x101010),
+    grid: hex(0x1a1a1a),
+    panel: hex(0x151515),
+    inset: hex(0x0c0c0c),
+    raised: hex(0x1f1f1f),
+    line: hex(0x2a2a2a),
+    line_strong: hex(0x3a3a3a),
+    text: hex(0xe8e4dc),
+    muted: hex(0x8a8780),
+    dim: hex(0x55524d),
+    signal: hex(0xff5a1f),
+    spark: hex(0x3ddc84),
+    on_signal: hex(0x0c0c0c),
+    shadow: hex(0x000000),
+};
+
+pub const LIGHT: Palette = Palette {
+    ground: hex(0xe6e3dc),
+    grid: hex(0xdcd8d0),
+    panel: hex(0xf4f2ed),
+    inset: hex(0xebe8e1),
+    raised: hex(0xfbfaf7),
+    line: hex(0xd3cfc6),
+    line_strong: hex(0xb3aea4),
+    text: hex(0x121212),
+    muted: hex(0x6e6b65),
+    dim: hex(0x9a968e),
+    signal: hex(0xff5a1f),
+    spark: hex(0x1f9d55),
+    on_signal: hex(0x0c0c0c),
+    shadow: hex(0x8f8a80),
+};
+
+impl Mode {
+    pub fn palette(self) -> &'static Palette {
+        match self {
+            Mode::Dark => &DARK,
+            Mode::Light => &LIGHT,
+        }
+    }
+
+    /// The saved choice (Settings → Appearance), dark when there is none.
+    pub fn load() -> Mode {
+        let path = trip::paths::config_dir().join("appearance.json");
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| serde_json::from_value(v["mode"].clone()).ok())
+            .unwrap_or_default()
+    }
+}
+
+/// Tells an app when the system light/dark choice changes: a thread looks at the saved file's
+/// modified time once a second and only wakes the window when it moved.
+pub fn watch() -> iced::Subscription<Mode> {
+    iced::Subscription::run(|| {
+        iced::stream::channel(4, async |mut out: iced::futures::channel::mpsc::Sender<Mode>| {
+            use iced::futures::{SinkExt, StreamExt};
+            let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<Mode>();
+            std::thread::spawn(move || {
+                let path = trip::paths::config_dir().join("appearance.json");
+                let stamp = || std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                let mut last = stamp();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    let now = stamp();
+                    if now != last {
+                        last = now;
+                        if tx.unbounded_send(Mode::load()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            while let Some(m) = rx.next().await {
+                if out.send(m).await.is_err() {
+                    break;
+                }
+            }
+        })
+    })
+}
+
+/// An iced theme carrying the palette, for the widgets that read it.
+pub fn iced_theme(mode: Mode) -> iced::Theme {
+    let p = mode.palette();
+    iced::Theme::custom(
+        match mode {
+            Mode::Dark => "Tripppin dark",
+            Mode::Light => "Tripppin light",
+        }
+        .to_string(),
+        iced::theme::Palette {
+            background: p.panel,
+            text: p.text,
+            primary: p.signal,
+            success: p.spark,
+            warning: p.signal,
+            danger: p.signal,
+        },
+    )
+}

@@ -1,0 +1,567 @@
+//! The desktops overview (Super+Tab): a full-screen overlay with a card per desktop, each
+//! showing its windows in miniature, and the current desktop's windows laid out large below.
+//!
+//! It is drawn by the running shell as one more layer surface. `tripppin-desktop shell --overview`
+//! tells the shell to toggle it through a small unix socket (`$XDG_RUNTIME_DIR/tripppin-shell.sock`);
+//! when no shell is running the same overlay runs as a program of its own.
+//!
+//! The state, drawing and Hyprland calls are plain code; only putting it on screen is Linux-only.
+
+use super::hypr;
+use crate::kit::{self, El};
+use crate::spring::Spring;
+use crate::theme::{LABEL, LABEL_BOLD, Mode, Palette, UI_BOLD};
+use iced::futures::{SinkExt, StreamExt};
+use iced::widget::{Space, button, column, container, image, mouse_area, responsive, row, stack, svg, text};
+use iced::{Alignment, Background, Border, Color, Length, Padding, Size, Subscription, event, keyboard};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const DEFAULT_NAMES: [&str; 9] = ["WORK", "RESEARCH", "MUSIC", "MAIL", "CHAT", "NOTES", "PLAY", "READ", "SPARE"];
+const CARD_H: f32 = 200.0;
+/// Two clicks on a label within this long rename the desktop.
+const DOUBLE: Duration = Duration::from_millis(450);
+
+// ---- data -------------------------------------------------------------------------------
+
+/// One window, with where it sits on its monitor.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Win {
+    pub address: String,
+    pub class: String,
+    pub title: String,
+    pub workspace: i64,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Everything the overview needs from Hyprland, fetched in one go.
+#[derive(Clone, Debug, Default)]
+pub struct Data {
+    pub wins: Vec<Win>,
+    pub workspaces: Vec<i64>,
+    pub current: i64,
+    /// The focused monitor's size in logical pixels.
+    pub monitor: (f32, f32),
+    /// The address of the window with focus.
+    pub focused: String,
+    pub icons: HashMap<String, Option<PathBuf>>,
+}
+
+pub fn parse_wins(s: &str) -> Vec<Win> {
+    let v: Value = serde_json::from_str(s).unwrap_or(Value::Null);
+    let n = |c: &Value, k: &str, i: usize| c[k][i].as_f64().unwrap_or(0.0) as f32;
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["mapped"].as_bool().unwrap_or(true))
+        .map(|c| Win {
+            address: c["address"].as_str().unwrap_or_default().into(),
+            class: c["class"].as_str().unwrap_or_default().into(),
+            title: c["title"].as_str().unwrap_or_default().into(),
+            workspace: c["workspace"]["id"].as_i64().unwrap_or(0),
+            x: n(c, "at", 0),
+            y: n(c, "at", 1),
+            w: n(c, "size", 0),
+            h: n(c, "size", 1),
+        })
+        .filter(|w| !w.class.is_empty() && w.workspace > 0)
+        .collect()
+}
+
+/// The focused monitor's logical size (pixels divided by its scale).
+pub fn parse_monitor(s: &str) -> (f32, f32) {
+    let v: Value = serde_json::from_str(s).unwrap_or(Value::Null);
+    let all = v.as_array().cloned().unwrap_or_default();
+    let m = all.iter().find(|m| m["focused"].as_bool().unwrap_or(false)).or_else(|| all.first());
+    m.map_or((0.0, 0.0), |m| {
+        let scale = m["scale"].as_f64().unwrap_or(1.0).max(0.1) as f32;
+        (m["width"].as_f64().unwrap_or(0.0) as f32 / scale, m["height"].as_f64().unwrap_or(0.0) as f32 / scale)
+    })
+}
+
+/// Asks Hyprland; `None` when it isn't running.
+pub fn fetch() -> Option<Data> {
+    let wins = parse_wins(&hypr::request("j/clients").ok()?);
+    let workspaces = hypr::parse_workspaces(&hypr::request("j/workspaces").ok()?);
+    let current = hypr::parse_active_workspace(&hypr::request("j/activeworkspace").ok()?);
+    let monitor = parse_monitor(&hypr::request("j/monitors").ok()?);
+    let focused = serde_json::from_str::<Value>(&hypr::request("j/activewindow").ok()?)
+        .ok()
+        .and_then(|v| v["address"].as_str().map(String::from))
+        .unwrap_or_default();
+    let mut icons = HashMap::new();
+    for w in &wins {
+        icons.entry(w.class.to_lowercase()).or_insert_with(|| {
+            let name = super::dock::icon_name(&w.class, "").unwrap_or_else(|| w.class.to_lowercase());
+            super::dock::find_icon(&name)
+        });
+    }
+    Some(Data { wins, workspaces, current, monitor, focused, icons })
+}
+
+/// Where each of `n` windows goes inside a `w` by `h` area: their real places on the monitor
+/// when known, otherwise equal columns.
+pub fn place(wins: &[&Win], monitor: (f32, f32), w: f32, h: f32) -> Vec<(f32, f32, f32, f32)> {
+    let n = wins.len().max(1) as f32;
+    let known = monitor.0 > 0.0 && monitor.1 > 0.0 && wins.iter().all(|c| c.w > 0.0 && c.h > 0.0);
+    wins.iter()
+        .enumerate()
+        .map(|(i, c)| {
+            if known {
+                (c.x / monitor.0 * w, c.y / monitor.1 * h, c.w / monitor.0 * w, c.h / monitor.1 * h)
+            } else {
+                (i as f32 * w / n, 0.0, w / n, h)
+            }
+        })
+        .collect()
+}
+
+// ---- desktop names ----------------------------------------------------------------------
+
+fn names_path() -> PathBuf {
+    trip::paths::config_dir().join("desktops.json")
+}
+
+/// `desktops.json` is a list of names, the first for desktop 1.
+pub fn parse_names(s: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(s).unwrap_or_default()
+}
+
+pub fn load_names() -> Vec<String> {
+    std::fs::read_to_string(names_path()).map(|s| parse_names(&s)).unwrap_or_default()
+}
+
+pub(super) fn name_of(names: &[String], id: i64) -> String {
+    let i = (id - 1).max(0) as usize;
+    names
+        .get(i)
+        .filter(|n| !n.is_empty())
+        .cloned()
+        .or_else(|| DEFAULT_NAMES.get(i).map(|n| n.to_string()))
+        .unwrap_or_else(|| format!("DESKTOP {id}"))
+}
+
+pub(super) fn save_names(names: &[String]) {
+    let path = names_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(s) = serde_json::to_string_pretty(names) {
+        let _ = std::fs::write(path, s);
+    }
+}
+
+// ---- the socket -------------------------------------------------------------------------
+
+/// `$XDG_RUNTIME_DIR/<name>.sock`.
+pub fn sock_path(name: &str) -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join(format!("{name}.sock")))
+}
+
+/// Sends one line to whoever listens on `name`; false when nobody does.
+pub fn signal(name: &str, line: &str) -> bool {
+    let Some(path) = sock_path(name) else { return false };
+    UnixStream::connect(path).and_then(|mut s| s.write_all(format!("{line}\n").as_bytes())).is_ok()
+}
+
+/// Lines sent to the socket `name`, as a stream (a thread accepts, this forwards).
+pub fn requests(name: &'static str) -> impl iced::futures::Stream<Item = String> {
+    iced::stream::channel(4, async move |mut out: iced::futures::channel::mpsc::Sender<String>| {
+        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<String>();
+        if let Some(path) = sock_path(name) {
+            let _ = std::fs::remove_file(&path);
+            if let Ok(l) = UnixListener::bind(&path) {
+                std::thread::spawn(move || {
+                    for conn in l.incoming().flatten() {
+                        let mut line = String::new();
+                        if BufReader::new(conn).read_line(&mut line).is_ok()
+                            && tx.unbounded_send(line.trim().into()).is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+        while let Some(line) = rx.next().await {
+            if out.send(line).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+// ---- state ------------------------------------------------------------------------------
+
+pub struct Overview {
+    pub mode: Mode,
+    data: Data,
+    names: Vec<String>,
+    /// 0 to 1 as the cards come in.
+    enter: Spring,
+    /// The desktop being renamed, and what is typed so far.
+    rename: Option<(i64, String)>,
+    last_label_click: Option<(i64, Instant)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Ev {
+    Frame(Instant),
+    Data(Option<Data>),
+    /// A card was clicked: go there.
+    Go(i64),
+    /// A window was clicked: focus it.
+    Focus(String),
+    /// A card's label was clicked (twice renames).
+    Label(i64),
+    Key(keyboard::Event),
+}
+
+/// What the host should do after an event.
+#[derive(PartialEq, Debug)]
+pub enum Act {
+    None,
+    Close,
+}
+
+impl Overview {
+    pub fn new(mode: Mode) -> Self {
+        let mut enter = Spring::new(0.0);
+        enter.to(1.0);
+        Overview { mode, data: Data::default(), names: load_names(), enter, rename: None, last_label_click: None }
+    }
+
+    pub fn moving(&self) -> bool {
+        self.enter.moving()
+    }
+
+    pub fn update(&mut self, ev: Ev) -> Act {
+        match ev {
+            Ev::Frame(now) => self.enter.tick(now),
+            Ev::Data(Some(d)) => self.data = d,
+            Ev::Data(None) => {}
+            Ev::Go(n) => {
+                std::thread::spawn(move || hypr::dispatch(&format!("workspace {n}")));
+                return Act::Close;
+            }
+            Ev::Focus(address) => {
+                std::thread::spawn(move || hypr::dispatch(&format!("focuswindow address:{address}")));
+                return Act::Close;
+            }
+            Ev::Label(id) => {
+                let now = Instant::now();
+                match self.last_label_click {
+                    Some((last, at)) if last == id && now.duration_since(at) < DOUBLE => {
+                        self.rename = Some((id, name_of(&self.names, id)));
+                        self.last_label_click = None;
+                    }
+                    _ => self.last_label_click = Some((id, now)),
+                }
+            }
+            Ev::Key(keyboard::Event::KeyPressed { key, text, .. }) => {
+                use keyboard::key::Named;
+                match (&mut self.rename, key.as_ref()) {
+                    (None, keyboard::Key::Named(Named::Escape)) => return Act::Close,
+                    (Some(_), keyboard::Key::Named(Named::Escape)) => self.rename = None,
+                    (Some((id, buf)), keyboard::Key::Named(Named::Enter)) => {
+                        let (id, name) = (*id, buf.trim().to_uppercase());
+                        let i = (id - 1).max(0) as usize;
+                        if self.names.len() <= i {
+                            let want = i + 1;
+                            let have = self.names.len();
+                            self.names.extend((have..want).map(|j| name_of(&[], j as i64 + 1)));
+                        }
+                        self.names[i] = name;
+                        save_names(&self.names);
+                        self.rename = None;
+                    }
+                    (Some((_, buf)), keyboard::Key::Named(Named::Backspace)) => {
+                        buf.pop();
+                    }
+                    (Some((_, buf)), _) => {
+                        if let Some(t) = text {
+                            buf.extend(t.chars().filter(|c| !c.is_control()).take(14usize.saturating_sub(buf.len())));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ev::Key(_) => {}
+        }
+        Act::None
+    }
+}
+
+/// What the overview listens for while it is open.
+pub fn subscription(o: &Overview, frames: bool) -> Subscription<Ev> {
+    let mut subs = vec![event::listen_with(|e, _, _| match e {
+        iced::Event::Keyboard(k) => Some(Ev::Key(k)),
+        _ => None,
+    })];
+    if frames && o.moving() {
+        subs.push(iced::window::frames().map(Ev::Frame));
+    }
+    Subscription::batch(subs)
+}
+
+// ---- drawing ----------------------------------------------------------------------------
+
+fn fade(c: Color, a: f32) -> Color {
+    Color { a: c.a * a.clamp(0.0, 1.0), ..c }
+}
+
+fn fill(c: Color) -> container::Style {
+    container::Style { background: Some(Background::Color(c)), ..Default::default() }
+}
+
+fn outline(c: Color) -> Border {
+    Border { color: c, width: 1.0, radius: 0.0.into() }
+}
+
+fn icon<'a, M: 'a>(path: Option<&PathBuf>, size: f32, a: f32) -> El<'a, M> {
+    match path {
+        Some(p) if p.extension().is_some_and(|e| e == "svg") => {
+            svg(svg::Handle::from_path(p)).width(size).height(size).opacity(a).into()
+        }
+        Some(p) => image(image::Handle::from_path(p)).width(size).height(size).opacity(a).into(),
+        None => Space::new().width(size).height(size).into(),
+    }
+}
+
+pub fn view(o: &Overview) -> El<'_, Ev> {
+    let p = o.mode.palette();
+    let d = &o.data;
+
+    // The cards: every desktop that exists, the current one if it is empty, then a new one.
+    let mut ids = d.workspaces.clone();
+    if !ids.contains(&d.current) {
+        ids.push(d.current);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let new_id = ids.last().copied().unwrap_or(0) + 1;
+    let n = ids.len() + 1;
+    let cards = ids.iter().map(|&id| (id, false)).chain(std::iter::once((new_id, true)));
+    let mut strip = row![].spacing(24);
+    for (i, (id, new)) in cards.enumerate() {
+        // Each card starts a little after the one before it.
+        let t = (o.enter.value * (1.0 + 0.12 * n as f32) - 0.12 * i as f32).clamp(0.0, 1.0);
+        strip = strip.push(card(o, p, id, new, t));
+    }
+
+    let head = row![
+        text("Desktops").font(UI_BOLD).size(34).color(fade(p.text, o.enter.value)),
+        Space::new().width(Length::Fill),
+        text("SUPER TAB · ESC TO CLOSE · DOUBLE-CLICK A NAME TO RENAME")
+            .font(LABEL)
+            .size(11)
+            .color(fade(p.dim, o.enter.value)),
+    ]
+    .align_y(Alignment::End);
+
+    let big = responsive(move |size| big_view(o, p, size));
+    container(
+        column![
+            head,
+            kit::rule(fade(p.line, o.enter.value)),
+            Space::new().height(8),
+            strip,
+            Space::new().height(8),
+            container(big)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style { border: outline(p.line), ..Default::default() })
+        ]
+        .spacing(14),
+    )
+    .padding(Padding { top: 36.0, right: 40.0, bottom: 40.0, left: 40.0 })
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(move |_| fill(p.inset))
+    .into()
+}
+
+fn card<'a>(o: &'a Overview, p: &'static Palette, id: i64, new: bool, t: f32) -> El<'a, Ev> {
+    let d = &o.data;
+    let here = id == d.current;
+    let wins: Vec<&Win> = d.wins.iter().filter(|w| w.workspace == id).collect();
+    let tone = if here { p.signal } else { p.text };
+    let name = match &o.rename {
+        Some((r, buf)) if *r == id => format!("{buf}_"),
+        _ if new => "NEW".into(),
+        _ => name_of(&o.names, id),
+    };
+    let label_c = if matches!(&o.rename, Some((r, _)) if *r == id) { p.signal } else { tone };
+    let count = if wins.is_empty() { "+ NEW".to_string() } else { format!("{} WIN", wins.len()) };
+    let label = mouse_area(
+        row![
+            text(format!("{id:02} / {name}")).font(LABEL).size(11).color(fade(label_c, t)),
+            Space::new().width(Length::Fill),
+            text(count).font(LABEL).size(11).color(fade(p.dim, t)),
+        ]
+        .width(Length::Fill),
+    )
+    .on_press(Ev::Label(id));
+
+    let minis = responsive(move |size| {
+        let (w, h) = (size.width - 16.0, size.height - 16.0);
+        let spots = place(&wins, d.monitor, w, h);
+        let mut layers = stack![Space::new().width(Length::Fill).height(Length::Fill)];
+        for (c, (x, y, ww, hh)) in wins.iter().zip(spots) {
+            let ic = d.icons.get(&c.class.to_lowercase()).and_then(|i| i.as_ref());
+            let mini = container(
+                row![icon(ic, 14.0, t), text(c.class.to_uppercase()).font(LABEL).size(9).color(fade(p.muted, t))]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            )
+            .padding(6)
+            .width((ww - 4.0).max(8.0))
+            .height((hh - 4.0).max(8.0))
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(fade(p.raised, t))),
+                border: outline(fade(p.line_strong, t)),
+                ..Default::default()
+            });
+            layers = layers.push(container(mini).padding(Padding {
+                left: 8.0 + x + 2.0,
+                top: 8.0 + y + 2.0,
+                right: 0.0,
+                bottom: 0.0,
+            }));
+        }
+        layers.into()
+    });
+    let body = container(minis).width(Length::Fill).height(CARD_H).style(move |_| container::Style {
+        background: Some(Background::Color(fade(if new { p.ground } else { p.panel }, t))),
+        border: outline(fade(if here { p.signal } else { p.line }, t)),
+        ..Default::default()
+    });
+    let go = button(body).padding(0).width(Length::Fill).on_press(Ev::Go(id)).style(|_, _| button::Style::default());
+    // The card rises into place as it fades in.
+    column![label, go]
+        .spacing(10)
+        .width(Length::Fill)
+        .padding(Padding { top: 24.0 * (1.0 - t), ..Padding::ZERO })
+        .into()
+}
+
+/// The current desktop's windows, large.
+fn big_view<'a>(o: &'a Overview, p: &'static Palette, size: Size) -> El<'a, Ev> {
+    let d = &o.data;
+    let a = o.enter.value;
+    let wins: Vec<&Win> = d.wins.iter().filter(|w| w.workspace == d.current).collect();
+    if wins.is_empty() {
+        return container(
+            text("EMPTY DESKTOP — OPEN SOMETHING, OR PICK ANOTHER").font(LABEL).size(11).color(fade(p.dim, a)),
+        )
+        .center(Length::Fill)
+        .into();
+    }
+    let (w, h) = (size.width - 16.0, size.height - 16.0);
+    let spots = place(&wins, d.monitor, w, h);
+    let mut layers = stack![Space::new().width(Length::Fill).height(Length::Fill)];
+    for (i, (c, (x, y, ww, hh))) in wins.iter().zip(spots).enumerate() {
+        let ic = d.icons.get(&c.class.to_lowercase()).and_then(|i| i.as_ref());
+        let (bg, fg, edge) =
+            if c.address == d.focused { (p.signal, p.on_signal, p.signal) } else { (p.raised, p.text, p.line_strong) };
+        let strip = container(
+            row![
+                icon(ic, 14.0, a),
+                text(format!("W.{:02} {}", i + 1, c.class.to_uppercase())).font(LABEL_BOLD).size(10.5).color(fg)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding(Padding::from([0.0, 8.0]))
+        .height(26)
+        .width(Length::Fill)
+        .align_y(Alignment::Center)
+        .style(move |_| fill(fade(bg, a)));
+        let title = container(text(c.title.clone()).font(LABEL).size(10.5).color(fade(p.muted, a))).padding(10);
+        let win = button(container(column![strip, title]).width(Length::Fill).height(Length::Fill).style(move |_| {
+            container::Style {
+                background: Some(Background::Color(fade(p.panel, a))),
+                border: outline(fade(edge, a)),
+                ..Default::default()
+            }
+        }))
+        .padding(0)
+        .width((ww - 8.0).max(20.0))
+        .height((hh - 8.0).max(20.0))
+        .on_press(Ev::Focus(c.address.clone()))
+        .style(|_, _| button::Style::default());
+        layers = layers.push(container(win).padding(Padding {
+            left: 8.0 + x + 4.0,
+            top: 8.0 + y + 4.0,
+            right: 0.0,
+            bottom: 0.0,
+        }));
+    }
+    layers.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_windows_with_their_places() {
+        let s = r#"[
+            {"address":"0xa","mapped":true,"class":"firefox","title":"x","workspace":{"id":2},"at":[8,48],"size":[940,732]},
+            {"address":"0xb","mapped":true,"class":"","title":"y","workspace":{"id":2},"at":[0,0],"size":[1,1]},
+            {"address":"0xc","mapped":true,"class":"code","title":"z","workspace":{"id":-99},"at":[0,0],"size":[1,1]}
+        ]"#;
+        let w = parse_wins(s);
+        assert_eq!(w.len(), 1);
+        assert_eq!((w[0].address.as_str(), w[0].workspace, w[0].w), ("0xa", 2, 940.0));
+        assert_eq!(parse_monitor(r#"[{"width":2880,"height":1800,"scale":2.0,"focused":true}]"#), (1440.0, 900.0));
+    }
+
+    #[test]
+    fn windows_scale_into_a_card_or_fall_back_to_columns() {
+        let a = Win { w: 720.0, h: 900.0, ..Default::default() };
+        let b = Win { x: 720.0, w: 720.0, h: 900.0, ..Default::default() };
+        let spots = place(&[&a, &b], (1440.0, 900.0), 200.0, 100.0);
+        assert_eq!(spots, vec![(0.0, 0.0, 100.0, 100.0), (100.0, 0.0, 100.0, 100.0)]);
+        let blank = Win::default();
+        assert_eq!(place(&[&blank, &blank], (0.0, 0.0), 200.0, 100.0)[1], (100.0, 0.0, 100.0, 100.0));
+    }
+
+    #[test]
+    fn names_come_from_the_file_then_the_defaults() {
+        let names = parse_names(r#"["HOME",""]"#);
+        assert_eq!(name_of(&names, 1), "HOME");
+        assert_eq!(name_of(&names, 2), "RESEARCH");
+        assert_eq!(name_of(&names, 12), "DESKTOP 12");
+        assert!(parse_names("nope").is_empty());
+    }
+
+    #[test]
+    fn a_second_click_on_a_label_renames_and_enter_saves_nothing_when_escaped() {
+        let mut o = Overview::new(Mode::Dark);
+        o.update(Ev::Label(1));
+        assert!(o.rename.is_none());
+        o.update(Ev::Label(1));
+        assert_eq!(o.rename.as_ref().map(|r| r.1.as_str()), Some("WORK"));
+        let esc = keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::default(),
+            text: None,
+            repeat: false,
+        };
+        assert_eq!(o.update(Ev::Key(esc.clone())), Act::None);
+        assert!(o.rename.is_none());
+        assert_eq!(o.update(Ev::Key(esc)), Act::Close);
+    }
+}

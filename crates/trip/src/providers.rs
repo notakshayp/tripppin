@@ -344,6 +344,8 @@ pub struct Saved {
     pub url: String,
     pub model: String,
     pub key: String,
+    /// The chosen model's context in tokens; 0 when unknown.
+    pub context: usize,
 }
 
 fn saved_file() -> std::path::PathBuf {
@@ -355,7 +357,8 @@ pub fn parse_saved(text: &str) -> Vec<Saved> {
         .filter_map(|l| {
             let mut f = l.split('\t');
             let (url, model, key) = (f.next()?, f.next()?, f.next()?);
-            (!url.is_empty()).then(|| Saved { url: url.into(), model: model.into(), key: key.into() })
+            let context = f.next().and_then(|c| c.trim().parse().ok()).unwrap_or(0);
+            (!url.is_empty()).then(|| Saved { url: url.into(), model: model.into(), key: key.into(), context })
         })
         .collect()
 }
@@ -372,12 +375,12 @@ pub fn saved_for(url: &str) -> Option<Saved> {
 pub fn save(e: &Endpoint) -> std::io::Result<()> {
     use std::io::Write;
     let mut all: Vec<Saved> = saved().into_iter().filter(|s| s.url != e.url).collect();
-    all.push(Saved { url: e.url.clone(), model: e.model.clone(), key: e.key.clone() });
+    all.push(Saved { url: e.url.clone(), model: e.model.clone(), key: e.key.clone(), context: e.context });
     let file = saved_file();
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let text: String = all.iter().map(|s| format!("{}\t{}\t{}\n", s.url, s.model, s.key)).collect();
+    let text: String = all.iter().map(|s| format!("{}\t{}\t{}\t{}\n", s.url, s.model, s.key, s.context)).collect();
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
@@ -397,12 +400,127 @@ pub fn by_id(id: &str) -> Option<&'static Provider> {
 }
 
 /// A model a provider offers.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RemoteModel {
     /// What requests name it by.
     pub id: String,
     /// What the provider calls it, when it says; otherwise the id.
     pub name: String,
+    /// Context window in tokens, when the provider says (0 when it doesn't).
+    pub context: usize,
+    /// US dollars per million tokens read and written, when the provider says.
+    pub price_in: Option<f64>,
+    pub price_out: Option<f64>,
+}
+
+impl RemoteModel {
+    pub fn new(id: &str, name: &str) -> Self {
+        RemoteModel { id: id.into(), name: name.into(), ..Default::default() }
+    }
+
+    /// "200K", "1M", or "" when unknown.
+    pub fn context_label(&self) -> String {
+        context_label(self.context)
+    }
+
+    /// "FREE" or "$3 / $15 PER M", or `None` when the provider gives no prices.
+    pub fn price_label(&self) -> Option<String> {
+        let (i, o) = (self.price_in?, self.price_out.unwrap_or(self.price_in?));
+        if i == 0.0 && o == 0.0 {
+            return Some("free".into());
+        }
+        let n = |v: f64| if v >= 10.0 || v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v:.2}") };
+        Some(format!("${} / ${} per M", n(i), n(o)))
+    }
+}
+
+/// Tokens as a short word: 8192 is "8K", 200000 is "200K", 1000000 is "1M".
+pub fn context_label(tokens: usize) -> String {
+    match tokens {
+        0 => String::new(),
+        t if t >= 1_000_000 => format!("{}M", (t as f64 / 1_000_000.0 * 10.0).round() / 10.0),
+        t => format!("{}K", (t + 500) / 1000),
+    }
+}
+
+/// What a model's context is taken to be when its provider doesn't say: what the provider's
+/// models are known to have, then 128K for the big clouds, else 32K (your own server, which
+/// may be running something small).
+pub fn fallback_context(url: &str) -> usize {
+    match for_url(url).id {
+        "anthropic" => 200_000,
+        "gemini" => 1_000_000,
+        "openai" | "openrouter" | "huggingface" | "groq" | "mistral" | "deepseek" | "xai" | "together" => 131_072,
+        _ => 32_768,
+    }
+}
+
+const CACHE_SECS: u64 = 4 * 3600;
+
+fn cache_file(p: &Provider) -> std::path::PathBuf {
+    crate::paths::cache_dir().join(format!("models-{}.json", p.id))
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn cache_json(models: &[RemoteModel], at: u64) -> String {
+    let list: Vec<_> = models
+        .iter()
+        .map(|m| {
+            serde_json::json!({ "id": m.id, "name": m.name, "context": m.context, "in": m.price_in, "out": m.price_out })
+        })
+        .collect();
+    serde_json::json!({ "at": at, "models": list }).to_string()
+}
+
+/// Models from a cache file's text, when it is younger than `max_age` seconds at `now`.
+fn cache_parse(text: &str, now: u64, max_age: u64) -> Option<Vec<RemoteModel>> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    if now.saturating_sub(v.get("at")?.as_u64()?) > max_age {
+        return None;
+    }
+    let models: Vec<RemoteModel> = v
+        .get("models")?
+        .as_array()?
+        .iter()
+        .filter_map(|m| {
+            Some(RemoteModel {
+                id: m.get("id")?.as_str()?.into(),
+                name: m.get("name")?.as_str()?.into(),
+                context: m.get("context").and_then(|c| c.as_u64()).unwrap_or(0) as usize,
+                price_in: m.get("in").and_then(|c| c.as_f64()),
+                price_out: m.get("out").and_then(|c| c.as_f64()),
+            })
+        })
+        .collect();
+    (!models.is_empty()).then_some(models)
+}
+
+fn cache_write(p: &Provider, models: &[RemoteModel]) {
+    if p.id == "own" || models.is_empty() {
+        return;
+    }
+    let file = cache_file(p);
+    if let Some(d) = file.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(file, cache_json(models, now_secs()));
+}
+
+/// The provider's models: from the cache when it is a few hours old at most (unless `fresh`),
+/// otherwise asked for (and cached). `true` in the answer means it came from the cache.
+pub fn list_models_cached(e: &Endpoint, fresh: bool) -> Result<(Vec<RemoteModel>, bool)> {
+    let p = for_url(&e.url);
+    if !fresh
+        && p.id != "own"
+        && let Some(m) =
+            std::fs::read_to_string(cache_file(p)).ok().and_then(|t| cache_parse(&t, now_secs(), CACHE_SECS))
+    {
+        return Ok((m, true));
+    }
+    Ok((list_models(e)?, false))
 }
 
 /// Checks the key and lists the chat models it can use, sorted by id. Errors say plainly what
@@ -412,21 +530,31 @@ pub fn list_models(e: &Endpoint) -> Result<Vec<RemoteModel>> {
     if p.id != "own" && e.key.trim().is_empty() {
         bail!("Paste the key from {} first.", p.name);
     }
+    let fallback = fallback_context(&e.url);
+    let fill = |mut m: Vec<RemoteModel>| {
+        for x in &mut m {
+            if x.context == 0 {
+                x.context = fallback;
+            }
+        }
+        cache_write(p, &m);
+        m
+    };
     match p.listing {
         Listing::Models => {
             let suffix = if p.auth == Auth::Anthropic { "/models?limit=1000" } else { "/models" };
             let text = get(e, p.auth, &format!("{}{suffix}", e.url))?;
-            Ok(parse_models(&text))
+            Ok(fill(parse_models(&text)))
         }
         Listing::OpenRouter => {
             get(e, p.auth, &format!("{}/key", e.url))?;
             let text = get(e, p.auth, &format!("{}/models", e.url))?;
-            Ok(parse_models(&text))
+            Ok(fill(parse_models(&text)))
         }
         Listing::Fixed(ids) => {
             let check = Endpoint { model: ids.first().copied().unwrap_or(p.model).to_string(), ..e.clone() };
             crate::model::test_endpoint(&check).map_err(|err| friendly_test_error(&err.to_string(), &e.key))?;
-            Ok(ids.iter().map(|id| RemoteModel { id: id.to_string(), name: id.to_string() }).collect())
+            Ok(ids.iter().map(|id| RemoteModel { context: fallback, ..RemoteModel::new(id, id) }).collect())
         }
     }
 }
@@ -585,13 +713,44 @@ pub fn parse_models(json: &str) -> Vec<RemoteModel> {
                 .and_then(|n| n.as_str())
                 .filter(|n| !n.is_empty() && !n.starts_with("models/"))
                 .map_or_else(|| id.clone(), str::to_string);
-            Some(RemoteModel { id, name })
+            let context =
+                ["context_length", "context_window", "max_context_length", "inputTokenLimit", "max_input_tokens"]
+                    .iter()
+                    .find_map(|k| m.get(k).and_then(|c| c.as_u64()))
+                    .or_else(|| m.pointer("/top_provider/context_length").and_then(|c| c.as_u64()))
+                    .unwrap_or(0) as usize;
+            // OpenRouter prices a token as a string of dollars; Together prices a million.
+            let num = |v: Option<&serde_json::Value>| {
+                v.and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+            };
+            let (price_in, price_out) = if let Some(pr) = m.get("pricing") {
+                match (num(pr.get("prompt")), num(pr.get("completion"))) {
+                    (Some(i), o) => (Some(i * 1e6), o.map(|o| o * 1e6)),
+                    _ => (num(pr.get("input")), num(pr.get("output"))),
+                }
+            } else {
+                (None, None)
+            };
+            let price_in = price_in.map(|v| (v * 1e4).round() / 1e4).filter(|v| *v >= 0.0);
+            let price_out = price_out.map(|v| (v * 1e4).round() / 1e4).filter(|v| *v >= 0.0);
+            Some(RemoteModel { id, name, context, price_in, price_out })
         })
         .filter(|m| !skip.iter().any(|s| m.id.to_lowercase().contains(s)))
         .collect();
     models.sort_by(|a, b| a.id.cmp(&b.id));
     models.dedup_by(|a, b| a.id == b.id);
     models
+}
+
+/// Makes `m` the model in use on the provider at `url` (its key must already be saved), keeping
+/// its context so the memory budget follows it. Applies to the next message.
+pub fn use_model(url: &str, m: &RemoteModel) -> Result<Endpoint> {
+    let saved = saved_for(url).ok_or_else(|| anyhow!("There's no saved key for that provider yet."))?;
+    let context = if m.context > 0 { m.context } else { fallback_context(url) };
+    let e = Endpoint { url: saved.url, model: m.id.clone(), key: saved.key, context };
+    crate::model::set_endpoint(Some(&e))?;
+    save(&e)?;
+    Ok(e)
 }
 
 /// Models whose id or name contains every word of `query`, ignoring case.
@@ -648,7 +807,7 @@ mod tests {
 
     #[test]
     fn picks_a_sensible_default() {
-        let m = |ids: &[&str]| ids.iter().map(|i| RemoteModel { id: i.to_string(), name: i.to_string() }).collect();
+        let m = |ids: &[&str]| ids.iter().map(|i| RemoteModel::new(i, i)).collect();
         let openai: Vec<RemoteModel> = m(&["gpt-4o", "gpt-6.2-astra", "o9"]);
         assert_eq!(default_model(by_id("openai").unwrap(), &openai), Some(1));
         let groq: Vec<RemoteModel> = m(&["gemma2-9b-it", "llama-3.3-70b-versatile", "qwen-3-32b"]);
@@ -722,7 +881,12 @@ mod tests {
         let s = parse_saved("https://api.x.ai/v1\tgrok-4.7\txai-abc\nbroken line\n");
         assert_eq!(
             s,
-            vec![Saved { url: "https://api.x.ai/v1".into(), model: "grok-4.7".into(), key: "xai-abc".into() }]
+            vec![Saved {
+                url: "https://api.x.ai/v1".into(),
+                model: "grok-4.7".into(),
+                key: "xai-abc".into(),
+                context: 0
+            }]
         );
     }
 
@@ -733,10 +897,44 @@ mod tests {
     }
 
     #[test]
+    fn reads_context_and_prices() {
+        let json = r#"{"data":[{"id":"anthropic/claude-sonnet-5-5","name":"Claude","context_length":200000,"pricing":{"prompt":"0.000003","completion":"0.000015"}},{"id":"free/model:free","context_length":32768,"pricing":{"prompt":"0","completion":"0"}},{"id":"plain/model"}]}"#;
+        let m = parse_models(json);
+        let c = m.iter().find(|m| m.id.starts_with("anthropic")).unwrap();
+        assert_eq!((c.context, c.price_in, c.price_out), (200_000, Some(3.0), Some(15.0)));
+        assert_eq!(c.price_label().as_deref(), Some("$3 / $15 per M"));
+        assert_eq!(c.context_label(), "200K");
+        let f = m.iter().find(|m| m.id.starts_with("free")).unwrap();
+        assert_eq!(f.price_label().as_deref(), Some("free"));
+        let p = m.iter().find(|m| m.id.starts_with("plain")).unwrap();
+        assert_eq!((p.context, p.price_label()), (0, None));
+        assert_eq!(context_label(1_000_000), "1M");
+        assert_eq!(context_label(131_072), "131K");
+    }
+
+    #[test]
+    fn unknown_context_falls_back_by_provider() {
+        assert_eq!(fallback_context("https://api.anthropic.com/v1"), 200_000);
+        assert_eq!(fallback_context("https://openrouter.ai/api/v1"), 131_072);
+        assert_eq!(fallback_context("https://generativelanguage.googleapis.com/v1beta/openai"), 1_000_000);
+        assert_eq!(fallback_context("https://api.sarvam.ai/v1"), 32_768);
+        assert_eq!(fallback_context("http://192.168.1.5:8080/v1"), 32_768);
+    }
+
+    #[test]
+    fn the_model_list_cache_expires() {
+        let m = vec![RemoteModel { context: 200_000, price_in: Some(3.0), ..RemoteModel::new("a/b", "A B") }];
+        let text = cache_json(&m, 1000);
+        assert_eq!(cache_parse(&text, 1000 + CACHE_SECS, CACHE_SECS), Some(m));
+        assert_eq!(cache_parse(&text, 1001 + CACHE_SECS, CACHE_SECS), None);
+        assert_eq!(cache_parse("nope", 0, 10), None);
+    }
+
+    #[test]
     fn searches_by_words() {
         let models = vec![
-            RemoteModel { id: "openai/gpt-6-luna".into(), name: "OpenAI: GPT-6 Luna".into() },
-            RemoteModel { id: "anthropic/claude-sonnet-5-5".into(), name: "Claude Sonnet".into() },
+            RemoteModel::new("openai/gpt-6-luna", "OpenAI: GPT-6 Luna"),
+            RemoteModel::new("anthropic/claude-sonnet-5-5", "Claude Sonnet"),
         ];
         assert_eq!(search(&models, "claude son").len(), 1);
         assert_eq!(search(&models, "").len(), 2);

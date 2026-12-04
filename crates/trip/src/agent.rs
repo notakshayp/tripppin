@@ -272,7 +272,7 @@ fn base_tools() -> Value {
 
 const TOOL_NAMES: &str = "reply, exec, job_wait, job_output, job_stop, plan, done, blocked, research, note, store_search, store_install, \
 read_file, write_file, web_search, web_read, pkg_search, pkg_add, pkg_remove, sys_info, list_files, service, \
-widget_create, widget_remove, calendar_add, setting and model_switch";
+widget_create, widget_remove, widget_list, calendar_add, setting and model_switch";
 
 /// A tool call that passed the checks.
 #[derive(Debug, PartialEq)]
@@ -1397,8 +1397,20 @@ fn perform(action: &Action, cancel: &AtomicBool, ui: &mut dyn Ui) -> String {
 /// After an install: opens the apps it added, so "install chromium" ends with it on screen.
 fn open_installed(args: &Value, session: &mut Session, ui: &mut dyn Ui) -> String {
     let names: Vec<String> = args["names"].as_str().unwrap_or("").split_whitespace().map(String::from).collect();
+    let names: Vec<String> = names.iter().map(|n| crate::apk::resolve(n)).collect();
     let apps = crate::apps::of_packages(&names);
     if apps.is_empty() {
+        let siblings: Vec<String> = names
+            .iter()
+            .flat_map(|n| ["qt", "gtk"].map(|s| format!("{n}-{s}")))
+            .filter(|n| crate::apk::search(n).iter().any(|p| &p.name == n))
+            .collect();
+        if !siblings.is_empty() {
+            return format!(
+                "No app with a window came with it: it is the command-line version. The window version is {}; install that with pkg_add.",
+                siblings.join(" or ")
+            );
+        }
         return "No app with a window came with it (it's a command-line program or a library).".into();
     }
     apps.iter()
@@ -1618,7 +1630,7 @@ mod tests {
         }
         let mut s = session_with(h);
         s.turns[0].start = 5;
-        let d = compact(&mut s, 10_500).unwrap();
+        let d = compact(&mut s, 10_900).unwrap();
         assert_eq!(d.steps, ["exec", "exec", "exec"], "the earlier request's step and the two oldest current ones");
         let roles: Vec<String> = s.history.iter().map(|m| m.0["role"].as_str().unwrap().to_string()).collect();
         assert_eq!(roles, ["system", "user", "assistant", "user", "assistant", "tool", "assistant", "tool"]);
@@ -1682,6 +1694,18 @@ mod tests {
         b.learn(100, 10);
         assert_eq!(b.chars_per_token, 4.0, "too small a sample to learn from");
         assert_eq!(Budget::new(1000).room(), 2000);
+    }
+
+    #[test]
+    fn the_budget_follows_the_chosen_models_context() {
+        let mut e =
+            model::Endpoint { url: "https://openrouter.ai/api/v1".into(), model: "a/b".into(), ..Default::default() };
+        let usual = Budget::new(model::remote_info(&e).context);
+        e.context = 200_000;
+        let big = Budget::new(model::remote_info(&e).context);
+        assert_eq!(big.context, 200_000);
+        assert_eq!(big.room(), 200_000 - model::REPLY_TOKENS - 256);
+        assert!(big.compact_at() > usual.compact_at() && usual.compact_at() > Budget::new(32768).compact_at());
     }
 
     #[test]

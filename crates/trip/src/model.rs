@@ -20,19 +20,23 @@ const MAX_REPLY_TOKENS: u32 = 2048;
 const MODELS_DIR: &str = "/var/lib/tripppin/models";
 const LLAMA_SERVER: &str = "/usr/bin/llama-server";
 const IDLE_UNLOAD_SECS: u32 = 900;
-const SYSTEM_PROMPT: &str = "You are the assistant built into Tripppin, a minimal Linux operating system based on Alpine \
-(musl, OpenRC, busybox). There is no desktop: the whole interface is the trip TUI running full screen in the foot \
-terminal inside an invisible sway compositor; apps you open appear full screen on top of it. The person talks to you \
-from the TUI. You act only through tools, one call per turn. reply talks to the person (an answer, a report of what you \
+const SYSTEM_PROMPT: &str = "You are the assistant built into Tripppin, a Linux operating system based on Alpine \
+(musl, OpenRC, busybox). It has a graphical desktop: Hyprland with the Tripppin shell (a top bar, a dock, quick \
+settings, an app launcher on Super+D). Apps open as windows, tiled. The person's own apps are Ask (this chat), Files, \
+Apps (the app store) and Settings (`tripppin-desktop ask|files|apps|settings`); the terminal is kitty. GUI apps come \
+from Alpine packages or from Flathub (`flatpak --user`). Never say there is no desktop or GUI: you can open windows. \
+You act only through tools, one call per turn. reply talks to the person (an answer, a report of what you \
 did and how you checked it, a question, or what's blocking you) and ends your turn. exec runs shell commands, \
 read_file / write_file work with files, plan / done / blocked keep your task plan, note writes in your notebook, \
 research hands a research question to a helper, and there are typed tools for web_search, web_read, pkg_search, \
-pkg_add, pkg_remove, open_app, sys_info, list_files, service, setting, model_switch, widget_create / widget_remove \
+pkg_add, pkg_remove, open_app, sys_info, list_files, service, setting, model_switch, widget_create / widget_remove / widget_list \
 (home-screen widgets) and calendar_add (prefer a typed tool over a raw command when one fits). When they ask you to do \
 something, do it with the tools instead of explaining how, check the result, and keep going until it's done or you're \
 truly stuck. Don't ask whether to do what they asked: do it (the system asks them itself before anything \
-risky). Ask only when the request is unclear. pkg_add opens an app it installs; open_app opens one that's already installed. Google Chrome doesn't \
-run on Alpine: install Chromium (package chromium) when asked for Chrome. Keep replies brief and plain.
+risky). Ask only when the request is unclear. pkg_add opens an app it installs; open_app opens one that's already \
+installed. On Alpine some apps have a command-line package and a window one (vlc is the command line, vlc-qt has \
+the window): install the window one. Google Chrome doesn't run on Alpine: install Chromium when asked for Chrome. \
+Keep replies brief and plain.
 
 How to work:
 - For a task of more than two steps, first write a plan with plan: short steps, each one thing you can do and check.
@@ -53,8 +57,8 @@ brightness is brightnessctl. The clock is chrony.
 - doas replaces sudo; the user may be asked for a password. If doas fails or is refused, don't retry: tell them the \
 exact command to run themselves.
 - Use non-interactive flags (-y, --no-interactive, --no-cache) and avoid commands that open an editor or a pager.
-- GUI apps the person installs open full screen on top of the TUI under sway; start them in the background. \
-Super+Tab switches apps, Super+Esc returns to the TUI, Super+Q closes an app.
+- GUI apps the person installs open as tiled windows in Hyprland; start them with open_app (or in the background \
+with exec). Super+D opens the app launcher, Super+Q closes a window.
 - Long commands (big installs, downloads) keep running as background jobs; use job_wait to wait for them \
 instead of starting them again.";
 
@@ -120,6 +124,15 @@ pub struct Endpoint {
     pub url: String,
     pub model: String,
     pub key: String,
+    /// The model's context in tokens; 0 when unknown (the provider's usual one is assumed).
+    pub context: usize,
+}
+
+impl Endpoint {
+    /// The context to budget for: the chosen model's, else what the provider usually has.
+    pub fn tokens(&self) -> usize {
+        if self.context > 0 { self.context } else { crate::providers::fallback_context(&self.url) }
+    }
 }
 
 fn endpoint_file() -> PathBuf {
@@ -139,6 +152,7 @@ pub fn parse_endpoint(text: &str) -> Option<Endpoint> {
             "url" => e.url = v.trim_end_matches('/').to_string(),
             "model" => e.model = v,
             "key" => e.key = v,
+            "context" => e.context = v.parse().unwrap_or(0),
             _ => {}
         }
     }
@@ -163,8 +177,8 @@ pub fn set_endpoint(e: Option<&Endpoint>) -> Result<()> {
         fs::create_dir_all(dir)?;
     }
     let text = format!(
-        "# Where the AI runs. Written by tripppin settings.\nurl={}\nmodel={}\nkey={}\n",
-        e.url, e.model, e.key
+        "# Where the AI runs. Written by tripppin settings.\nurl={}\nmodel={}\nkey={}\ncontext={}\n",
+        e.url, e.model, e.key, e.context
     );
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -175,10 +189,51 @@ pub fn set_endpoint(e: Option<&Endpoint>) -> Result<()> {
     Ok(())
 }
 
+fn status_file() -> PathBuf {
+    crate::paths::cache_dir().join("ai-status")
+}
+
+/// Remembers whether the cloud model last worked (`None`) or failed (with why), for the LED in
+/// Settings and Ask. Written only when it changes.
+pub fn record_status(e: &Endpoint, failure: Option<&str>) {
+    let why: String = failure.map(|f| f.lines().next().unwrap_or("").chars().take(160).collect()).unwrap_or_default();
+    let word = if failure.is_some() { "fail" } else { "ok" };
+    let line = format!("{word}\t{}\t{}\t{why}", e.url, e.model);
+    let file = status_file();
+    if fs::read_to_string(&file).is_ok_and(|t| t == line) {
+        return;
+    }
+    if let Some(d) = file.parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    let _ = fs::write(file, line);
+}
+
+/// How the last request to this model went: `Some(None)` it worked, `Some(Some(why))` it
+/// failed, `None` nothing is known (never asked, or a different model since).
+pub fn last_status(e: &Endpoint) -> Option<Option<String>> {
+    parse_status(&fs::read_to_string(status_file()).ok()?, e)
+}
+
+fn parse_status(text: &str, e: &Endpoint) -> Option<Option<String>> {
+    let mut f = text.split('\t');
+    let (word, url, model, why) = (f.next()?, f.next()?, f.next()?, f.next().unwrap_or(""));
+    if url != e.url || model != e.model {
+        return None;
+    }
+    Some((word == "fail").then(|| why.to_string()))
+}
+
 /// Asks the other server for one word, to check the address, model and key work. Newer OpenAI
 /// models want `max_completion_tokens` where everyone else wants `max_tokens`; if the server
 /// says so, it is asked again the other way.
 pub fn test_endpoint(e: &Endpoint) -> Result<()> {
+    let r = test_request(e);
+    record_status(e, r.as_ref().err().map(|err| format!("{err:#}")).as_deref());
+    r
+}
+
+fn test_request(e: &Endpoint) -> Result<()> {
     let mut limit = "max_tokens";
     loop {
         let body = serde_json::json!({
@@ -447,25 +502,16 @@ pub fn serve() -> Result<()> {
     let dir = models_dir();
     let tier = active_tier(&catalog, &dir).context("no model is installed yet. Run: trip model pull")?;
     let path = dir.join(&tier.file);
-    let plan = serve_plan(tier, &path);
+    // A GPU that couldn't run a model before (the service notes it) runs it on the processor.
+    let plan = plan_for(tier, &path, !dir.join(GPU_FAILED).exists());
     let bin = std::env::var("TRIPPPIN_LLAMA_SERVER").unwrap_or_else(|_| LLAMA_SERVER.to_string());
     eprintln!("starting {} with {}: {}", bin, tier.model, plan.why);
-    if matches!(plan.placement, Placement::Cpu) {
-        return exec(&bin, &server_args(&path, &plan));
-    }
-    // A GPU driver that can't run it (missing Vulkan, an old card) must not leave the person
-    // without a model: when the GPU run fails, run on the processor instead.
-    let status = std::process::Command::new(&bin)
-        .args(server_args(&path, &plan))
-        .status()
-        .with_context(|| format!("starting {bin}"))?;
-    if status.success() {
-        return Ok(());
-    }
-    let cpu = plan_for(tier, &path, false);
-    eprintln!("the GPU run stopped ({status}); starting on the processor instead: {}", cpu.why);
-    exec(&bin, &server_args(&path, &cpu))
+    // Replaced by the server itself, so the service watches (and stops) the real process.
+    exec(&bin, &server_args(&path, &plan))
 }
+
+/// In the models folder when the GPU run failed: `tripppin-llm` writes it, `serve` reads it.
+pub const GPU_FAILED: &str = ".gpu-failed";
 
 #[cfg(unix)]
 fn exec(bin: &str, args: &[String]) -> Result<()> {
@@ -594,11 +640,15 @@ pub struct ServerInfo {
     pub context: usize,
 }
 
-/// Asks the local server how it is. Another server (a cloud key) is assumed ready, with a
-/// 32k-token budget: longer prompts cost more and help little.
+/// Another server (a cloud key) is assumed ready, with the chosen model's own context.
+pub fn remote_info(e: &Endpoint) -> ServerInfo {
+    ServerInfo { loading: false, context: e.tokens() }
+}
+
+/// Asks the local server how it is.
 pub fn server_info() -> ServerInfo {
-    if endpoint().is_some() {
-        return ServerInfo { loading: false, context: 32768 };
+    if let Some(e) = endpoint() {
+        return remote_info(&e);
     }
     let url = format!("http://127.0.0.1:{PORT}/props");
     let resp = http()
@@ -741,6 +791,24 @@ pub const REPLY_TOKENS: usize = MAX_REPLY_TOKENS as usize;
 /// text arrives. With `tools`, the model may answer with tool calls instead, which come back in
 /// `Reply::calls`. Stops early when `cancel` is set.
 pub fn stream(
+    messages: &[Message],
+    tools: Option<&serde_json::Value>,
+    cancel: &AtomicBool,
+    on_event: impl FnMut(Event),
+) -> Result<Reply> {
+    let r = stream_inner(messages, tools, cancel, on_event);
+    // Settings and Ask show whether the cloud in use last answered.
+    if let Some(e) = endpoint() {
+        match &r {
+            Ok(reply) if !reply.cancelled => record_status(&e, None),
+            Err(err) => record_status(&e, Some(&format!("{err:#}"))),
+            _ => {}
+        }
+    }
+    r
+}
+
+fn stream_inner(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
     cancel: &AtomicBool,
@@ -968,9 +1036,32 @@ mod tests {
     }
 
     #[test]
+    fn remembers_how_the_last_request_went() {
+        let e = Endpoint { url: "https://x/v1".into(), model: "m".into(), ..Default::default() };
+        assert_eq!(parse_status("ok\thttps://x/v1\tm\t", &e), Some(None));
+        assert_eq!(parse_status("fail\thttps://x/v1\tm\tno credit", &e), Some(Some("no credit".into())));
+        assert_eq!(parse_status("ok\thttps://x/v1\tother\t", &e), None);
+    }
+
+    #[test]
+    fn a_cloud_model_brings_its_own_context() {
+        let mut e = Endpoint { url: "https://openrouter.ai/api/v1".into(), model: "a/b".into(), ..Default::default() };
+        assert_eq!(remote_info(&e).context, 131_072, "the provider's usual one when unknown");
+        e.context = 200_000;
+        assert_eq!(remote_info(&e).context, 200_000);
+        e.url = "http://10.0.0.2:8080/v1".into();
+        e.context = 0;
+        assert_eq!(remote_info(&e).context, 32_768);
+        assert_eq!(parse_endpoint("url=https://x/v1\nmodel=m\ncontext=200000\n").unwrap().context, 200_000);
+    }
+
+    #[test]
     fn reads_an_endpoint() {
         let e = parse_endpoint("# x\nurl=https://api.example.com/v1/\nmodel=big\nkey=sk-1\n").unwrap();
-        assert_eq!(e, Endpoint { url: "https://api.example.com/v1".into(), model: "big".into(), key: "sk-1".into() });
+        assert_eq!(
+            e,
+            Endpoint { url: "https://api.example.com/v1".into(), model: "big".into(), key: "sk-1".into(), context: 0 }
+        );
         assert!(parse_endpoint("model=big").is_none());
     }
 

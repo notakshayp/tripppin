@@ -1,0 +1,93 @@
+//! `tripppin-desktop`: the shell and the apps. One binary; the first argument picks what to run.
+
+mod apps;
+mod ask;
+mod files;
+mod installer;
+// The toolkit is shared by every screen; each uses part of it.
+#[allow(dead_code)]
+mod kit;
+mod lock;
+mod picker;
+mod settings;
+mod shell;
+mod shot;
+#[allow(dead_code)]
+mod spring;
+#[allow(dead_code)]
+mod theme;
+
+use clap::{Parser, Subcommand};
+
+#[derive(Parser)]
+#[command(name = "tripppin-desktop", about = "The Tripppin desktop and its apps")]
+struct Cli {
+    /// Save one frame of the window to this PNG and quit.
+    #[arg(long, global = true, value_name = "FILE")]
+    shot: Option<std::path::PathBuf>,
+    #[command(subcommand)]
+    what: What,
+}
+
+#[derive(Subcommand)]
+enum What {
+    /// Ask: chats with the AI, in tabs.
+    Ask {
+        /// Open a new chat with this request and send it.
+        #[arg(long)]
+        prompt: Option<String>,
+        /// Open a "NEW WIDGET" chat that builds a desktop widget from a description.
+        #[arg(long)]
+        widget: bool,
+    },
+    /// Files.
+    Files {
+        /// The folder to open (default: home).
+        path: Option<String>,
+    },
+    /// Apps: find, get, open, update and remove.
+    Apps {
+        /// What to search for.
+        query: Option<String>,
+    },
+    /// The desktop shell: top bar, dock, quick settings and the notification log (Wayland).
+    Shell {
+        /// Toggle the desktops overview (opens it, or closes it if it is open).
+        #[arg(long)]
+        overview: bool,
+        /// Show the layout keypad for the focused desktop.
+        #[arg(long)]
+        layouts: bool,
+        /// Toggle the app launcher (Super+D).
+        #[arg(long)]
+        apps: bool,
+        /// Toggle focus mode: the focused window takes the screen, the rest go on a shelf (Super+F).
+        #[arg(long)]
+        focus: bool,
+    },
+    /// Lock the screen (Wayland session lock; asks for the account password).
+    Lock,
+    /// The installer (the live ISO opens it on start).
+    Installer,
+    /// Settings.
+    Settings {
+        /// The page to open, e.g. appearance.
+        page: Option<String>,
+    },
+}
+
+fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    if let Some(path) = cli.shot {
+        shot::set(path);
+    }
+    match cli.what {
+        What::Ask { prompt, widget } => ask::run(prompt, widget),
+        What::Files { path } => files::run(path.as_deref()),
+        What::Apps { query } => apps::run(query),
+        What::Shell { overview, layouts, apps, focus } => shell::run_with(overview, layouts, apps, focus),
+        What::Lock => lock::run(),
+        What::Installer => installer::run(),
+        What::Settings { page } => settings::run(page.as_deref()),
+    }
+}

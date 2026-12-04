@@ -1,0 +1,199 @@
+//! Arrange mode: one transparent full-screen surface above the windows, with an orange frame per
+//! widget. Drag a frame to move it (snapping to the 40 px grid), the corner to resize in cells, the
+//! x to remove. The pointer is followed on this stationary surface, so the widgets underneath can
+//! move freely while it is dragged. Esc or Done leaves.
+
+use crate::grid::{self, Cells, Zone};
+use crate::host::{self, Host};
+use gtk::prelude::*;
+use gtk4 as gtk;
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+struct Frame {
+    id: String,
+    overlay: gtk::Overlay,
+    cells: Cells,
+}
+
+pub struct Canvas {
+    win: gtk::Window,
+    fixed: gtk::Fixed,
+    frames: RefCell<Vec<Frame>>,
+}
+
+impl Canvas {
+    /// A widget went away (removed here, or its folder deleted).
+    pub fn forget(&self, id: &str) {
+        let mut frames = self.frames.borrow_mut();
+        if let Some(i) = frames.iter().position(|f| f.id == id) {
+            let f = frames.remove(i);
+            self.fixed.remove(&f.overlay);
+        }
+    }
+}
+
+fn frame_for(title: &str, c: Cells) -> gtk::Overlay {
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    body.add_css_class("tw-frame");
+    let ov = gtk::Overlay::new();
+    ov.set_child(Some(&body));
+    let tag = gtk::Label::new(Some(&title.to_uppercase()));
+    tag.add_css_class("tw-tag");
+    tag.set_halign(gtk::Align::Start);
+    tag.set_valign(gtk::Align::Start);
+    let x = gtk::Label::new(Some("\u{d7}"));
+    x.add_css_class("tw-x");
+    x.set_halign(gtk::Align::End);
+    x.set_valign(gtk::Align::Start);
+    let grip = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    grip.add_css_class("tw-grip");
+    grip.set_halign(gtk::Align::End);
+    grip.set_valign(gtk::Align::End);
+    for w in [tag.upcast_ref::<gtk::Widget>(), x.upcast_ref(), grip.upcast_ref()] {
+        w.set_can_target(false);
+        ov.add_overlay(w);
+    }
+    body.set_can_target(false);
+    ov.set_can_target(false);
+    let (_, _, w, h) = c.px();
+    ov.set_size_request(w, h);
+    ov
+}
+
+fn size_in_cells(win: &gtk::Window) -> (i32, i32) {
+    let c = trip::webwidget::CELL as i32;
+    let (w, h) = (win.width() / c, win.height() / c);
+    if w > 0 && h > 0 { (w, h) } else { (48, 27) }
+}
+
+pub fn enter(host: &Rc<Host>) {
+    let win = gtk::Window::new();
+    win.set_decorated(false);
+    win.add_css_class("tw");
+    win.add_css_class("tw-canvas");
+    win.init_layer_shell();
+    win.set_layer(Layer::Top);
+    win.set_namespace(Some("tripppin-widgets-arrange"));
+    for e in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+        win.set_anchor(e, true);
+    }
+    win.set_exclusive_zone(-1);
+    win.set_keyboard_mode(KeyboardMode::Exclusive);
+
+    let fixed = gtk::Fixed::new();
+    let canvas = Rc::new(Canvas { win: win.clone(), fixed: fixed.clone(), frames: RefCell::new(Vec::new()) });
+    for (id, title, c) in host.placed() {
+        let ov = frame_for(&title, c);
+        let (x, y, _, _) = c.px();
+        fixed.put(&ov, x as f64, y as f64);
+        canvas.frames.borrow_mut().push(Frame { id, overlay: ov, cells: c });
+    }
+
+    // The note at the top, with a way out for the mouse.
+    let banner = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    banner.add_css_class("tw-banner");
+    banner.set_halign(gtk::Align::Center);
+    banner.set_valign(gtk::Align::Start);
+    banner.set_margin_top(56);
+    banner.append(&gtk::Label::new(Some(
+        "ARRANGING WIDGETS  \u{b7}  DRAG TO MOVE  \u{b7}  CORNER TO RESIZE  \u{b7}  ESC TO FINISH",
+    )));
+    let done = gtk::Button::with_label("DONE");
+    banner.append(&done);
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(&fixed));
+    overlay.add_overlay(&banner);
+    win.set_child(Some(&overlay));
+
+    {
+        let hw = Rc::downgrade(host);
+        done.connect_clicked(move |_| {
+            if let Some(h) = hw.upgrade() {
+                leave(&h);
+            }
+        });
+        let hw = Rc::downgrade(host);
+        let key = gtk::EventControllerKey::new();
+        key.connect_key_pressed(move |_, k, _, _| {
+            if k == gtk::gdk::Key::Escape
+                && let Some(h) = hw.upgrade()
+            {
+                leave(&h);
+            }
+            gtk::glib::Propagation::Proceed
+        });
+        win.add_controller(key);
+    }
+
+    // What is being dragged: the frame, which part, and where it started.
+    let state: Rc<RefCell<Option<(usize, Zone, Cells)>>> = Rc::new(RefCell::new(None));
+    let drag = gtk::GestureDrag::new();
+    drag.set_button(1);
+    {
+        let (canvas, state) = (canvas.clone(), state.clone());
+        drag.connect_drag_begin(move |_, x, y| {
+            let frames = canvas.frames.borrow();
+            let rects: Vec<Cells> = frames.iter().map(|f| f.cells).collect();
+            *state.borrow_mut() = grid::hit(&rects, x, y).map(|(i, z)| (i, z, rects[i]));
+        });
+    }
+    {
+        let (canvas, state, host) = (canvas.clone(), state.clone(), Rc::downgrade(host));
+        drag.connect_drag_update(move |_, dx, dy| {
+            let Some((idx, zone, start)) = *state.borrow() else { return };
+            let (cols, rows) = size_in_cells(&canvas.win);
+            let target = match zone {
+                Zone::Body => grid::moved(start, dx, dy, cols, rows),
+                Zone::Corner => grid::resized(start, dx, dy, cols, rows),
+                Zone::Close => return,
+            };
+            let mut frames = canvas.frames.borrow_mut();
+            if frames[idx].cells == target
+                || frames.iter().enumerate().any(|(i, f)| i != idx && f.cells.overlaps(target))
+            {
+                return;
+            }
+            frames[idx].cells = target;
+            let (x, y, w, h) = target.px();
+            canvas.fixed.move_(&frames[idx].overlay, x as f64, y as f64);
+            frames[idx].overlay.set_size_request(w, h);
+            if let Some(h) = host.upgrade()
+                && let Some(live) = h.live.borrow().get(&frames[idx].id)
+            {
+                host::apply(live, target);
+            }
+        });
+    }
+    {
+        let (canvas, state, host) = (canvas.clone(), state.clone(), Rc::downgrade(host));
+        drag.connect_drag_end(move |_, dx, dy| {
+            let Some((idx, zone, _)) = state.borrow_mut().take() else { return };
+            let Some(h) = host.upgrade() else { return };
+            let (id, cells) = {
+                let frames = canvas.frames.borrow();
+                (frames[idx].id.clone(), frames[idx].cells)
+            };
+            if zone == Zone::Close {
+                // A click, not a drag that ended up on the x.
+                if dx.abs() < 6.0 && dy.abs() < 6.0 {
+                    canvas.forget(&id);
+                    h.remove(&id);
+                }
+            } else {
+                h.save_geometry(&id, cells);
+            }
+        });
+    }
+    fixed.add_controller(drag);
+
+    *host.canvas.borrow_mut() = Some(canvas);
+    win.present();
+}
+
+pub fn leave(host: &Rc<Host>) {
+    if let Some(c) = host.canvas.borrow_mut().take() {
+        c.win.destroy();
+    }
+}

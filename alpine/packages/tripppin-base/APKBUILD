@@ -1,8 +1,8 @@
 # Maintainer: Tripppin <hello@trippp.in>
 pkgname=tripppin-base
 pkgver=0.1.0
-pkgrel=7
-pkgdesc="Tripppin base system: invisible sway compositor, foot, autologin, fonts, tuning"
+pkgrel=8
+pkgdesc="Tripppin base system: desktop session with a sway fallback, foot, autologin, fonts, tuning"
 url="https://trippp.in"
 arch="noarch"
 license="Apache-2.0"
@@ -14,6 +14,14 @@ depends="
 	seatd
 	sway
 	foot
+	hyprland
+	kitty
+	papirus-icon-theme
+	flatpak
+	wl-clipboard
+	xdg-utils
+	libxkbcommon
+	wayland-libs-client
 	font-jetbrains-mono
 	font-dejavu
 	fontconfig
@@ -42,9 +50,14 @@ depends="
 	coreutils
 	wtype
 	adwaita-icon-theme
+	dconf
+	gsettings-desktop-schemas
+	xdg-desktop-portal
+	xdg-desktop-portal-gtk
 	libinput
 	libinput-libs
 	mkinitfs
+	linux-pam
 	"
 # No mesa-dri-gallium/lavapipe: they pull in llvm (65 MB). wlroots renders with Vulkan (anv, radv)
 # and falls back to pixman, which is what virtual machines get.
@@ -54,6 +67,9 @@ install="$pkgname.post-install"
 options="!check"
 source="
 	sway.conf
+	hyprland.conf
+	kitty.conf
+	portals.conf
 	foot.ini
 	fonts-tripppin.conf
 	sysctl.conf
@@ -61,7 +77,6 @@ source="
 	trip-update
 	iwd.conf
 	session
-	home
 	audio
 	autologin
 	setup-user
@@ -70,10 +85,14 @@ source="
 	trip-runtime.initd
 	tripppin-llm.initd
 	tripppin-llm.confd
+	pam-tripppin-lock
 	"
 
 package() {
 	install -Dm644 "$srcdir"/sway.conf "$pkgdir"/etc/tripppin/sway.conf
+	install -Dm644 "$srcdir"/hyprland.conf "$pkgdir"/etc/tripppin/hyprland.conf
+	install -Dm644 "$srcdir"/kitty.conf "$pkgdir"/etc/xdg/kitty/kitty.conf
+	install -Dm644 "$srcdir"/portals.conf "$pkgdir"/etc/xdg/xdg-desktop-portal/hyprland-portals.conf
 	install -dm755 "$pkgdir"/etc/tripppin/sway.d
 	install -Dm644 "$srcdir"/foot.ini "$pkgdir"/etc/tripppin/foot.ini
 	install -Dm644 "$srcdir"/fonts-tripppin.conf "$pkgdir"/etc/fonts/conf.d/60-tripppin.conf
@@ -81,11 +100,11 @@ package() {
 	install -Dm600 "$srcdir"/doas.conf "$pkgdir"/etc/doas.d/tripppin.conf
 	install -Dm644 "$srcdir"/iwd.conf "$pkgdir"/usr/share/tripppin/iwd-main.conf
 	install -Dm755 "$srcdir"/session "$pkgdir"/usr/libexec/tripppin/session
-	install -Dm755 "$srcdir"/home "$pkgdir"/usr/libexec/tripppin/home
 	install -Dm755 "$srcdir"/audio "$pkgdir"/usr/libexec/tripppin/audio
 	install -Dm755 "$srcdir"/autologin "$pkgdir"/usr/libexec/tripppin/autologin
 	install -Dm755 "$srcdir"/setup-user "$pkgdir"/usr/libexec/tripppin/setup-user
 	install -Dm755 "$srcdir"/install.sh "$pkgdir"/usr/bin/trip-install
+	install -Dm644 "$srcdir"/pam-tripppin-lock "$pkgdir"/etc/pam.d/tripppin-lock
 	install -Dm755 "$srcdir"/trip-update "$pkgdir"/usr/bin/trip-update
 	install -Dm644 "$srcdir"/profile.sh "$pkgdir"/etc/profile.d/tripppin.sh
 	install -Dm755 "$srcdir"/trip-runtime.initd "$pkgdir"/etc/init.d/trip-runtime

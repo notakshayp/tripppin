@@ -5,10 +5,7 @@
 pub mod agent;
 pub mod apk;
 pub mod apps;
-pub mod braille;
 pub mod dictate;
-pub mod follow;
-pub mod home;
 pub mod install;
 pub mod jobs;
 pub mod logo;
@@ -29,4 +26,6 @@ pub mod tools;
 pub mod tui;
 pub mod voice;
 pub mod web;
+pub mod webwidget;
+pub mod widgetdata;
 pub mod widgets;

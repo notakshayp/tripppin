@@ -15,7 +15,6 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 const SAMPLE_RATE: u32 = 16_000;
@@ -28,6 +27,8 @@ const SILENCE_STOP_MS: u32 = 2000;
 const CAP_MS: u32 = 120_000;
 /// Shorter than this is a stray key press, not speech.
 const MIN_SAMPLES: usize = SAMPLE_RATE as usize * 4 / 10;
+/// How often a long transcription tells the shell it is still going.
+const HEARTBEAT: Duration = Duration::from_secs(4);
 const WHISPER_DIR: &str = "/usr/share/tripppin/whisper";
 
 // ---- the pure parts ---------------------------------------------------------------------
@@ -228,16 +229,20 @@ fn runtime_dir() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR").map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
 }
 
-pub fn socket_path() -> PathBuf {
-    runtime_dir().join("tripppin-tui.sock")
+/// The desktop shell's socket: it draws the pill from what `trip dictate` sends here.
+pub fn shell_socket_path() -> PathBuf {
+    runtime_dir().join("tripppin-dictate.sock")
+}
+
+/// The Ask app's socket: it takes the words into its composer while it has focus.
+pub fn ask_socket_path() -> PathBuf {
+    runtime_dir().join("tripppin-ask.sock")
 }
 
 // ---- the interface's end: listen for a dictation ------------------------------------------
 
-/// Listens for `trip dictate` on a socket and forwards what it sends. `focused` says whether the
-/// interface has the keyboard; it answers "focused" or "away" to the first line it's sent.
-pub fn listen<T: Send + 'static>(focused: std::sync::Arc<AtomicBool>, tx: Sender<T>, wrap: fn(Pill) -> T) {
-    let path = socket_path();
+/// The same on any socket; `on` gets each pill and says whether to keep listening.
+pub fn listen_at(path: PathBuf, focused: std::sync::Arc<AtomicBool>, on: impl Fn(Pill) -> bool + Send + 'static) {
     let _ = std::fs::remove_file(&path);
     let Ok(listener) = UnixListener::bind(&path) else { return };
     std::thread::spawn(move || {
@@ -256,7 +261,7 @@ pub fn listen<T: Send + 'static>(focused: std::sync::Arc<AtomicBool>, tx: Sender
             }
             for line in lines.map_while(Result::ok) {
                 if let Some(p) = Pill::from_line(&line)
-                    && tx.send(wrap(p)).is_err()
+                    && !on(p)
                 {
                     return;
                 }
@@ -271,24 +276,28 @@ trait Sink {
     fn pill(&mut self, p: &Pill);
 }
 
-struct Tui(UnixStream);
-
-impl Sink for Tui {
-    fn pill(&mut self, p: &Pill) {
-        let _ = writeln!(self.0, "{}", p.to_line());
-    }
+/// Pills go to the shell (if it's running); the words go to the Ask app if it has focus (or
+/// started this), else are typed into the focused window.
+struct Out {
+    shell: Option<UnixStream>,
+    from_ask: bool,
 }
 
-struct Typer;
-
-impl Sink for Typer {
+impl Sink for Out {
     fn pill(&mut self, p: &Pill) {
+        if let Some(s) = &mut self.shell
+            && writeln!(s, "{}", p.to_line().replace('\n', " ")).is_err()
+        {
+            self.shell = None;
+        }
         match p {
             Pill::Text(t) => {
-                // wtype types into the focused Wayland window; a trailing space helps the next word.
-                let _ = Command::new("wtype").arg("--").arg(format!("{t} ")).output();
+                if !self.to_ask(t) {
+                    // wtype types into the focused Wayland window; a trailing space helps the next word.
+                    let _ = Command::new("wtype").arg("--").arg(format!("{t} ")).output();
+                }
             }
-            Pill::Failed(e) => {
+            Pill::Failed(e) if self.shell.is_none() => {
                 let _ = Command::new("notify-send").args(["dictation", e]).output();
             }
             _ => {}
@@ -296,15 +305,23 @@ impl Sink for Typer {
     }
 }
 
-/// Connects to the interface if it's running and focused.
-/// The TUI, when it's in front (or, with `asked`, whenever it's running: it started this).
-fn focused_tui(asked: bool) -> Option<Tui> {
-    let mut s = UnixStream::connect(socket_path()).ok()?;
-    s.set_read_timeout(Some(Duration::from_millis(500))).ok()?;
-    writeln!(s, "{}", if asked { "!" } else { "?" }).ok()?;
-    let mut answer = String::new();
-    BufReader::new(s.try_clone().ok()?).read_line(&mut answer).ok()?;
-    (answer.trim() == "focused").then_some(Tui(s))
+impl Out {
+    fn new(from_ask: bool) -> Out {
+        let shell = UnixStream::connect(shell_socket_path()).ok();
+        Out { shell, from_ask }
+    }
+
+    fn to_ask(&self, text: &str) -> bool {
+        let Ok(mut s) = UnixStream::connect(ask_socket_path()) else { return false };
+        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+        let asked = if self.from_ask { "!" } else { "?" };
+        let Ok(r) = s.try_clone() else { return false };
+        let mut answer = String::new();
+        if writeln!(s, "{asked}").is_err() || BufReader::new(r).read_line(&mut answer).is_err() {
+            return false;
+        }
+        answer.trim() == "focused" && writeln!(s, "{}", Pill::Text(text.to_string()).to_line()).is_ok()
+    }
 }
 
 fn control_file(name: &str) -> PathBuf {
@@ -316,7 +333,7 @@ fn alive(pid: &str) -> bool {
 }
 
 /// The command: starts recording, or finishes (or with `cancel`, drops) the one that is.
-pub fn run(cancel: bool, from_tui: bool) -> anyhow::Result<()> {
+pub fn run(cancel: bool, from_ask: bool) -> anyhow::Result<()> {
     let pid_file = control_file("pid");
     if let Ok(pid) = std::fs::read_to_string(&pid_file)
         && alive(&pid)
@@ -330,14 +347,16 @@ pub fn run(cancel: bool, from_tui: bool) -> anyhow::Result<()> {
     std::fs::write(&pid_file, std::process::id().to_string())?;
     let _ = std::fs::remove_file(control_file("stop"));
     let _ = std::fs::remove_file(control_file("cancel"));
-    let mut sink: Box<dyn Sink> = match focused_tui(from_tui) {
-        Some(t) => Box::new(t),
-        None => Box::new(Typer),
-    };
-    let result = session(sink.as_mut());
+    let mut sink = Out::new(from_ask);
+    let result = session(&mut sink);
     let _ = std::fs::remove_file(&pid_file);
     if let Err(e) = &result {
-        sink.pill(&Pill::Failed(format!("{e:#}")));
+        let why = format!("{e:#}");
+        sink.pill(&Pill::Failed(why.clone()));
+        if why == NO_MODEL {
+            // Show the voice models, where one can be picked up.
+            let _ = Command::new("tripppin-desktop").args(["settings", "voice"]).spawn();
+        }
     }
     Ok(())
 }
@@ -355,7 +374,7 @@ fn session(sink: &mut dyn Sink) -> anyhow::Result<()> {
     sink.pill(&Pill::Transcribing);
     let wav = runtime_dir().join(format!("tripppin-dictate-{}.wav", std::process::id()));
     write_wav(&wav, &samples)?;
-    let text = transcribe(&model, &wav);
+    let text = transcribe(&model, &wav, sink);
     let _ = std::fs::remove_file(&wav);
     let text = text?;
     if !text.is_empty() {
@@ -390,14 +409,16 @@ fn record(sink: &mut dyn Sink) -> anyhow::Result<Vec<i16>> {
     let _ = std::fs::remove_file(control_file("stop"));
     // Not one chunk: the recorder had no microphone to read (it stops straight away).
     if samples.is_empty() {
-        let how = status.map(|s| s.to_string()).unwrap_or_default();
-        anyhow::bail!("no sound came in: is a microphone connected and switched on? (the recorder {how})");
+        let _ = status;
+        anyhow::bail!("no sound came in: is a microphone connected?");
     }
     Ok(samples)
 }
 
-fn transcribe(model: &Path, wav: &Path) -> anyhow::Result<String> {
-    let out = Command::new("whisper-cli")
+/// Runs whisper, repeating "transcribing" to the sink every few seconds so the shell's pill
+/// knows we are still alive however long the model takes.
+fn transcribe(model: &Path, wav: &Path, sink: &mut dyn Sink) -> anyhow::Result<String> {
+    let child = Command::new("whisper-cli")
         .args(["-m"])
         .arg(model)
         .args(["-l", "auto", "-nt", "-np", "-t"])
@@ -405,9 +426,21 @@ fn transcribe(model: &Path, wav: &Path) -> anyhow::Result<String> {
         .arg("-f")
         .arg(wav)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .map_err(|e| anyhow::anyhow!("whisper-cli didn't start: {e}"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = loop {
+        match rx.recv_timeout(HEARTBEAT) {
+            Ok(r) => break r.map_err(|e| anyhow::anyhow!("whisper-cli failed: {e}"))?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => sink.pill(&Pill::Transcribing),
+            Err(_) => anyhow::bail!("the speech model failed"),
+        }
+    };
     if !out.status.success() {
         anyhow::bail!("the speech model failed");
     }

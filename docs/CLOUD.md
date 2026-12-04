@@ -1,13 +1,13 @@
 # Cloud providers
 
-What `trip home` (models view, cloud section) walks someone through, and the facts behind it.
+What Settings (AI, cloud section) walks someone through, and the facts behind it.
 The provider table lives in `crates/trip/src/providers.rs`; the pane's steps are the `steps` of each
 entry. Checked 2026-12-02 against each provider's own documentation. Anything the official pages did
 not state is marked **unverified** and is either from earlier knowledge or left to the live check.
 
 The harness speaks the OpenAI chat API (`POST {base}/chat/completions`, tool calls, streaming) to every
 provider, so each entry needs a base URL, a bearer key, and a model that supports tool calls. Pressing
-**test** in the TUI does two real requests with a 25 second limit: `GET {base}/models` (this proves the key
+**test** in Settings does two real requests with a 25 second limit: `GET {base}/models` (this proves the key
 and gives the picker its list) and a one-word chat with the preferred model. Keys are checked for shape first
 (`validate_key`), stored `0600` in `~/.config/tripppin/ai` (the active one) and `~/.config/tripppin/cloud-keys`
 (every connected one, so switching is one click), and are never logged or drawn.

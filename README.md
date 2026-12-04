@@ -26,7 +26,7 @@
 
 ## What it is
 
-A small Linux distribution, based on Alpine, whose whole interface is one full-screen text UI (`trip home`) you can click and type into. Say what you want in plain words; a model running on your own machine works out the steps, shows each one, searches the web or installs what it needs, and asks before anything risky. GUI apps you install still open full screen.
+A small Linux distribution, based on Alpine, with a desktop built around the AI: Hyprland, the Tripppin shell (top bar, dock, Ask, Files, Apps, Settings) and web widgets. Say what you want in plain words; a model running on your own machine works out the steps, shows each one, searches the web or installs what it needs, and asks before anything risky. GUI apps you install still open full screen.
 
 - **Light:** about a 460 MB ISO, ~90 MB of memory at the home screen, ~0% CPU when idle.
 - **Local first:** the model runs on your hardware, sized to it. Bring your own cloud key or server if you prefer.
@@ -43,14 +43,16 @@ Logging in on a text console plays the logo: the ring draws itself, the spark sp
 
 ## Try it
 
-Test ISOs for x86_64 and aarch64 (runs natively in UTM on Apple Silicon) are on the [`nightly`](https://github.com/notakshayp/tripppin/releases/tag/nightly) pre-release and at trippp.in. Write the ISO to a USB stick and boot it; it starts straight into the TUI (user `trip`, password `tripppin`), and `trip-install` installs it to disk. Checksums are in `SHA256SUMS-<arch>`, signed with the key in [`cosign.pub`](cosign.pub). See [`alpine/README.md`](alpine/README.md).
+Test ISOs for x86_64 and aarch64 (runs natively in UTM on Apple Silicon) are on the [`nightly`](https://github.com/notakshayp/tripppin/releases/tag/nightly) pre-release and at trippp.in. Write the ISO to a USB stick and boot it; it starts straight into the desktop (the installer opens first) (user `trip`, password `tripppin`), and `trip-install` installs it to disk. Checksums are in `SHA256SUMS-<arch>`, signed with the key in [`cosign.pub`](cosign.pub). See [`alpine/README.md`](alpine/README.md).
 
 ## Layout
 
 ```
 crates/
   hwdetect/   reads memory, CPU and GPUs; picks the model tier
-  trip/       the `trip` command: hw, logo, and more as milestones land
+  trip/       the agent, models, store and the `trip` command (ask, do, model, store, dictate, hw, logo)
+  desktop/    `tripppin-desktop`: the shell, Ask, Files, Apps, Settings, installer
+  widgets/    web widgets (HTML/JS) in layer-shell hosts
 models/
   catalog.toml   which model each hardware tier gets
 alpine/

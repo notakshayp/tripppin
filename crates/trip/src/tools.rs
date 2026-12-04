@@ -7,7 +7,7 @@
 //! setting (`ask-before`), and "allow always" turns one kind off.
 
 use crate::agent::Ui;
-use crate::{apk, paths, sysx, web, widgets};
+use crate::{apk, paths, sysx, web, webwidget, widgets};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::AtomicBool;
 
@@ -68,6 +68,24 @@ pub fn allow_always(kind: &str) {
     set_ask_before(&k);
 }
 
+/// What `widget_create` tells the model. Strict and complete, for a small model.
+pub const WIDGET_HELP: &str = "Put a WEB widget on the desktop with ONE call; nothing needs installing. A widget is a small \
+web page (HTML + JavaScript) shown on the desktop. Give title, w, h (40 px cells) and html (just the body markup). Style it \
+with the built-in tripppin.css classes: .card (padded panel), .label (small uppercase mono caption), .big (large number), \
+.muted, .row (flex row), .col, .grow, .btn (button, .btn.signal for the accent), .bar (progress: <div class=bar><i style=width:60%>), \
+.cells, .spark. Colours are CSS variables: var(--text) var(--muted) var(--signal) var(--spark) var(--line) var(--panel). \
+Never set a page background: it is transparent. JavaScript API: `await tripppin.run(name)` runs a command declared in \
+permissions.commands and returns its stdout text; `tripppin.on(name, f)` gets the output of commands with every_secs, \
+and `tripppin.on('tick', f)` fires every few seconds; `await tripppin.fetch(url)` returns the response text (tripppin.json(url) the parsed JSON), only for hosts \
+in permissions.net; `tripppin.open(appOrUrl)`; `tripppin.notify(text)`. Commands are ONE busybox shell line that prints a \
+little text and exits (no sudo, apk, loops); test them with exec first. No eval, no iframes, no remote scripts \
+(draw charts with CSS or inline SVG). Example: {\"title\":\"cpu\",\"w\":6,\"h\":4,\"html\":\"<div class=card><div class=label>CPU</div>\
+<div class=big id=v>--</div><div class=bar><i id=b></i></div><button class='btn signal' id=r>REFRESH</button></div>\",\
+\"js\":\"function show(t){const n=parseInt(t);v.textContent=n+'%';b.style.width=n+'%'} \
+r.onclick=async()=>show(await tripppin.run('cpu'));tripppin.on('cpu',show);r.click()\",\
+\"permissions\":{\"commands\":[{\"name\":\"cpu\",\"cmd\":\"awk '{print int($1*100)}' /proc/loadavg\",\"every_secs\":5}]}}. \
+When it succeeds just say so in one sentence.";
+
 /// The tools' JSON schemas, added to the agent's own.
 pub fn schemas() -> Vec<Value> {
     let t = |name: &str, desc: &str, props: &[(&str, &str, &str)], req: &[&str]| {
@@ -118,15 +136,20 @@ pub fn schemas() -> Vec<Value> {
         ),
         t(
             "widget_create",
-            "Add a widget to the home screen: a shell command whose output is shown as text, refreshed every few seconds.",
+            WIDGET_HELP,
             &[
-                ("name", "string", "Short title."),
-                ("command", "string", "Shell command that prints a few short lines."),
-                ("every_secs", "integer", "Refresh interval, at least 5."),
+                ("title", "string", "Short title, letters, numbers, spaces, dashes."),
+                ("w", "integer", "Width in 40 px cells, 2 to 16."),
+                ("h", "integer", "Height in cells, 2 to 12."),
+                ("html", "string", "The widget's body markup (no <html> or <head>), using the tripppin.css classes."),
+                ("js", "string", "Optional JavaScript (runs after the html). Use tripppin.run / tripppin.fetch."),
+                ("css", "string", "Optional extra CSS."),
+                ("permissions", "object", "Optional: {net: [hosts], commands: [{name, cmd, every_secs}]}."),
             ],
-            &["name", "command"],
+            &["title", "w", "h", "html"],
         ),
-        t("widget_remove", "Remove a home screen widget.", &[("name", "string", "Its title.")], &["name"]),
+        t("widget_remove", "Remove a desktop widget.", &[("name", "string", "Its title or id.")], &["name"]),
+        t("widget_list", "List the widgets on the desktop: title, id, size, permissions.", &[], &[]),
         t(
             "calendar_add",
             "Add an event to the calendar.",
@@ -168,6 +191,7 @@ pub const NAMES: &[&str] = &[
     "service",
     "widget_create",
     "widget_remove",
+    "widget_list",
     "calendar_add",
     "setting",
     "model_switch",
@@ -186,7 +210,9 @@ pub fn example(name: &str) -> &'static str {
         "open_app" => r#"{"name": "chromium"}"#,
         "list_files" => r#"{"path": "~/Downloads"}"#,
         "service" => r#"{"name": "sshd", "action": "status"}"#,
-        "widget_create" => r#"{"name": "uptime", "command": "uptime -p", "every_secs": 60}"#,
+        "widget_create" => {
+            r#"{"title": "disk", "w": 5, "h": 3, "html": "<div class=card><div class=label>DISK</div><div class=big id=v>--</div></div>", "js": "tripppin.on('d', t => v.textContent = t.trim()); tripppin.run('d').then(t => v.textContent = t.trim())", "permissions": {"commands": [{"name": "d", "cmd": "df / | awk 'NR==2{print $5}'", "every_secs": 60}]}}"#
+        }
         "widget_remove" => r#"{"name": "uptime"}"#,
         "calendar_add" => r#"{"title": "dentist", "when": "2026-12-01 15:30"}"#,
         "setting" => r#"{"name": "volume", "value": "40"}"#,
@@ -249,13 +275,12 @@ pub fn check(name: &str, args: &Map<String, Value>) -> Result<Value, String> {
             json!({"name": n, "action": a})
         }
         "widget_create" => {
-            let n = text("name")?;
-            if !widgets::valid_name(&n) {
-                return Err("the widget \"name\" must be letters, numbers, spaces or dashes.".into());
-            }
-            json!({"name": n, "command": text("command")?, "every_secs": opt_num("every_secs", 60)?})
+            let spec = widget_spec(args, &text)?;
+            json!({"title": spec.title, "w": spec.w, "h": spec.h, "html": spec.html, "js": spec.js, "css": spec.css,
+                "permissions": spec.permissions})
         }
         "widget_remove" => json!({"name": text("name")?}),
+        "widget_list" => json!({}),
         "calendar_add" => json!({"title": text("title")?, "when": text("when")?, "minutes": opt_num("minutes", 60)?}),
         "setting" => {
             let n = text("name")?.to_lowercase();
@@ -273,6 +298,50 @@ pub fn check(name: &str, args: &Map<String, Value>) -> Result<Value, String> {
     })
 }
 
+/// Reads a widget_create call's fields into a spec (checked).
+fn widget_spec(
+    args: &Map<String, Value>,
+    text: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<webwidget::Spec, String> {
+    let num = |k: &str, d: u32| -> Result<u32, String> {
+        match args.get(k) {
+            None | Some(Value::Null) => Ok(d),
+            Some(Value::Number(n)) => {
+                n.as_f64().filter(|v| *v >= 0.0).map(|v| v as u32).ok_or(format!("\"{k}\" must be a number."))
+            }
+            Some(Value::String(s)) => s.trim().parse().map_err(|_| format!("\"{k}\" must be a number.")),
+            Some(_) => Err(format!("\"{k}\" must be a number.")),
+        }
+    };
+    let opt = |k: &str| -> String { args.get(k).and_then(Value::as_str).unwrap_or("").to_string() };
+    let spec = webwidget::Spec {
+        title: text("title")?,
+        w: num("w", 8)?,
+        h: num("h", 4)?,
+        html: text("html")?,
+        js: opt("js"),
+        css: opt("css"),
+        permissions: webwidget::parse_permissions(args.get("permissions"))?,
+    };
+    // The same checks the folder gets, so the model hears what to fix before anything is written.
+    webwidget::validate(&spec)?;
+    Ok(spec)
+}
+
+/// The same, from the cleaned-up arguments `check` produced.
+fn widget_spec_of(a: &Value) -> Result<webwidget::Spec, String> {
+    let g = |k: &str| a[k].as_str().unwrap_or("").to_string();
+    Ok(webwidget::Spec {
+        title: g("title"),
+        w: a["w"].as_u64().unwrap_or(8) as u32,
+        h: a["h"].as_u64().unwrap_or(4) as u32,
+        html: g("html"),
+        js: g("js"),
+        css: g("css"),
+        permissions: webwidget::parse_permissions(Some(&a["permissions"]))?,
+    })
+}
+
 fn s<'a>(a: &'a Value, k: &str) -> &'a str {
     a[k].as_str().unwrap_or("")
 }
@@ -286,7 +355,7 @@ pub fn describe(name: &str, a: &Value) -> (String, String) {
         "pkg_add" | "pkg_remove" => s(a, "names").to_string(),
         "list_files" => s(a, "path").to_string(),
         "service" => format!("{} {}", s(a, "name"), s(a, "action")),
-        "widget_create" => format!("{} every {}s: {}", s(a, "name"), a["every_secs"], s(a, "command")),
+        "widget_create" => format!("{} {}x{} cells", s(a, "title"), a["w"], a["h"]),
         "widget_remove" | "model_switch" | "open_app" => s(a, "name").to_string(),
         "calendar_add" => format!("{} at {}", s(a, "title"), s(a, "when")),
         "setting" => format!("{} {}", s(a, "name"), s(a, "value")),
@@ -309,7 +378,8 @@ pub fn to_exec(name: &str, a: &Value) -> Option<String> {
 }
 
 /// Whether a tool call asks first, and what to show.
-pub fn needs_ok(name: &str, a: &Value) -> Option<Confirm> {
+/// What a call would ask before running, whatever the person chose to be asked about.
+fn confirm_for(name: &str, a: &Value) -> Option<Confirm> {
     let c = match name {
         "pkg_add" => Confirm {
             kind: "installs",
@@ -337,7 +407,16 @@ pub fn needs_ok(name: &str, a: &Value) -> Option<Confirm> {
         },
         _ => return None,
     };
-    ask_before().iter().any(|k| k == c.kind).then_some(c)
+    Some(c)
+}
+
+pub fn needs_ok(name: &str, a: &Value) -> Option<Confirm> {
+    confirm_for(name, a).filter(asked)
+}
+
+/// Whether the person wants to be asked about this kind of step.
+fn asked(c: &Confirm) -> bool {
+    ask_before().iter().any(|k| k == c.kind)
 }
 
 fn plural(names: &str) -> &'static str {
@@ -350,7 +429,8 @@ fn capital(w: &str) -> String {
 }
 
 /// Confirmation for the agent's older tools: exec (by what the command does) and write_file.
-pub fn needs_ok_exec(command: &str) -> Option<Confirm> {
+/// What a shell command would ask before running, whatever the person chose to be asked about.
+fn classify_exec(command: &str) -> Option<Confirm> {
     let words: Vec<&str> =
         command.split(|c: char| c.is_whitespace() || ";&|".contains(c)).filter(|w| !w.is_empty()).collect();
     let has = |w: &str| words.contains(&w);
@@ -381,7 +461,11 @@ pub fn needs_ok_exec(command: &str) -> Option<Confirm> {
         .into(),
         lines: vec![("command".into(), command.lines().next().unwrap_or("").chars().take(100).collect())],
     };
-    ask_before().iter().any(|k| k == kind).then_some(c)
+    Some(c)
+}
+
+pub fn needs_ok_exec(command: &str) -> Option<Confirm> {
+    classify_exec(command).filter(asked)
 }
 
 pub fn needs_ok_write(path: &str) -> Option<Confirm> {
@@ -398,7 +482,7 @@ pub fn needs_ok_write(path: &str) -> Option<Confirm> {
             ("exists".into(), if p.exists() { "yes, it's replaced".into() } else { "no, new file".into() }),
         ],
     };
-    ask_before().iter().any(|k| k == c.kind).then_some(c)
+    Some(c).filter(asked)
 }
 
 /// Runs the tools that aren't a shell command.
@@ -447,21 +531,22 @@ pub fn run(name: &str, a: &Value, _cancel: &AtomicBool, _ui: &mut dyn Ui) -> Str
                 Err(e) => format!("Error: rc-service didn't start: {e}"),
             }
         }
-        "widget_create" => match widgets::create(s(a, "name"), s(a, "command"), a["every_secs"].as_u64().unwrap_or(60))
-        {
+        "widget_create" => match widget_spec_of(a).and_then(|spec| webwidget::create(&spec)) {
             Ok(w) => format!(
-                "Added the widget \"{}\" to the home screen; it refreshes every {} seconds.",
-                w.name, w.every_secs
+                "Added the widget \"{}\" to the desktop ({}x{} cells). The person can drag it in arrange mode \
+(Super+W) and resize it. If it doesn't appear within a few seconds, the widget host is not running.",
+                w.title, w.w, w.h
             ),
             Err(e) => format!("Error: {e}"),
         },
         "widget_remove" => {
-            if widgets::remove(s(a, "name")) {
+            if webwidget::remove(s(a, "name")) {
                 format!("Removed the widget \"{}\".", s(a, "name"))
             } else {
                 format!("Error: no widget called \"{}\".", s(a, "name"))
             }
         }
+        "widget_list" => webwidget::describe_all(),
         "calendar_add" => widgets::add_event(s(a, "title"), s(a, "when"), a["minutes"].as_u64().unwrap_or(60) as u32)
             .unwrap_or_else(|e| format!("Error: {e}")),
         "setting" => setting(a),
@@ -583,7 +668,7 @@ mod tests {
             assert!(check(n, ex.as_object().unwrap()).is_ok(), "example for {n} fails its own check");
         }
         // Compact: all extra schemas together stay small for small models.
-        assert!(Value::Array(tools).to_string().len() < 5500);
+        assert!(Value::Array(tools).to_string().len() < 8000);
     }
 
     #[test]
@@ -595,8 +680,15 @@ mod tests {
         assert_eq!(check("pkg_add", &obj(json!({"names": "a, b"}))).unwrap(), json!({"names": "a b"}));
         assert!(check("service", &obj(json!({"name": "sshd", "action": "explode"}))).is_err());
         assert!(check("setting", &obj(json!({"name": "volume", "value": "loud"}))).is_err());
-        assert_eq!(check("widget_create", &obj(json!({"name": "up", "command": "uptime"}))).unwrap()["every_secs"], 60);
-        assert!(check("widget_create", &obj(json!({"name": "../x", "command": "uptime"}))).is_err());
+        let ok = check("widget_create", &obj(json!({"title": "up", "w": 4, "h": 3, "html": "<p>x</p>"}))).unwrap();
+        assert_eq!((ok["w"].as_u64(), ok["h"].as_u64()), (Some(4), Some(3)));
+        let err = |v: Value| check("widget_create", &obj(v)).unwrap_err();
+        assert!(err(json!({"title": "../x", "html": "x"})).contains("title"));
+        assert!(err(json!({"title": "a", "html": "x", "w": 40})).contains("2 to 16"));
+        assert!(err(json!({"title": "a", "html": "x", "h": 1})).contains("2 to 12"));
+        assert!(err(json!({"title": "a"})).contains("needs a \"html\""));
+        assert!(err(json!({"title": "a", "html": "<script>eval(1)</script>"})).contains("eval"));
+        assert!(err(json!({"title": "a", "html": "x", "permissions": {"net": ["https://x.com/a"]}})).contains("host"));
     }
 
     #[test]
@@ -610,20 +702,20 @@ mod tests {
     #[test]
     fn installs_and_removals_ask_and_are_commands() {
         let a = json!({"names": "python3 py3-pip"});
-        let c = needs_ok("pkg_add", &a).unwrap();
+        let c = confirm_for("pkg_add", &a).unwrap();
         assert_eq!(c.kind, "installs");
         assert_eq!(c.title, "Install 2 packages?");
         assert!(to_exec("pkg_add", &a).unwrap().contains("apk add --no-progress python3 py3-pip"));
-        assert_eq!(needs_ok("pkg_remove", &a).unwrap().kind, "deletes");
-        assert!(needs_ok("service", &json!({"name": "sshd", "action": "status"})).is_none());
-        assert_eq!(needs_ok("service", &json!({"name": "sshd", "action": "stop"})).unwrap().kind, "services");
-        assert!(needs_ok("web_search", &json!({"query": "x"})).is_none());
+        assert_eq!(confirm_for("pkg_remove", &a).unwrap().kind, "deletes");
+        assert!(confirm_for("service", &json!({"name": "sshd", "action": "status"})).is_none());
+        assert_eq!(confirm_for("service", &json!({"name": "sshd", "action": "stop"})).unwrap().kind, "services");
+        assert!(confirm_for("web_search", &json!({"query": "x"})).is_none());
         assert!(to_exec("service", &json!({"name": "sshd", "action": "status"})).is_none());
     }
 
     #[test]
     fn shell_commands_are_classified() {
-        let kind = |c: &str| needs_ok_exec(c).map(|c| c.kind);
+        let kind = |c: &str| classify_exec(c).map(|c| c.kind);
         assert_eq!(kind("apk add git"), Some("installs"));
         assert_eq!(kind("doas apk del git"), Some("deletes"));
         assert_eq!(kind("rm -rf ~/x"), Some("deletes"));
