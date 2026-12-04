@@ -53,6 +53,7 @@ depends="
 	libinput
 	libinput-libs
 	mkinitfs
+	linux-pam
 	"
 # No mesa-dri-gallium/lavapipe: they pull in llvm (65 MB). wlroots renders with Vulkan (anv, radv)
 # and falls back to pixman, which is what virtual machines get.
@@ -80,6 +81,7 @@ source="
 	trip-runtime.initd
 	tripppin-llm.initd
 	tripppin-llm.confd
+	pam-tripppin-lock
 	"
 
 package() {
@@ -98,6 +100,7 @@ package() {
 	install -Dm755 "$srcdir"/autologin "$pkgdir"/usr/libexec/tripppin/autologin
 	install -Dm755 "$srcdir"/setup-user "$pkgdir"/usr/libexec/tripppin/setup-user
 	install -Dm755 "$srcdir"/install.sh "$pkgdir"/usr/bin/trip-install
+	install -Dm644 "$srcdir"/pam-tripppin-lock "$pkgdir"/etc/pam.d/tripppin-lock
 	install -Dm755 "$srcdir"/trip-update "$pkgdir"/usr/bin/trip-update
 	install -Dm644 "$srcdir"/profile.sh "$pkgdir"/etc/profile.d/tripppin.sh
 	install -Dm755 "$srcdir"/trip-runtime.initd "$pkgdir"/etc/init.d/trip-runtime

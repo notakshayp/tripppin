@@ -4,7 +4,7 @@
 
 use super::dictate::{self, Dictation};
 use super::notify::{self, Note};
-use super::{desk, dock, hypr, short_date, status};
+use super::{desk, dock, hypr, overview, short_date, status};
 use crate::kit::{self, El};
 use crate::spring::Spring;
 use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI};
@@ -89,6 +89,8 @@ enum Kind {
     Menu,
     /// The dictation pill.
     Dictate,
+    /// The desktops overview, full screen.
+    Overview,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -139,6 +141,8 @@ struct Shell {
 
     desk: desk::Desk,
     desk_id: Id,
+    /// The desktops overview, while it is open: its surface and state.
+    ov: Option<(Id, overview::Overview)>,
 }
 
 impl Shell {
@@ -178,6 +182,7 @@ impl Shell {
             dict_id: None,
             desk: desk::Desk::default(),
             desk_id,
+            ov: None,
         };
         s.rebuild_keys();
         let dock = Task::done(Msg::NewLayerShell {
@@ -382,9 +387,56 @@ enum Msg {
     Dict(dictate::Event),
     DictTick(Instant),
     Desk(desk::Msg),
+    /// `tripppin-desktop shell --overview` was run: open the overview, or close it.
+    OvToggle,
+    Ov(overview::Ev),
 }
 
+/// The overview's messages are handled here; everything else is `update_main`.
 fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
+    match m {
+        Msg::OvToggle => return ov_toggle(s),
+        Msg::Ov(ev) => {
+            let Some((id, o)) = &mut s.ov else { return Task::none() };
+            let id = *id;
+            if o.update(ev) == overview::Act::Close {
+                s.ov = None;
+                return window::close(id);
+            }
+            return Task::none();
+        }
+        Msg::HyprEvent if s.ov.is_some() => {
+            return Task::batch([update_main(s, Msg::HyprEvent), ov_fetch()]);
+        }
+        _ => {}
+    }
+    update_main(s, m)
+}
+
+fn ov_fetch() -> Task<Msg> {
+    Task::perform(async { overview::fetch() }, |d| Msg::Ov(overview::Ev::Data(d)))
+}
+
+fn ov_toggle(s: &mut Shell) -> Task<Msg> {
+    if let Some((id, _)) = s.ov.take() {
+        return window::close(id);
+    }
+    let id = Id::unique();
+    s.surfaces.insert(id, Kind::Overview);
+    s.ov = Some((id, overview::Overview::new(s.mode)));
+    let settings = NewLayerShellSettings {
+        size: Some((0, 0)),
+        layer: Layer::Overlay,
+        anchor: Anchor::all(),
+        exclusive_zone: Some(-1),
+        keyboard_interactivity: KeyboardInteractivity::Exclusive,
+        namespace: Some("tripppin-overview".into()),
+        ..Default::default()
+    };
+    Task::done(Msg::NewLayerShell { settings, id }).chain(ov_fetch())
+}
+
+fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
     match m {
         Msg::Tick => return tick(s),
         Msg::Dict(e) => {
@@ -630,6 +682,7 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
         window::close_events().map(Msg::WindowClosed),
         Subscription::run(desk::arrange_events).map(Msg::Desk),
         s.desk.subscription().map(Msg::Desk),
+        Subscription::run(|| iced::futures::StreamExt::map(overview::requests("tripppin-shell"), |_| Msg::OvToggle)),
     ];
     if s.desk.arranging {
         subs.push(event::listen_with(|e, _, _| match e {
@@ -639,6 +692,9 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
             }) => Some(Msg::Desk(desk::Msg::Arrange(false))),
             _ => None,
         }));
+    }
+    if let Some((_, o)) = &s.ov {
+        subs.push(overview::subscription(o, true).map(Msg::Ov));
     }
     if s.scales.iter().any(Spring::moving) || s.dict.spring.moving() {
         subs.push(window::frames().map(Msg::Frame));
@@ -730,6 +786,10 @@ fn view(s: &Shell, id: Id) -> El<'_, Msg> {
         Some(Kind::Log) => log(s),
         Some(Kind::Menu) => menu(s),
         Some(Kind::Dictate) => dictate::view(&s.dict, s.p()),
+        Some(Kind::Overview) => match &s.ov {
+            Some((_, o)) => overview::view(o).map(Msg::Ov),
+            None => Space::new().into(),
+        },
     }
 }
 
