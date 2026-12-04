@@ -137,15 +137,25 @@ fn art<'a>(class: &str, name: &str, icons: &HashMap<String, Option<PathBuf>>, p:
             svg(svg::Handle::from_path(path)).width(size).height(size).into()
         }
         Some(path) => image(image::Handle::from_path(path)).width(size).height(size).into(),
-        None => {
-            let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
-            container(text(initial).font(LABEL_BOLD).size(13).color(p.muted))
+        None => match super::dock::own_glyph(class) {
+            // One of ours: just its glyph, no box.
+            Some(g) => container(text(g).font(LABEL_BOLD).size(22).color(p.text))
                 .width(size)
                 .height(size)
                 .center(Length::Shrink)
-                .style(move |_| container::Style { border: hair(p.line_strong), ..Default::default() })
-                .into()
-        }
+                .into(),
+            // Anything else without an icon: a tile with its first letter.
+            None => {
+                let initial =
+                    short_name(if name.is_empty() { class } else { name }).chars().next().unwrap_or('?').to_string();
+                container(text(initial).font(LABEL_BOLD).size(15).color(p.muted))
+                    .width(size)
+                    .height(size)
+                    .center(Length::Shrink)
+                    .style(move |_| container::Style { border: hair(p.line_strong), ..Default::default() })
+                    .into()
+            }
+        },
     }
 }
 
@@ -219,23 +229,107 @@ pub fn shelf_view<'a>(wm: &'a Wm, icons: &HashMap<String, Option<PathBuf>>, p: &
         .into()
 }
 
-/// Minimised windows, a key each; pressing one brings it back.
+/// How many minimised windows the tray shows as keys before the rest go behind +N.
+pub const TRAY_KEYS: usize = 6;
+
+/// Minimised windows, a key each (the first few); pressing one brings it back. Past
+/// [`TRAY_KEYS`], a +N key opens the whole list.
 pub fn tray_view<'a>(wm: &'a Wm, icons: &HashMap<String, Option<PathBuf>>, p: &'static Palette) -> El<'a, Ev> {
+    let wins = wm.minimised();
+    let frame = move |c: El<'a, Ev>| -> El<'a, Ev> {
+        container(c)
+            .padding(6)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.inset)),
+                border: hair(p.line_strong),
+                ..Default::default()
+            })
+            .into()
+    };
+    if wm.tray_more && wins.len() > TRAY_KEYS {
+        let mut col = column![
+            button(
+                container(kit::mono(format!("MINIMISED · {}   CLOSE LIST", wins.len()), 9.5, p.muted))
+                    .center_y(Length::Fill)
+                    .padding(Padding::from([0.0, 8.0]))
+            )
+            .width(Length::Fill)
+            .height(LIST_ROW)
+            .padding(0)
+            .style(move |_, _| button::Style { text_color: p.text, ..Default::default() })
+            .on_press(Ev::TrayMore)
+        ]
+        .spacing(2);
+        for w in wins {
+            let name = short_name(&w.class);
+            col = col.push(
+                button(
+                    row![
+                        container(art(&w.class, &w.class, icons, p))
+                            .width(LIST_ROW)
+                            .height(LIST_ROW)
+                            .center(Length::Shrink),
+                        kit::mono(name, 10.5, p.text),
+                        Space::new().width(Length::Fill),
+                        kit::mono(truncate(&w.title, 22), 9.5, p.dim),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .height(LIST_ROW)
+                .padding(Padding::from([0.0, 6.0]))
+                .style(move |_, st| button::Style {
+                    background: matches!(st, button::Status::Hovered | button::Status::Pressed)
+                        .then_some(Background::Color(p.raised)),
+                    text_color: p.text,
+                    ..Default::default()
+                })
+                .on_press(Ev::Restore(w.addr.clone())),
+            );
+        }
+        return frame(col.into());
+    }
+    let n = wins.len();
     let mut r =
         row![container(kit::mono("MIN", 9.0, p.dim)).center_y(Length::Fill)].spacing(6).align_y(Alignment::Center);
-    for (i, w) in wm.minimised().into_iter().enumerate() {
+    for (i, w) in wins.into_iter().take(TRAY_KEYS).enumerate() {
         r = r.push(win_key(w, i + 1, icons, p, Ev::Restore(w.addr.clone())));
     }
-    container(r)
-        .padding(6)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.inset)),
-            border: hair(p.line_strong),
-            ..Default::default()
-        })
-        .into()
+    if n > TRAY_KEYS {
+        r = r.push(
+            button(container(kit::mono(format!("+{}", n - TRAY_KEYS), 14.0, p.signal)).center(Length::Fill))
+                .width(KEY as f32)
+                .height(KEY as f32)
+                .padding(0)
+                .style(move |_, st| button::Style {
+                    background: Some(Background::Color(if matches!(st, button::Status::Hovered) {
+                        p.raised
+                    } else {
+                        p.panel
+                    })),
+                    text_color: p.text,
+                    border: hair(p.signal),
+                    ..Default::default()
+                })
+                .on_press(Ev::TrayMore),
+        );
+    }
+    frame(r.into())
 }
 
-pub fn tray_size(n: usize) -> (u32, u32) {
-    (30 + n as u32 * (KEY + 6) + 12, KEY + 12)
+const LIST_ROW: f32 = 30.0;
+const LIST_W: u32 = 360;
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
+}
+
+/// The tray's surface for `n` minimised windows (`more`: the whole list is open).
+pub fn tray_size(n: usize, more: bool) -> (u32, u32) {
+    if more && n > TRAY_KEYS {
+        return (LIST_W, 12 + (n as u32 + 1) * (LIST_ROW as u32 + 2));
+    }
+    let keys = n.min(TRAY_KEYS) as u32 + u32::from(n > TRAY_KEYS);
+    (30 + keys * (KEY + 6) + 12, KEY + 12)
 }

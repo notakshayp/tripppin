@@ -7,7 +7,7 @@ use super::launcher::{self, Launcher};
 use super::notify::{self, Note};
 use super::wm::{self, Ev as WmEv};
 use super::wmui;
-use super::{desk, dock, hypr, overview, short_date, status};
+use super::{desk, dock, hypr, overview, short_date, status, systheme};
 use crate::kit::{self, El};
 use crate::spring::Spring;
 use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI};
@@ -30,6 +30,8 @@ const DOCK_H: u32 = 92;
 /// The dock's surface: the keys, a 4 px frame, room below.
 const DOCK_SURFACE: (u32, u32) = (DOCK_W + 16, 104);
 const KEY_W: f32 = 78.0;
+/// A desktop key in the bar: a square.
+const DESK_KEY: f32 = 27.0;
 
 const PANEL_W: f32 = 440.0;
 const PANEL_H: u32 = 340;
@@ -40,6 +42,8 @@ const GAP: u32 = 8;
 const SHADOW: u32 = 10;
 const PANEL_TOP: i32 = 48;
 const FADER_CELLS: usize = 30;
+/// The fader bar's width: the panel less its border, padding, name, number and gaps.
+const FADER_W: f32 = PANEL_W - 2.0 - 32.0 - 54.0 - 36.0 - 20.0;
 const NOTE_H: f32 = 128.0;
 const LOG_SHOWN: usize = 3;
 const MENU_W: u32 = 200;
@@ -108,6 +112,8 @@ enum Kind {
     Shelf,
     /// Minimised windows.
     Tray,
+    /// The menu a right-click on a desktop key in the bar opens.
+    WsMenu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -170,7 +176,23 @@ struct Shell {
     ctl: Option<(Id, (i32, i32))>,
     drop_id: Option<Id>,
     shelf_id: Option<Id>,
-    tray: Option<(Id, usize)>,
+    /// The tray's surface and what it was sized for: windows, and the whole list open.
+    tray: Option<(Id, (usize, bool))>,
+    /// Which apps have a launcher, and when the launcher folders last changed.
+    installed: dock::Installed,
+    apps_stamp: u64,
+    /// The last mode the rest of the system was told about.
+    applied: Mode,
+    /// Desktop names, shared with the overview.
+    ws_names: Vec<String>,
+    /// The desktop key whose menu is open, and the name being typed when it is RENAME.
+    ws_menu: Option<i64>,
+    ws_rename: Option<(i64, String)>,
+    /// A short line under quick settings when a control's command failed.
+    qerr: Option<String>,
+    /// The fader being dragged and where the pointer last was in each.
+    fader_drag: Option<usize>,
+    fader_x: [f32; 2],
 }
 
 impl Shell {
@@ -218,6 +240,15 @@ impl Shell {
             drop_id: None,
             shelf_id: None,
             tray: None,
+            installed: dock::Installed::scan(),
+            apps_stamp: dock::apps_stamp(),
+            applied: Mode::load(),
+            ws_names: overview::load_names(),
+            ws_menu: None,
+            ws_rename: None,
+            qerr: None,
+            fader_drag: None,
+            fader_x: [0.0; 2],
         };
         s.rebuild_keys();
         let dock = Task::done(Msg::NewLayerShell {
@@ -248,7 +279,10 @@ impl Shell {
         let snapshot = Task::perform(async { hypr::snapshot() }, Msg::Hypr);
         let windows = Task::perform(async { wm::fetch() }, |f| Msg::Wm(WmEv::Fetched(f.map(Box::new))));
         let st = Task::perform(async { status::read(&status::Status::default(), true) }, Msg::Status);
-        (s, Task::batch([dock, widgets, snapshot, windows, st]))
+        // The rest of the system takes the saved mode at start.
+        let mode = s.mode;
+        let theme = Task::perform(async move { systheme::apply(mode) }, |()| Msg::Noop);
+        (s, Task::batch([dock, widgets, snapshot, windows, st, theme]))
     }
 
     fn p(&self) -> &'static Palette {
@@ -258,7 +292,7 @@ impl Shell {
     /// The dock's keys from the pins and the open windows, with icons for any new class.
     fn rebuild_keys(&mut self) {
         let focused = self.snap.active.as_ref().map_or("", |a| a.0.as_str());
-        self.keys = dock::merge(&self.pins, &self.snap.clients, focused);
+        self.keys = dock::merge(&self.pins, &self.snap.clients, focused, &self.installed);
         for k in self.keys.iter().filter(|k| k.glyph.is_none()) {
             self.icons.entry(k.class.to_lowercase()).or_insert_with(|| {
                 let name = dock::icon_name(&k.class, &k.exec).unwrap_or_else(|| k.class.to_lowercase());
@@ -295,7 +329,7 @@ impl Shell {
         };
         self.surfaces.insert(catcher, Kind::Catcher);
         let mut tasks = vec![new(
-            layer((0, 0), Anchor::all(), (0, 0, 0, 0), KeyboardInteractivity::Exclusive, "tripppin-catcher"),
+            layer((0, 0), Anchor::all(), (0, 0, 0, 0), KeyboardInteractivity::None, "tripppin-catcher"),
             catcher,
         )];
         if menu {
@@ -353,6 +387,9 @@ impl Shell {
 
     fn close_panel(&mut self) -> Task<Msg> {
         self.power = false;
+        self.ws_menu = None;
+        self.ws_rename = None;
+        self.qerr = None;
         let Some(open) = self.open.take() else { return Task::none() };
         Task::batch(open.ids.into_iter().rev().map(window::close))
     }
@@ -378,7 +415,8 @@ fn look_mtime() -> Option<SystemTime> {
 /// Runs a shell command detached, with `tripppin-desktop` meaning this very program.
 fn spawn(cmd: &str) {
     let cmd = match (cmd.strip_prefix("tripppin-desktop"), std::env::current_exe()) {
-        (Some(rest), Ok(exe)) => format!("{}{rest}", exe.display()),
+        // After an update the running binary is a deleted file: use the new one at its path.
+        (Some(rest), Ok(exe)) => format!("{}{rest}", exe.display().to_string().trim_end_matches(" (deleted)")),
         _ => cmd.to_string(),
     };
     std::thread::spawn(move || {
@@ -413,11 +451,28 @@ enum Msg {
     Hover(Option<usize>),
     DockClick(usize),
     Workspace(i64),
+    /// The bar's + key: a new desktop, and go to it.
+    WsAdd,
+    /// A right-click on a desktop key.
+    WsMenu(i64),
+    WsAct(WsAct),
+    /// A key pressed while a desktop is being renamed.
+    WsKey(keyboard::Key, Option<String>),
+    /// The launcher folders changed: which apps are installed now.
+    Installed(u64, dock::Installed),
+    /// A quick settings control finished: `Some` is what went wrong.
+    QuickDone(Option<String>),
+    /// RESTART or SHUT DOWN: the command, and what to call it if it fails.
+    Power(&'static str, &'static str),
     /// Run a command (and close whatever panel is open).
     Run(String),
     Toggle(Switch),
     Bright(u8),
     Volume(u8),
+    /// A fader (0 display, 1 sound) was pressed, dragged (x in the bar) or let go.
+    FaderPress(usize),
+    FaderAt(usize, f32),
+    FaderRelease,
     PowerRow,
     ClearLog,
     Dict(dictate::Event),
@@ -436,6 +491,12 @@ enum Msg {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum WsAct {
+    Close(i64),
+    Rename(i64),
+}
+
+#[derive(Debug, Clone, Copy)]
 enum DockAct {
     TogglePin(usize),
     Close(usize),
@@ -443,6 +504,23 @@ enum DockAct {
 
 /// The overview's messages are handled here; everything else is `update_main`.
 fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
+    if std::env::var_os("TRIPPPIN_MSGLOG").is_some()
+        && !matches!(
+            m,
+            Msg::Tick
+                | Msg::Frame(_)
+                | Msg::Hypr(_)
+                | Msg::HyprEvent
+                | Msg::Wm(_)
+                | Msg::Status(_)
+                | Msg::Desk(_)
+                | Msg::Noop
+                | Msg::Dict(_)
+                | Msg::DictTick(_)
+        )
+    {
+        trip::quiet::log(&format!("msg {:.90}", format!("{m:?}")));
+    }
     match m {
         Msg::Wm(ev) => return wm_update(s, ev),
         Msg::OvToggle => return ov_toggle(s),
@@ -551,7 +629,7 @@ fn open_dock_menu(s: &mut Shell, i: usize) -> Task<Msg> {
             layer: Layer::Overlay,
             anchor: Anchor::all(),
             exclusive_zone: Some(-1),
-            keyboard_interactivity: KeyboardInteractivity::Exclusive,
+            keyboard_interactivity: KeyboardInteractivity::None,
             namespace: Some("tripppin-catcher".into()),
             ..Default::default()
         },
@@ -570,6 +648,80 @@ fn open_dock_menu(s: &mut Shell, i: usize) -> Task<Msg> {
         },
         menu,
     ))
+}
+
+/// The menu of a desktop key: under the bar, where the pointer is.
+fn open_ws_menu(s: &mut Shell, n: i64) -> Task<Msg> {
+    if s.open.is_some() {
+        return s.close_panel();
+    }
+    let x = hypr::request("j/cursorpos").ok().and_then(|c| super::wm::parse_cursor(&c)).map_or(200.0, |c| c.0);
+    let left = (x - MENU_W as f32 / 2.0).max(4.0) as i32;
+    let (catcher, menu) = (Id::unique(), Id::unique());
+    s.surfaces.insert(catcher, Kind::Catcher);
+    s.surfaces.insert(menu, Kind::WsMenu);
+    s.ws_menu = Some(n);
+    s.ws_rename = None;
+    s.open = Some(Open { ids: vec![catcher, menu], quick: menu, log: menu });
+    let rows = 2;
+    let new = |settings, id| Task::done(Msg::NewLayerShell { settings, id });
+    new(
+        NewLayerShellSettings {
+            size: Some((0, 0)),
+            layer: Layer::Overlay,
+            anchor: Anchor::all(),
+            exclusive_zone: Some(-1),
+            keyboard_interactivity: KeyboardInteractivity::None,
+            namespace: Some("tripppin-catcher".into()),
+            ..Default::default()
+        },
+        catcher,
+    )
+    .chain(new(
+        NewLayerShellSettings {
+            size: Some((MENU_W + SHADOW, MENU_ROW * rows + rows + SHADOW)),
+            layer: Layer::Overlay,
+            anchor: Anchor::Top | Anchor::Left,
+            exclusive_zone: Some(-1),
+            margin: Some((BAR_H as i32, 0, 0, left)),
+            keyboard_interactivity: KeyboardInteractivity::None,
+            namespace: Some("tripppin-menu".into()),
+            ..Default::default()
+        },
+        menu,
+    ))
+}
+
+fn ws_menu(s: &Shell) -> El<'_, Msg> {
+    let p = s.p();
+    let Some(n) = s.ws_menu else { return Space::new().into() };
+    let row_of = |label: String, c: Color, msg: Option<Msg>| -> El<'_, Msg> {
+        flat(container(kit::mono(label, 11.0, c)).padding(Padding::from([0.0, 16.0])).center_y(Length::Fill), p, msg)
+            .width(Length::Fill)
+            .height(MENU_ROW)
+            .into()
+    };
+    let only = s.snap.workspaces.len() <= 1;
+    let body = if let Some((_, name)) = &s.ws_rename {
+        column![
+            row_of(format!("NEW NAME  {name}_"), p.text, None),
+            kit::rule(p.line),
+            row_of("ENTER SAVES · ESC CANCELS".into(), p.dim, None),
+        ]
+    } else {
+        column![
+            row_of(
+                if only { "CLOSE DESKTOP (LAST)".into() } else { "CLOSE DESKTOP".to_string() },
+                if only { p.dim } else { p.signal },
+                (!only).then_some(Msg::WsAct(WsAct::Close(n))),
+            ),
+            kit::rule(p.line),
+            row_of("RENAME".into(), p.text, Some(Msg::WsAct(WsAct::Rename(n)))),
+        ]
+    };
+    container(kit::floating(body, p).width(MENU_W as f32))
+        .padding(Padding { right: SHADOW as f32, bottom: SHADOW as f32, ..Padding::ZERO })
+        .into()
 }
 
 fn dock_act(s: &mut Shell, a: DockAct) -> Task<Msg> {
@@ -715,24 +867,102 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
                 return apps_toggle(s);
             }
             let Some(k) = s.keys.get(i) else { return Task::none() };
-            if let Some(w) = s.wm.minimised().into_iter().find(|w| w.class.eq_ignore_ascii_case(&k.class)) {
+            if k.minimised
+                && let Some(w) = s.wm.minimised().into_iter().find(|w| w.class.eq_ignore_ascii_case(&k.class))
+            {
                 let a = w.addr.clone();
                 return wm_update(s, WmEv::Restore(a));
             }
-            let (class, exec, running) = (k.class.clone(), k.exec.clone(), k.running);
+            let (class, exec) = (k.class.clone(), k.exec.clone());
             // A little press: shrink, then spring back.
             s.scales[i].value = 0.82;
             s.scales[i].to(if s.hover == Some(i) { 1.14 } else { 1.0 });
-            std::thread::spawn(move || {
-                if running {
-                    hypr::dispatch(&format!("focuswindow class:^({})$", class));
-                } else if !exec.is_empty() {
-                    hypr::dispatch(&format!("exec {exec}"));
-                }
-            });
+            // Its window if it is open (on whichever desktop: the view follows), else start it.
+            std::thread::spawn(move || hypr::open_or_focus(&exec, &class));
         }
         Msg::Workspace(n) => {
             std::thread::spawn(move || hypr::dispatch(&format!("workspace {n}")));
+        }
+        Msg::WsAdd => {
+            let n = (1..).find(|n| !s.snap.workspaces.contains(n)).unwrap_or(1);
+            std::thread::spawn(move || hypr::dispatch(&format!("workspace {n}")));
+        }
+        Msg::WsMenu(n) => return open_ws_menu(s, n),
+        Msg::WsAct(WsAct::Close(n)) => {
+            let ids = &s.snap.workspaces;
+            let to = ids.iter().rev().find(|i| **i < n).or_else(|| ids.iter().find(|i| **i > n)).copied().unwrap_or(1);
+            let mut cmds: Vec<String> =
+                s.wm.f
+                    .wins
+                    .iter()
+                    .filter(|w| w.ws == n)
+                    .map(|w| format!("movetoworkspacesilent {to},address:{}", w.addr))
+                    .collect();
+            if s.snap.workspace == n {
+                cmds.push(format!("workspace {to}"));
+            }
+            return Task::batch([wm_run(cmds), s.close_panel()]);
+        }
+        Msg::WsAct(WsAct::Rename(n)) => {
+            s.ws_rename = Some((n, String::new()));
+            // Typing needs the keyboard (an on-demand surface only gets it when clicked).
+            if let Some(o) = &s.open {
+                return Task::done(Msg::KeyboardInteractivityChange {
+                    id: o.ids[0],
+                    keyboard_interactivity: KeyboardInteractivity::Exclusive,
+                });
+            }
+        }
+        Msg::WsKey(key, text) => {
+            use keyboard::key::Named;
+            let Some((n, name)) = &mut s.ws_rename else { return Task::none() };
+            match key.as_ref() {
+                keyboard::Key::Named(Named::Enter) => {
+                    if name.trim().is_empty() {
+                        return s.close_panel();
+                    }
+                    let n = *n;
+                    let i = (n - 1).max(0) as usize;
+                    let have = s.ws_names.len();
+                    if have <= i {
+                        s.ws_names.extend((have..=i).map(|j| overview::name_of(&[], j as i64 + 1)));
+                    }
+                    s.ws_names[i] = name.trim().to_uppercase();
+                    overview::save_names(&s.ws_names);
+                    return s.close_panel();
+                }
+                keyboard::Key::Named(Named::Backspace) => {
+                    name.pop();
+                }
+                keyboard::Key::Named(Named::Escape) => {}
+                _ => {
+                    if let Some(t) = text {
+                        name.extend(t.chars().filter(|c| !c.is_control()));
+                        *name = name.chars().take(16).collect();
+                    }
+                }
+            }
+        }
+        Msg::Installed(stamp, inst) => {
+            s.apps_stamp = stamp;
+            if inst != s.installed {
+                s.installed = inst;
+                s.rebuild_keys();
+            }
+        }
+        Msg::QuickDone(err) => s.qerr = err,
+        Msg::Power(cmd, name) => {
+            return Task::perform(
+                async move {
+                    let ok = std::process::Command::new("sh")
+                        .args(["-c", cmd])
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                        .is_ok_and(|o| o.status.success());
+                    (!ok).then(|| format!("{name} WAS REFUSED (NEEDS ADMIN RIGHTS)"))
+                },
+                Msg::QuickDone,
+            );
         }
         Msg::Run(cmd) => {
             spawn(&cmd);
@@ -741,16 +971,35 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
         Msg::Toggle(sw) => return toggle(s, sw),
         Msg::Bright(p) => {
             s.st.bright = Some(p);
-            std::thread::spawn(move || {
-                trip::sysx::set_brightness(p);
-            });
+            return Task::perform(
+                async move { (!trip::sysx::set_brightness(p)).then(|| "BRIGHTNESS: brightnessctl FAILED".to_string()) },
+                Msg::QuickDone,
+            );
         }
+        Msg::FaderAt(k, x) => {
+            s.fader_x[k.min(1)] = x;
+            if s.fader_drag != Some(k) {
+                return Task::none();
+            }
+            return fader_set(s, k);
+        }
+        Msg::FaderPress(k) => {
+            s.fader_drag = Some(k);
+            return fader_set(s, k);
+        }
+        Msg::FaderRelease => s.fader_drag = None,
         Msg::Volume(p) => {
             s.st.vol = Some((p, false));
-            std::thread::spawn(move || {
-                trip::sysx::set_mute(false);
-                trip::sysx::set_volume(p);
-            });
+            trip::quiet::log(&format!("shell: volume {p}"));
+            return Task::perform(
+                async move {
+                    trip::sysx::set_mute(false);
+                    let ok = trip::sysx::set_volume(p);
+                    trip::quiet::log(&format!("shell: volume {p} -> {ok}"));
+                    (!ok).then(|| "SOUND: wpctl FAILED".to_string())
+                },
+                Msg::QuickDone,
+            );
         }
         Msg::PowerRow => {
             s.power = !s.power;
@@ -772,6 +1021,10 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
                     size: (PANEL_W as u32 + GAP + SHADOW, s.log_height()),
                 });
             }
+        }
+        Msg::Desk(desk::Msg::Add) => {
+            spawn("tripppin-desktop ask --widget");
+            return Task::none();
         }
         Msg::Desk(desk::Msg::Toggle) => return arrange(s, !s.desk.arranging),
         Msg::Desk(desk::Msg::Arrange(on)) => return arrange(s, on),
@@ -799,6 +1052,12 @@ fn arrange(s: &mut Shell, on: bool) -> Task<Msg> {
     ])
 }
 
+/// Applies the pointer's place in fader `k`: 0 is display, 1 is sound.
+fn fader_set(s: &mut Shell, k: usize) -> Task<Msg> {
+    let pct = (s.fader_x[k.min(1)] / FADER_W * 100.0).round().clamp(0.0, 100.0) as u8;
+    update_main(s, if k == 0 { Msg::Bright(pct.max(1)) } else { Msg::Volume(pct) })
+}
+
 fn tick(s: &mut Shell) -> Task<Msg> {
     s.ticks = s.ticks.wrapping_add(1);
     s.now = s.clock.now();
@@ -809,6 +1068,18 @@ fn tick(s: &mut Shell) -> Task<Msg> {
     if m != s.look_mtime {
         s.look_mtime = m;
         s.mode = Mode::load();
+    }
+    // Light or dark, whoever changed it (the DARK key, Settings, or the file by hand): the rest
+    // of the system follows.
+    if s.mode != s.applied {
+        s.applied = s.mode;
+        let mode = s.mode;
+        tasks.push(Task::perform(async move { systheme::apply(mode) }, |()| Msg::Noop));
+    }
+    s.ws_names = overview::load_names();
+    let stamp = dock::apps_stamp();
+    if stamp != s.apps_stamp {
+        tasks.push(Task::perform(async move { (stamp, dock::Installed::scan()) }, |(a, i)| Msg::Installed(a, i)));
     }
 
     let new = s.tail.poll();
@@ -840,8 +1111,14 @@ fn toggle(s: &mut Shell, sw: Switch) -> Task<Msg> {
         Switch::Dark => {
             s.mode = if s.mode == Mode::Dark { Mode::Light } else { Mode::Dark };
             let mode = s.mode;
-            std::thread::spawn(move || status::set_mode(mode));
-            return Task::none();
+            s.applied = mode;
+            return Task::perform(
+                async move {
+                    status::set_mode(mode);
+                    systheme::apply(mode);
+                },
+                |()| Msg::Noop,
+            );
         }
         Switch::Wifi => {
             s.st.wifi_on = !s.st.wifi_on;
@@ -861,19 +1138,27 @@ fn toggle(s: &mut Shell, sw: Switch) -> Task<Msg> {
         }
     }
     let want = s.st.clone();
+    let label = match sw {
+        Switch::Wifi => "WI-FI (IS THE ADAPTER THERE?)",
+        Switch::Bluetooth => "BLUETOOTH",
+        Switch::Mic => "MIC",
+        Switch::Saver => "SAVER (NEEDS POWER-PROFILES)",
+        Switch::Dark => "DARK",
+    };
     Task::perform(
         async move {
-            match sw {
+            let ok = match sw {
                 Switch::Wifi => status::set_wifi(want.wifi_on),
                 Switch::Bluetooth => status::set_bluetooth(want.bt_on),
                 Switch::Mic => status::set_mic_mute(want.mic_muted),
                 Switch::Saver => status::set_saver(want.saver),
                 Switch::Dark => true,
             };
-            status::read(&prev, true)
+            (!ok).then(|| format!("{label}: COULD NOT CHANGE IT"))
         },
-        Msg::Status,
+        Msg::QuickDone,
     )
+    .chain(Task::perform(async move { status::read(&prev, true) }, Msg::Status))
 }
 
 // ---- subscriptions ----------------------------------------------------------------------
@@ -939,6 +1224,16 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
     }
     if s.dict.active() {
         subs.push(iced::time::every(std::time::Duration::from_millis(100)).map(Msg::DictTick));
+    }
+    if s.ws_rename.is_some() {
+        subs.push(event::listen_with(|e, _, _| match e {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, text, modifiers, .. })
+                if !modifiers.control() && !modifiers.logo() && !modifiers.alt() =>
+            {
+                Some(Msg::WsKey(key, text.map(|t| t.to_string())))
+            }
+            _ => None,
+        }));
     }
     if s.open.is_some() {
         subs.push(event::listen_with(|e, _, _| match e {
@@ -1186,7 +1481,12 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
                 None => Task::none(),
             }
         }
+        WmEv::TrayMore => {
+            s.wm.tray_more = !s.wm.tray_more;
+            wm_sync(s)
+        }
         WmEv::Restore(a) => {
+            s.wm.tray_more = false;
             let home = s.wm.home_of(&a);
             wm_run(vec![format!("movetoworkspace {home},address:{a}"), format!("focuswindow address:{a}")])
         }
@@ -1274,14 +1574,18 @@ fn wm_sync(s: &mut Shell) -> Task<Msg> {
 
     // Minimised windows, bottom left.
     let n = s.wm.minimised().len();
+    if n <= wmui::TRAY_KEYS {
+        s.wm.tray_more = false;
+    }
+    let size_key = (n, s.wm.tray_more);
     match (s.tray, n) {
         (None, 1..) => {
             let id = Id::unique();
             s.surfaces.insert(id, Kind::Tray);
-            s.tray = Some((id, n));
+            s.tray = Some((id, size_key));
             tasks.push(new(
                 NewLayerShellSettings {
-                    size: Some(wmui::tray_size(n)),
+                    size: Some(wmui::tray_size(n, s.wm.tray_more)),
                     layer: Layer::Top,
                     anchor: Anchor::Bottom | Anchor::Left,
                     exclusive_zone: Some(-1),
@@ -1297,9 +1601,9 @@ fn wm_sync(s: &mut Shell) -> Task<Msg> {
             s.tray = None;
             tasks.push(window::close(id));
         }
-        (Some((id, was)), n) if was != n => {
-            s.tray = Some((id, n));
-            tasks.push(Task::done(Msg::SizeChange { id, size: wmui::tray_size(n) }));
+        (Some((id, was)), _) if was != size_key => {
+            s.tray = Some((id, size_key));
+            tasks.push(Task::done(Msg::SizeChange { id, size: wmui::tray_size(n, s.wm.tray_more) }));
         }
         _ => {}
     }
@@ -1330,6 +1634,7 @@ fn view(s: &Shell, id: Id) -> El<'_, Msg> {
             None => Space::new().into(),
         },
         Some(Kind::DockMenu) => dock_menu(s),
+        Some(Kind::WsMenu) => ws_menu(s),
         Some(Kind::Ctl) => match s.wm.cand_win() {
             Some(w) => wmui::ctl_view(&s.wm, w, s.p()).map(Msg::Wm),
             None => Space::new().into(),
@@ -1392,21 +1697,41 @@ fn bar(s: &Shell) -> El<'_, Msg> {
         .width(BAR_H as f32 - 1.0)
         .height(Length::Fill);
 
-    let top = s.snap.workspaces.iter().copied().max().unwrap_or(1).max(s.snap.workspace).max(3);
-    let squares = (1..=top).fold(row![].spacing(4).align_y(Alignment::Center), |r, n| {
-        let on = n == s.snap.workspace;
+    let mut ids = s.snap.workspaces.clone();
+    if !ids.contains(&s.snap.workspace) {
+        ids.push(s.snap.workspace);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let key = |label: String, on: bool, bold: bool, msg: Msg, right: Option<Msg>| -> El<'_, Msg> {
         let (fg, bg, bd) = if on { (p.inset, p.text, p.text) } else { (p.muted, Color::TRANSPARENT, p.line_strong) };
-        let sq = container(text(n.to_string()).font(if on { LABEL_BOLD } else { LABEL }).size(11.5).color(fg))
-            .width(22)
-            .height(18)
-            .center(Length::Shrink)
+        let sq = container(text(label).font(if bold { LABEL_BOLD } else { LABEL }).size(12.5).color(fg))
+            .width(DESK_KEY)
+            .height(DESK_KEY)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
             .style(move |_| container::Style {
                 background: Some(Background::Color(bg)),
                 border: line(bd),
                 ..Default::default()
             });
-        r.push(button(sq).padding(0).style(|_, _| button::Style::default()).on_press(Msg::Workspace(n)))
-    });
+        let b = button(sq).padding(0).style(|_, _| button::Style::default()).on_press(msg);
+        match right {
+            Some(r) => mouse_area(b).on_right_press(r).into(),
+            None => b.into(),
+        }
+    };
+    let mut squares = row![].spacing(4).align_y(Alignment::Center);
+    for &n in &ids {
+        let on = n == s.snap.workspace;
+        squares = squares.push(key(n.to_string(), on, on, Msg::Workspace(n), Some(Msg::WsMenu(n))));
+    }
+    squares = squares.push(key("+".into(), false, true, Msg::WsAdd, None));
+    // A name the owner gave the desktop in view shows beside the keys.
+    let named = s.ws_names.get((s.snap.workspace - 1).max(0) as usize).filter(|n| !n.is_empty());
+    if let Some(n) = named {
+        squares = squares.push(kit::mono(n.to_uppercase(), 10.5, p.dim));
+    }
 
     let ask = button(
         row![
@@ -1512,11 +1837,17 @@ fn dock_key<'a>(s: &'a Shell, i: usize, k: &'a dock::Key) -> El<'a, Msg> {
     let scale = s.scales[i].value.max(0.0);
     let size = 34.0 * scale;
     let art: El<'a, Msg> = if let Some(g) = &k.glyph {
-        container(text(g.clone()).font(LABEL_BOLD).size(13.0 * scale.max(0.5)).color(p.text))
+        // Just the glyph, as large as an icon.
+        container(text(g.clone()).font(LABEL_BOLD).size(24.0 * scale.max(0.5)).color(p.text))
             .width(size)
             .height(size)
             .center(Length::Shrink)
-            .style(move |_| container::Style { border: line(p.text), ..Default::default() })
+            .into()
+    } else if let (Some(g), Some(None) | None) = (dock::own_glyph(&k.class), s.icons.get(&k.class.to_lowercase())) {
+        container(text(g).font(LABEL_BOLD).size(24.0 * scale.max(0.5)).color(p.text))
+            .width(size)
+            .height(size)
+            .center(Length::Shrink)
             .into()
     } else if let Some(Some(path)) = s.icons.get(&k.class.to_lowercase()) {
         if path.extension().is_some_and(|e| e == "svg") {
@@ -1537,6 +1868,8 @@ fn dock_key<'a>(s: &'a Shell, i: usize, k: &'a dock::Key) -> El<'a, Msg> {
     let art = container(art).width(42).height(42).center(Length::Shrink);
     let led = if k.focused {
         p.signal
+    } else if k.minimised {
+        p.dim
     } else if k.running {
         p.text
     } else {
@@ -1679,19 +2012,28 @@ fn quick(s: &Shell) -> El<'_, Msg> {
         }
     }
 
-    let fader = |name: &str, value: Option<u8>, set: fn(u8) -> Msg| {
+    // One hit area over the whole bar: a press or a drag anywhere sets the value from where
+    // the pointer is (the old per-cell areas left 2 px gaps that swallowed clicks).
+    let fader = |k: usize, name: &str, value: Option<u8>| {
         let lit = value.map_or(0, |v| (usize::from(v).min(100) * FADER_CELLS).div_ceil(100));
-        let mut cells = row![].spacing(2).width(Length::Fill);
+        let mut cells = row![].spacing(2).width(FADER_W);
         for i in 0..FADER_CELLS {
             let c = if i < lit { p.text } else { p.line };
-            let pct = ((i + 1) * 100 / FADER_CELLS) as u8;
-            let cell = container(Space::new().width(Length::Fill).height(18)).style(move |_| fill(c));
-            cells =
-                cells.push(if value.is_some() { mouse_area(cell).on_press(set(pct)).into() } else { El::from(cell) });
+            cells = cells.push(container(Space::new().width(Length::Fill).height(18)).style(move |_| fill(c)));
         }
+        let bar: El<'_, Msg> = if value.is_some() {
+            mouse_area(container(cells).padding(Padding::from([2.0, 0.0])))
+                .on_move(move |pt| Msg::FaderAt(k, pt.x))
+                .on_press(Msg::FaderPress(k))
+                .on_release(Msg::FaderRelease)
+                .on_exit(Msg::FaderRelease)
+                .into()
+        } else {
+            cells.into()
+        };
         row![
             container(kit::mono(name, 10.5, p.muted)).width(54),
-            cells,
+            bar,
             container(kit::mono(value.map_or("—".to_string(), |v| v.to_string()), 10.5, p.text))
                 .width(36)
                 .align_x(Alignment::End)
@@ -1699,16 +2041,30 @@ fn quick(s: &Shell) -> El<'_, Msg> {
         .spacing(10)
         .align_y(Alignment::Center)
     };
-    let faders = container(
-        column![fader("DISPLAY", st.bright, Msg::Bright), fader("SOUND", st.vol.map(|v| v.0), Msg::Volume)].spacing(14),
-    )
-    .padding(16);
+    let faders = container(column![fader(0, "DISPLAY", st.bright), fader(1, "SOUND", st.vol.map(|v| v.0))].spacing(6))
+        .padding(16);
 
     let (model, ready) = &st.model;
     let model_row = container(
         row![
-            kit::led(if *ready { p.spark } else { p.dim }, 6.0),
-            kit::mono(format!("MODEL {}", if model.is_empty() { "—" } else { model }).to_uppercase(), 11.0, p.text),
+            kit::led(
+                if s.qerr.is_some() {
+                    p.signal
+                } else if *ready {
+                    p.spark
+                } else {
+                    p.dim
+                },
+                6.0
+            ),
+            match &s.qerr {
+                Some(e) => kit::mono(e.clone(), 10.5, p.signal),
+                None => kit::mono(
+                    format!("MODEL {}", if model.is_empty() { "—" } else { model }).to_uppercase(),
+                    11.0,
+                    p.text,
+                ),
+            },
             Space::new().width(Length::Fill),
             flat(kit::mono("CHANGE ›", 10.5, p.dim), p, Some(Msg::Run("tripppin-desktop settings ai".into())))
         ]
@@ -1742,9 +2098,9 @@ fn quick(s: &Shell) -> El<'_, Msg> {
     if s.power {
         all = all.push(kit::rule(p.line_strong)).push(
             row![
-                action("RESTART", p.signal, Msg::Run("doas -n /sbin/reboot".into())),
+                action("RESTART", p.signal, Msg::Power("doas -n /sbin/reboot", "RESTART")),
                 kit::vrule(p.line),
-                action("SHUT DOWN", p.signal, Msg::Run("doas -n /sbin/poweroff".into())),
+                action("SHUT DOWN", p.signal, Msg::Power("doas -n /sbin/poweroff", "SHUT DOWN")),
             ]
             .height(40),
         );

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Client {
+    pub address: String,
     pub class: String,
     pub title: String,
     pub workspace: i64,
@@ -105,12 +106,75 @@ pub fn parse_clients(s: &str) -> Vec<Client> {
         .flatten()
         .filter(|c| c["mapped"].as_bool().unwrap_or(true))
         .map(|c| Client {
-            class: text(c, "class"),
+            address: text(c, "address"),
+            class: canon_class(&text(c, "class"), &text(c, "title")),
             title: text(c, "title"),
             workspace: c["workspace"]["id"].as_i64().unwrap_or(0),
         })
         .filter(|c| !c.class.is_empty())
         .collect()
+}
+
+/// Our own apps open windows with no class (or the program's name), so they are told apart by
+/// their title, and given the class their dock pin uses.
+pub fn canon_class(class: &str, title: &str) -> String {
+    if !class.is_empty() && class != "tripppin-desktop" {
+        return class.to_string();
+    }
+    let first = title.split_whitespace().next().unwrap_or_default().to_lowercase();
+    match first.as_str() {
+        "ask" => "tripppin-ask",
+        "files" => "tripppin-files",
+        "apps" => "tripppin-apps",
+        "settings" => "tripppin-settings",
+        "install" => "tripppin-installer",
+        _ => return class.to_string(),
+    }
+    .to_string()
+}
+
+/// Brings an app to the screen: its window if it is open (switching to its desktop, and
+/// bringing it back if it was minimised), otherwise `exec`; and when starting it opened nothing
+/// here because the app keeps one window that lives on another desktop, that one.
+pub fn open_or_focus(exec: &str, class: &str) {
+    let clients = || request("j/clients").map(|s| parse_clients(&s)).unwrap_or_default();
+    let here = || parse_active_workspace(&request("j/activeworkspace").unwrap_or_default());
+    let mine = |all: &[Client]| -> Vec<Client> {
+        all.iter().filter(|c| !class.is_empty() && c.class.eq_ignore_ascii_case(class)).cloned().collect()
+    };
+    let found = mine(&clients());
+    if !found.is_empty() {
+        let ws = here();
+        let pick = found.iter().find(|c| c.workspace == ws).or_else(|| found.iter().find(|c| c.workspace > 0));
+        match pick {
+            Some(c) => dispatch(&format!("focuswindow address:{}", c.address)),
+            None => {
+                let c = &found[0];
+                dispatch(&format!("movetoworkspace {ws},address:{}", c.address));
+                dispatch(&format!("focuswindow address:{}", c.address));
+            }
+        }
+        return;
+    }
+    if exec.is_empty() {
+        return;
+    }
+    dispatch(&format!("exec {exec}"));
+    if class.is_empty() {
+        return;
+    }
+    // A new window opens on this desktop (or follows the tile limit); one that was already
+    // there under another desktop is switched to.
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(400));
+        let found = mine(&clients());
+        if let Some(c) = found.iter().find(|c| c.workspace > 0) {
+            if c.workspace != here() {
+                dispatch(&format!("focuswindow address:{}", c.address));
+            }
+            return;
+        }
+    }
 }
 
 /// Events that change what the bar or dock shows.
@@ -187,7 +251,7 @@ mod tests {
         ]"#;
         let got = parse_clients(c);
         assert_eq!(got.len(), 2);
-        assert_eq!(got[1], Client { class: "Code".into(), title: "d".into(), workspace: 2 });
+        assert_eq!(got[1], Client { address: String::new(), class: "Code".into(), title: "d".into(), workspace: 2 });
     }
 
     #[test]

@@ -45,6 +45,85 @@ pub struct App {
     pub glyph: Option<String>,
     pub label: String,
     pub ours: bool,
+    /// The launcher's file name without `.desktop`: what the hidden list names it by.
+    pub id: String,
+    /// Hidden from the grid unless SHOW HIDDEN is on: a system helper, or hidden by the owner.
+    pub hidden: bool,
+    /// Whether the system alone would hide it (before the owner's choices).
+    pub system_hidden: bool,
+}
+
+/// Launchers that are plumbing, not apps; matched by file name prefix.
+const HIDDEN_BY_DEFAULT: [&str; 21] = [
+    "foot",
+    "xterm",
+    "uxterm",
+    "avahi",
+    "bssh",
+    "bvnc",
+    "nm-applet",
+    "nm-connection-editor",
+    "lstopo",
+    "qv4l2",
+    "qvidcap",
+    "cups",
+    "xdg-",
+    "gcr-",
+    "kbd-",
+    "org.freedesktop.",
+    "org.gtk.",
+    "mimeinfo",
+    "pavucontrol-qt",
+    "blueman-",
+    "lxqt-",
+];
+
+/// What a `.desktop` file says about showing itself.
+#[derive(Debug, Default, PartialEq)]
+pub struct Entry {
+    pub nodisplay: bool,
+    pub terminal: bool,
+    /// `OnlyShowIn=`, when it names desktops.
+    pub only_show_in: Option<Vec<String>>,
+}
+
+/// Whether a launcher is hidden without the owner asking: marked for no display or for other
+/// desktops, a terminal helper, or on the small list of system plumbing.
+pub fn hidden_by_default(id: &str, e: &Entry) -> bool {
+    let id = id.to_lowercase();
+    e.nodisplay
+        || e.terminal
+        || e.only_show_in.as_ref().is_some_and(|o| !o.iter().any(|d| d.eq_ignore_ascii_case("hyprland")))
+        || HIDDEN_BY_DEFAULT.iter().any(|h| id.starts_with(h))
+}
+
+fn hidden_path() -> PathBuf {
+    trip::paths::config_dir().join("hidden-apps.json")
+}
+
+/// The owner's choices from `hidden-apps.json`, a list of ids: `foo` hides it, `!foo` shows an
+/// app that is hidden by default.
+pub fn load_hidden() -> HashSet<String> {
+    std::fs::read_to_string(hidden_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .map(|v| v.into_iter().map(|s| s.to_lowercase()).collect())
+        .unwrap_or_default()
+}
+
+fn save_hidden(set: &HashSet<String>) {
+    let mut v: Vec<&String> = set.iter().collect();
+    v.sort();
+    let _ = std::fs::create_dir_all(trip::paths::config_dir());
+    if let Ok(s) = serde_json::to_string_pretty(&v) {
+        let _ = std::fs::write(hidden_path(), s);
+    }
+}
+
+/// Whether an app is hidden, given the system's view of it and the owner's choices.
+pub fn is_hidden(id: &str, default: bool, owner: &HashSet<String>) -> bool {
+    let id = id.to_lowercase();
+    if owner.contains(&format!("!{id}")) { false } else { default || owner.contains(&id) }
 }
 
 impl App {
@@ -59,7 +138,7 @@ impl App {
     }
 }
 
-fn dirs() -> Vec<PathBuf> {
+pub(super) fn dirs() -> Vec<PathBuf> {
     let mut d = vec![PathBuf::from("/usr/share"), PathBuf::from("/usr/local/share")];
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
@@ -78,26 +157,33 @@ pub fn clean_exec(exec: &str) -> String {
         .join(" ")
 }
 
-/// One `.desktop` file: `None` for hidden entries and anything that isn't an app.
-fn parse(id: &str, text: &str) -> Option<(String, String, Option<String>, Option<String>)> {
-    let (mut name, mut exec, mut app, mut hidden, mut main) = (None, None, false, false, false);
+/// One `.desktop` file: `None` for entries that aren't apps or are `Hidden=true`.
+#[allow(clippy::type_complexity)]
+fn parse(text: &str) -> Option<(String, String, Option<String>, Option<String>, Entry)> {
+    let (mut name, mut exec, mut app, mut gone, mut main) = (None, None, false, false, false);
+    let mut e = Entry::default();
     for line in text.lines().map(str::trim) {
         if line.starts_with('[') {
             main = line == "[Desktop Entry]";
         } else if main && let Some((k, v)) = line.split_once('=') {
+            let v = v.trim();
             match k.trim() {
-                "Name" => name = Some(v.trim().to_string()),
+                "Name" => name = Some(v.to_string()),
                 "Exec" => exec = Some(clean_exec(v)),
-                "Type" => app = v.trim() == "Application",
-                "NoDisplay" | "Hidden" => hidden |= v.trim() == "true",
+                "Type" => app = v == "Application",
+                "Hidden" => gone |= v == "true",
+                "NoDisplay" => e.nodisplay = v == "true",
+                "Terminal" => e.terminal = v == "true",
+                "OnlyShowIn" => {
+                    e.only_show_in = Some(v.split(';').filter(|d| !d.is_empty()).map(str::to_string).collect());
+                }
                 _ => {}
             }
         }
     }
     let (icon, wm) = dock::icon_of(text);
-    let _ = id;
-    (app && !hidden).then_some(())?;
-    Some((name?, exec.filter(|e| !e.is_empty())?, icon, wm))
+    (app && !gone).then_some(())?;
+    Some((name?, exec.filter(|x| !x.is_empty())?, icon, wm, e))
 }
 
 /// Our apps, then every installed app (desktop entries, Flatpak included) alphabetically.
@@ -110,7 +196,11 @@ pub fn scan() -> Vec<App> {
         glyph: Some((*glyph).into()),
         label: (*label).into(),
         ours: true,
+        id: (*class).into(),
+        hidden: false,
+        system_hidden: false,
     });
+    let owner = load_hidden();
     let mut found: Vec<App> = Vec::new();
     for share in dirs() {
         let Ok(files) = std::fs::read_dir(share.join("applications")) else { continue };
@@ -120,12 +210,26 @@ pub fn scan() -> Vec<App> {
                 continue;
             }
             let id = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            let Some((name, exec, icon, wm)) = std::fs::read_to_string(&path).ok().and_then(|t| parse(&id, &t)) else {
+            let Some((name, exec, icon, wm, entry)) = std::fs::read_to_string(&path).ok().and_then(|t| parse(&t))
+            else {
                 continue;
             };
             let icon = icon.and_then(|i| icon_in(&i));
-            let class = wm.unwrap_or(id);
-            found.push(App { label: short(&name), name, exec, class, icon, glyph: None, ours: false });
+            let system_hidden = hidden_by_default(&id, &entry);
+            let hidden = is_hidden(&id, system_hidden, &owner);
+            let class = wm.unwrap_or_else(|| id.clone());
+            found.push(App {
+                label: short(&name),
+                name,
+                exec,
+                class,
+                icon,
+                glyph: None,
+                ours: false,
+                id,
+                hidden,
+                system_hidden,
+            });
         }
     }
     arrange(ours.collect(), found)
@@ -278,6 +382,8 @@ pub struct Launcher {
     menu: Option<usize>,
     pinned: HashSet<String>,
     enter: Spring,
+    /// SHOW HIDDEN: hidden apps are in the grid too (and can be unhidden).
+    show_hidden: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -290,6 +396,9 @@ pub enum Ev {
     /// A tile was right-clicked.
     Menu(usize),
     Pin(usize),
+    /// HIDE FROM APPS (or UNHIDE) for a tile.
+    Hide(usize),
+    ToggleHidden,
     Store,
     Close,
 }
@@ -310,7 +419,16 @@ impl Launcher {
     pub fn new(mode: Mode) -> Self {
         let mut enter = Spring::new(0.0);
         enter.to(1.0);
-        Launcher { mode, apps: Vec::new(), query: String::new(), sel: 0, menu: None, pinned: pin_names(), enter }
+        Launcher {
+            mode,
+            apps: Vec::new(),
+            query: String::new(),
+            sel: 0,
+            menu: None,
+            pinned: pin_names(),
+            enter,
+            show_hidden: false,
+        }
     }
 
     /// Reads the installed apps off the main thread.
@@ -323,7 +441,15 @@ impl Launcher {
     }
 
     fn shown(&self) -> Vec<usize> {
-        visible(&self.apps, &self.query)
+        let mut v = visible(&self.apps, &self.query);
+        if !self.show_hidden {
+            v.retain(|&i| !self.apps[i].hidden);
+        }
+        v
+    }
+
+    fn hidden_count(&self) -> usize {
+        self.apps.iter().filter(|a| a.hidden && !a.ours).count()
     }
 
     fn is_pinned(&self, a: &App) -> bool {
@@ -332,8 +458,8 @@ impl Launcher {
 
     fn launch(&self, i: usize) {
         if let Some(a) = self.apps.get(i) {
-            let exec = a.exec.clone();
-            std::thread::spawn(move || hypr::dispatch(&format!("exec {exec}")));
+            let (exec, class) = (a.exec.clone(), a.class.clone());
+            std::thread::spawn(move || hypr::open_or_focus(&exec, &class));
         }
     }
 
@@ -358,6 +484,27 @@ impl Launcher {
                     self.pinned = pin_names();
                     return Act::Pinned;
                 }
+            }
+            Ev::Hide(i) => {
+                self.menu = None;
+                if let Some(a) = self.apps.get_mut(i).filter(|a| !a.ours) {
+                    let mut set = load_hidden();
+                    let id = a.id.to_lowercase();
+                    set.remove(&id);
+                    set.remove(&format!("!{id}"));
+                    a.hidden = !a.hidden;
+                    if a.hidden && !a.system_hidden {
+                        set.insert(id);
+                    } else if !a.hidden && a.system_hidden {
+                        set.insert(format!("!{id}"));
+                    }
+                    save_hidden(&set);
+                    self.sel = 0;
+                }
+            }
+            Ev::ToggleHidden => {
+                self.show_hidden = !self.show_hidden;
+                self.sel = 0;
             }
             Ev::Store => {
                 self.store();
@@ -451,11 +598,10 @@ fn art<'a>(a: &App, p: &'static Palette, t: f32) -> El<'a, Ev> {
     let size = 44.0;
     if let Some(g) = &a.glyph {
         let c = fade(p.text, t);
-        return container(text(g.clone()).font(LABEL_BOLD).size(15).color(c))
+        return container(text(g.clone()).font(LABEL_BOLD).size(26).color(c))
             .width(size)
             .height(size)
             .center(Length::Shrink)
-            .style(move |_| container::Style { border: outline(c), ..Default::default() })
             .into();
     }
     match &a.icon {
@@ -480,8 +626,13 @@ fn tile<'a>(l: &'a Launcher, p: &'static Palette, i: usize, selected: bool, t: f
     let a = &l.apps[i];
     let body: El<'a, Ev> = if l.menu == Some(i) {
         let pin = if l.is_pinned(a) { "UNPIN" } else { "PIN TO DOCK" };
-        column![action(pin, p, Ev::Pin(i), p.text), kit::rule(p.line), action("OPEN", p, Ev::Launch(i), p.muted),]
-            .into()
+        let mut col = column![action(pin, p, Ev::Pin(i), p.text), kit::rule(p.line)];
+        if !a.ours {
+            col = col
+                .push(action(if a.hidden { "UNHIDE" } else { "HIDE FROM APPS" }, p, Ev::Hide(i), p.muted))
+                .push(kit::rule(p.line));
+        }
+        col.push(action("OPEN", p, Ev::Launch(i), p.muted)).into()
     } else {
         let name: String = a.name.to_uppercase().chars().take(15).collect();
         let pinned = l.is_pinned(a);
@@ -574,7 +725,7 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
     let head = row![
         text("Apps").font(UI_BOLD).size(34).color(fade(p.text, t)),
         Space::new().width(Length::Fill),
-        text("TYPE TO FIND · ENTER OPENS · RIGHT-CLICK TO PIN · ESC TO CLOSE")
+        text("TYPE TO FIND · ENTER OPENS · RIGHT-CLICK FOR MORE · ESC TO CLOSE")
             .font(LABEL)
             .size(11)
             .color(fade(p.dim, t)),
@@ -627,9 +778,30 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
     })
     .on_press(Ev::Store);
 
+    let hidden_n = l.hidden_count();
+    let toggle = button(
+        container(kit::mono(
+            if l.show_hidden { "HIDE THE HIDDEN APPS".to_string() } else { format!("SHOW HIDDEN ({hidden_n})") },
+            10.5,
+            fade(p.muted, t),
+        ))
+        .padding(Padding::from([0.0, 14.0]))
+        .center_y(Length::Fill),
+    )
+    .height(28)
+    .padding(0)
+    .style(move |_, st| button::Style {
+        background: matches!(st, button::Status::Hovered | button::Status::Pressed)
+            .then_some(Background::Color(fade(p.raised, t))),
+        text_color: p.text,
+        ..Default::default()
+    })
+    .on_press(Ev::ToggleHidden);
+    let bottom = row![store, toggle].spacing(8).align_y(Alignment::Center);
+
     // It settles in: the content rises a little as it fades up.
     let rise = (1.0 - l.enter.value).clamp(0.0, 1.0) * 28.0;
-    let content = column![head, kit::rule(fade(p.line, t)), find, body, store].spacing(14).width(GRID_W + 16.0);
+    let content = column![head, kit::rule(fade(p.line, t)), find, body, bottom].spacing(14).width(GRID_W + 16.0);
     mouse_area(
         container(container(content).padding(Padding {
             top: 36.0 + rise,
@@ -661,6 +833,9 @@ mod tests {
             glyph: None,
             label: short(name),
             ours,
+            id: name.to_lowercase(),
+            hidden: false,
+            system_hidden: false,
         }
     }
 
@@ -735,12 +910,33 @@ mod tests {
         assert_eq!(clean_exec("vlc --started-from-file %U"), "vlc --started-from-file");
         assert_eq!(clean_exec("/usr/bin/flatpak run org.x.App @@u %U @@"), "/usr/bin/flatpak run org.x.App");
         let t = "[Desktop Entry]\nType=Application\nName=VLC\nExec=vlc %U\nIcon=vlc\nStartupWMClass=vlc\n";
-        let (name, exec, icon, wm) = parse("vlc", t).unwrap();
+        let (name, exec, icon, wm, _) = parse(t).unwrap();
         assert_eq!(
             (name.as_str(), exec.as_str(), icon.as_deref(), wm.as_deref()),
             ("VLC", "vlc", Some("vlc"), Some("vlc"))
         );
-        assert!(parse("x", "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay=true\n").is_none());
+        let hidden = parse("[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay=true\n").unwrap();
+        assert!(hidden_by_default("x", &hidden.4));
+        assert!(parse("[Desktop Entry]\nType=Application\nName=X\nExec=x\nHidden=true\n").is_none());
+    }
+
+    #[test]
+    fn system_helpers_are_hidden_and_the_owner_decides_the_rest() {
+        let plain = Entry::default();
+        assert!(hidden_by_default("foot-server", &plain));
+        assert!(hidden_by_default("footclient", &plain));
+        assert!(hidden_by_default("avahi-discover", &plain));
+        assert!(!hidden_by_default("firefox", &plain));
+        assert!(hidden_by_default("htop", &Entry { terminal: true, ..Default::default() }));
+        let kde = Entry { only_show_in: Some(vec!["KDE".into()]), ..Default::default() };
+        assert!(hidden_by_default("kfoo", &kde));
+        let ours = Entry { only_show_in: Some(vec!["Hyprland".into()]), ..Default::default() };
+        assert!(!hidden_by_default("kfoo", &ours));
+        let owner: HashSet<String> = ["firefox".to_string(), "!foot".to_string()].into();
+        assert!(is_hidden("Firefox", false, &owner));
+        assert!(!is_hidden("foot", true, &owner));
+        assert!(is_hidden("foot-server", true, &owner));
+        assert!(!is_hidden("vlc", false, &owner));
     }
 
     #[test]

@@ -69,7 +69,7 @@ fn pair(v: &Value) -> (i32, i32) {
 fn win_of(c: &Value) -> Option<Win> {
     let w = Win {
         addr: c["address"].as_str().unwrap_or_default().to_string(),
-        class: c["class"].as_str().unwrap_or_default().to_string(),
+        class: hypr::canon_class(c["class"].as_str().unwrap_or_default(), c["title"].as_str().unwrap_or_default()),
         title: c["title"].as_str().unwrap_or_default().to_string(),
         at: pair(&c["at"]),
         size: pair(&c["size"]),
@@ -232,7 +232,7 @@ pub fn drop_target<'a>(wins: &'a [Win], ws: i64, src: &str, p: (f32, f32)) -> Op
 
 // ---- names under keys -------------------------------------------------------------------------
 
-const NAMES: [(&str, &str); 14] = [
+const NAMES: [(&str, &str); 19] = [
     ("bitwarden", "BITWRD"),
     ("chromium", "CHROME"),
     ("google-chrome", "CHROME"),
@@ -247,6 +247,11 @@ const NAMES: [(&str, &str); 14] = [
     ("vlc", "VLC"),
     ("obsidian", "NOTES"),
     ("tripppin-desktop", "TRIP"),
+    ("tripppin-ask", "ASK"),
+    ("tripppin-files", "FILES"),
+    ("tripppin-apps", "STORE"),
+    ("tripppin-settings", "SET"),
+    ("tripppin-installer", "SETUP"),
 ];
 
 /// Up to six capitals for a key: from a small table, else the first word; a long word loses its
@@ -419,6 +424,8 @@ pub enum Ev {
     FocusToggle,
     ShelfSwap(String),
     Restore(String),
+    /// The tray's +N key: show or hide the list of every minimised window.
+    TrayMore,
     Full(Option<(i64, i64)>),
     Noop,
 }
@@ -446,6 +453,8 @@ pub struct Wm {
     pub fetch_busy: bool,
     pub fetch_again: bool,
     pub poll_busy: bool,
+    /// The tray shows its whole list instead of the first few.
+    pub tray_more: bool,
 }
 
 /// Events that can change which windows exist, where they are or which one has focus.
@@ -490,6 +499,7 @@ impl Wm {
             fetch_busy: false,
             fetch_again: false,
             poll_busy: false,
+            tray_more: false,
         }
     }
 
