@@ -6,6 +6,7 @@ mod files;
 // The toolkit is shared by every screen; each uses part of it.
 #[allow(dead_code)]
 mod kit;
+mod lock;
 mod settings;
 mod shell;
 mod shot;
@@ -45,7 +46,16 @@ enum What {
         query: Option<String>,
     },
     /// The desktop shell: top bar, dock, quick settings and the notification log (Wayland).
-    Shell,
+    Shell {
+        /// Toggle the desktops overview (opens it, or closes it if it is open).
+        #[arg(long)]
+        overview: bool,
+        /// Show the layout keypad for the focused desktop.
+        #[arg(long)]
+        layouts: bool,
+    },
+    /// Lock the screen (Wayland session lock; asks for the account password).
+    Lock,
     /// Settings.
     Settings {
         /// The page to open, e.g. appearance.
@@ -62,7 +72,8 @@ fn main() -> anyhow::Result<()> {
         What::Ask { prompt } => ask::run(prompt),
         What::Files { path } => files::run(path.as_deref()),
         What::Apps { query } => apps::run(query),
-        What::Shell => shell::run(),
+        What::Shell { overview, layouts } => shell::run_with(overview, layouts),
+        What::Lock => lock::run(),
         What::Settings { page } => settings::run(page.as_deref()),
     }
 }

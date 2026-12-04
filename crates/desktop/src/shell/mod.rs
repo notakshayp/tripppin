@@ -6,7 +6,10 @@
 
 mod dock;
 mod hypr;
+mod layouts;
 mod notify;
+mod overlay;
+mod overview;
 mod status;
 #[cfg(target_os = "linux")]
 mod ui;
@@ -22,6 +25,21 @@ pub fn run() -> anyhow::Result<()> {
 pub fn run() -> anyhow::Result<()> {
     eprintln!("the shell runs on Linux (Wayland)");
     std::process::exit(1);
+}
+
+/// What `tripppin-desktop shell` was asked: the shell itself, or one of its overlays.
+pub fn run_with(overview: bool, layouts: bool) -> anyhow::Result<()> {
+    if layouts {
+        return overlay::run_layouts();
+    }
+    if overview {
+        // The running shell (or an overview already open) toggles it; otherwise it runs alone.
+        if overlay::toggle_running_overview() {
+            return Ok(());
+        }
+        return overlay::run_overview();
+    }
+    run()
 }
 
 /// "THU 03.12": the weekday and day.month the bar shows beside the clock.
