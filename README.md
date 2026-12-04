@@ -1,49 +1,74 @@
-<p align="center">
-  <img src="brand/logo-animated.svg" alt="Tripppin logo: a power symbol with a spark where its line would be" height="150">
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="brand/readme/dark.jpg">
+  <img src="brand/readme/light.jpg" alt="Tripppin: the power mark drawn on grid paper beside the words “Say it.”, a readout (system, model, asks) and a field that reads “why is the wi-fi so slow?”">
+</picture>
 
 <h1 align="center">tripppin</h1>
 
 <p align="center">
-  <b>Tell your computer what you want. It does it.</b><br>
-  A Linux operating system with an AI built in.
+  <b>An operating system you talk to.</b>
 </p>
 
 <p align="center">
   <a href="https://trippp.in">trippp.in</a> ·
+  <a href="https://trippp.in/install">install</a> ·
   <a href="docs/PLAN.md">plan</a> ·
-  <a href="site/roadmap.html">build plan page</a> ·
-  <a href="https://github.com/notakshayp/tripppin-web">website source</a>
+  <a href="https://github.com/notakshayp/tripppin-web">website</a>
 </p>
 
 <p align="center">
   <a href="https://github.com/notakshayp/tripppin/actions/workflows/ci.yml"><img src="https://github.com/notakshayp/tripppin/actions/workflows/ci.yml/badge.svg" alt="ci"></a>
-  <a href="https://github.com/notakshayp/tripppin/actions/workflows/image.yml"><img src="https://github.com/notakshayp/tripppin/actions/workflows/image.yml/badge.svg" alt="image"></a>
-  <a href="https://github.com/notakshayp/tripppin/actions/workflows/disk.yml"><img src="https://github.com/notakshayp/tripppin/actions/workflows/disk.yml/badge.svg" alt="disk"></a>
+  <a href="https://github.com/notakshayp/tripppin/actions/workflows/iso.yml"><img src="https://github.com/notakshayp/tripppin/actions/workflows/iso.yml/badge.svg" alt="iso"></a>
 </p>
 
 ---
 
 ## What it is
 
-A small Linux distribution, based on Alpine, with a desktop built around the AI: Hyprland, the Tripppin shell (top bar, dock, Ask, Files, Apps, Settings) and web widgets. Say what you want in plain words; a model running on your own machine works out the steps, shows each one, searches the web or installs what it needs, and asks before anything risky. GUI apps you install still open full screen.
+Say what you want. It works out the steps, shows you each one, and stops to ask before anything risky. Then it finishes the job.
 
-- **Light:** about a 460 MB ISO, ~90 MB of memory at the home screen, ~0% CPU when idle.
-- **Local first:** the model runs on your hardware, sized to it. Bring your own cloud key or server if you prefer.
-- **Safe by construction:** the AI picks from typed tools rather than typing commands, and risky actions get a second check.
-- **Rust:** everything we write.
+| | |
+|---|---|
+| `SYSTEM` | A Linux distribution built on Alpine |
+| `DESKTOP` | Hyprland, with our own shell: bar, dock, Ask, Files, Apps, Settings, web widgets |
+| `MODEL` | Runs on your computer, sized to it. Or bring a cloud key |
+| `ASKS` | Before installing, deleting, overwriting, services, settings |
+| `WRITTEN IN` | Rust, everything we write |
+| `DOWNLOAD` | 757 MB for PC, 713 MB for ARM |
 
-## In the terminal
+It's a side project that got out of hand. We're building it in the open, one evening at a time.
 
-Logging in on a text console plays the logo: the ring draws itself, the spark spins in, and a short system summary appears beside it. Run it any time with `trip logo`. (Logging in to the desktop plays the same intro as a full-screen splash instead.)
+## Why it looks like this
 
-<p align="center">
-  <img src="brand/terminal-logo.png" alt="Six frames of the terminal logo animation: the ring drawing, the spark spinning in and settling, and the final logo" width="720">
-</p>
+<img src="brand/readme/allow.jpg" alt="The Allow step: the ring two thirds drawn with an orange spark, the word “Allow.” and two keys, Allow and Keep as is" width="100%">
+
+We love [Teenage Engineering](https://teenage.engineering). Their instruments feel like tools: every control is labelled, nothing is there to decorate, and there's still a sense of play. Tripppin borrows that, plus the look of technical drawings and printed manuals.
+
+- **Grid paper and hairlines.** Sharp corners, no glass, no gradients.
+- **One signal colour.** Orange means it needs you. Green is the AI, and the spark in the logo.
+- **Labels you can read.** Mono labels in capitals, set out like a readout.
+- **Big, tight type** for the one thing that matters on each screen.
+- **Motion that's precise.** Short and eased, never bouncy. Things draw themselves; nothing wobbles.
+
+The lock screen came first and set the standard for everything else, the website included.
+
+## Work log
+
+**20 Nov:** Day one. A tiny Alpine, one full-screen text interface, and the logo: a power symbol with a spark where its line would be.
+
+**25 Nov:** Tried a restyled KDE Plasma. It was still someone else's desktop.
+
+**26 Nov:** Back to text. The whole OS as one terminal app, mouse and all.
+
+**3 Dec:** The AI learns to finish things: it makes a plan, keeps a notebook, researches when it doesn't know, opens apps and asks before anything risky.
+
+**4 Dec:** Went graphical. Hyprland, our own shell and apps in the Industrial look, light and dark. The AI now reads what each model can do, so small models get more help and big ones get more room. The website was redrawn as a blueprint.
+
+More in [`docs/PLAN.md`](docs/PLAN.md).
 
 ## Try it
 
-Test ISOs for x86_64 and aarch64 (runs natively in UTM on Apple Silicon) are on the [`nightly`](https://github.com/notakshayp/tripppin/releases/tag/nightly) pre-release and at trippp.in. Write the ISO to a USB stick and boot it; it starts straight into the desktop (the installer opens first) (user `trip`, password `tripppin`), and `trip-install` installs it to disk. Checksums are in `SHA256SUMS-<arch>`, signed with the key in [`cosign.pub`](cosign.pub). See [`alpine/README.md`](alpine/README.md).
+ISOs for x86_64 and aarch64 (the ARM one runs natively in UTM on Apple Silicon) are at [trippp.in](https://trippp.in) and on the [`nightly`](https://github.com/notakshayp/tripppin/releases/tag/nightly) pre-release. Write one to a USB stick and boot it. It starts straight into the desktop (user `trip`, password `tripppin`), and **Install** puts it on the disk. Checksums are in `SHA256SUMS-<arch>`, signed with [`cosign.pub`](cosign.pub). Details: [trippp.in/install](https://trippp.in/install) and [`alpine/README.md`](alpine/README.md).
 
 ## Layout
 
@@ -51,7 +76,7 @@ Test ISOs for x86_64 and aarch64 (runs natively in UTM on Apple Silicon) are on 
 crates/
   hwdetect/   reads memory, CPU and GPUs; picks the model tier
   trip/       the agent, models, store and the `trip` command (ask, do, model, store, dictate, hw, logo)
-  desktop/    `tripppin-desktop`: the shell, Ask, Files, Apps, Settings, installer
+  desktop/    `tripppin-desktop`: the shell, Ask, Files, Apps, Settings, installer, lock
   widgets/    web widgets (HTML/JS) in layer-shell hosts
 models/
   catalog.toml   which model each hardware tier gets
@@ -62,7 +87,7 @@ alpine/
 .github/workflows/
   ci.yml      fmt, clippy, tests on x86_64 and arm64; licences and advisories
   iso.yml     builds the x86_64 and aarch64 ISOs, signs them, nightly release + R2
-brand/        the logo (static, theme-aware, animated), avatars, terminal logo frames
+brand/        the logo (static, theme-aware, animated), avatars, README images
 docs/         plan and research notes
 site/         plan pages (static HTML)
 ```
@@ -105,8 +130,9 @@ CI builds both architectures on every push to `main` that touches `alpine/`, `cr
 |---|---|
 | [`brand/logo.svg`](brand/logo.svg) | The mark in ink, for light backgrounds |
 | [`brand/logo-themed.svg`](brand/logo-themed.svg) | Switches between light and dark with the viewer's theme |
-| [`brand/logo-animated.svg`](brand/logo-animated.svg) | The intro: the ring draws itself, the spark spins in and settles, then turns a quarter now and then |
-| [`brand/social/`](brand/social) | 1024×1024 avatars: dark, light, green |
+| [`brand/logo-animated.svg`](brand/logo-animated.svg) | The intro: the spark first, then the ring draws itself |
+| [`brand/social/`](brand/social) | Avatars and banners |
+| [`brand/readme/`](brand/readme) | The images on this page, taken from trippp.in |
 
 The power symbol with a spark where its line would be: switch it on, and there's intelligence inside. One colour (ink or paper) with a green spark. Don't outline it, add effects or separate the spark from the ring. Every raster (social images, app icon, wallpapers, boot splash, terminal frames) comes from `scripts/brand-assets.sh`.
 
