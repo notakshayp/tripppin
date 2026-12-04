@@ -4,6 +4,7 @@
 //! `tripppin-llm.service` runs `trip model serve`, which starts llama.cpp's server
 //! on 127.0.0.1:8086 with the best installed model; `trip ask` talks to it.
 
+use crate::caps::{Capabilities, Source, Tier as Harness};
 use anyhow::{Context, Result, bail};
 use hwdetect::gguf::{self, ModelShape};
 use hwdetect::serving::{self, Accel, Placement, ServePlan};
@@ -125,12 +126,46 @@ pub struct Endpoint {
     pub key: String,
     /// The model's context in tokens; 0 when unknown (the provider's usual one is assumed).
     pub context: usize,
+    /// The most the model may write in one reply, when its provider says (0 when not).
+    pub max_output: usize,
+    /// Whether the provider says the model calls tools / reasons (`None`: it didn't say).
+    pub tools: Option<bool>,
+    pub reasoning: Option<bool>,
 }
 
 impl Endpoint {
     /// The context to budget for: the chosen model's, else what the provider usually has.
     pub fn tokens(&self) -> usize {
         if self.context > 0 { self.context } else { crate::providers::fallback_context(&self.url) }
+    }
+
+    /// What the model is known to be able to do. A context the provider didn't give is the
+    /// last-resort table's guess, and says so.
+    pub fn caps(&self) -> Capabilities {
+        Capabilities {
+            context: self.tokens(),
+            max_output: self.max_output,
+            tools: self.tools.unwrap_or(false),
+            reasoning: self.reasoning.unwrap_or(false),
+            source: if self.context > 0 { Source::Reported } else { Source::Assumed },
+        }
+    }
+}
+
+/// "yes" / "no" / "" as a yes-no-unknown, for the config files.
+pub fn tri(v: &str) -> Option<bool> {
+    match v {
+        "yes" => Some(true),
+        "no" => Some(false),
+        _ => None,
+    }
+}
+
+pub fn tri_word(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "",
     }
 }
 
@@ -152,6 +187,9 @@ pub fn parse_endpoint(text: &str) -> Option<Endpoint> {
             "model" => e.model = v,
             "key" => e.key = v,
             "context" => e.context = v.parse().unwrap_or(0),
+            "max_output" => e.max_output = v.parse().unwrap_or(0),
+            "tools" => e.tools = tri(&v),
+            "reasoning" => e.reasoning = tri(&v),
             _ => {}
         }
     }
@@ -176,8 +214,14 @@ pub fn set_endpoint(e: Option<&Endpoint>) -> Result<()> {
         fs::create_dir_all(dir)?;
     }
     let text = format!(
-        "# Where the AI runs. Written by tripppin settings.\nurl={}\nmodel={}\nkey={}\ncontext={}\n",
-        e.url, e.model, e.key, e.context
+        "# Where the AI runs. Written by tripppin settings.\nurl={}\nmodel={}\nkey={}\ncontext={}\nmax_output={}\ntools={}\nreasoning={}\n",
+        e.url,
+        e.model,
+        e.key,
+        e.context,
+        e.max_output,
+        tri_word(e.tools),
+        tri_word(e.reasoning)
     );
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -637,12 +681,50 @@ pub struct ServerInfo {
     pub loading: bool,
     /// The context size in tokens.
     pub context: usize,
+    /// Everything known about what the model can do (`context` is its `context`).
+    pub caps: Capabilities,
+    /// It is another server (a cloud key or the person's own), not the model on this computer.
+    pub remote: bool,
 }
 
-/// Another server (a cloud key) is assumed ready, with the chosen model's own context.
-pub fn remote_info(e: &Endpoint) -> ServerInfo {
-    ServerInfo { loading: false, context: e.tokens() }
+impl ServerInfo {
+    /// How much help the harness gives this model.
+    pub fn tier(&self) -> Harness {
+        self.caps.tier(self.remote)
+    }
+
+    fn local(loading: bool, caps: Capabilities) -> Self {
+        ServerInfo { loading, context: caps.context, caps, remote: false }
+    }
 }
+
+/// Another server (a cloud key) is assumed ready, with the chosen model's own abilities.
+pub fn remote_info(e: &Endpoint) -> ServerInfo {
+    let caps = e.caps();
+    ServerInfo { loading: false, context: caps.context, caps, remote: true }
+}
+
+/// The harness mode in use, as a word for the screen ("SMALL" or "LARGE"). For a cloud model
+/// it follows the saved endpoint; for the local one, what the server last said (Small until
+/// asked). Cheap enough to call from a view.
+pub fn tier_label() -> &'static str {
+    static CACHE: std::sync::Mutex<Option<(Instant, &'static str)>> = std::sync::Mutex::new(None);
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, label)) = *c
+        && at.elapsed() < Duration::from_millis(1500)
+    {
+        return label;
+    }
+    let label = match endpoint() {
+        Some(e) => e.caps().tier(true).label(),
+        None => Capabilities::assumed(LOCAL_CONTEXT.load(Ordering::Relaxed)).tier(false).label(),
+    };
+    *c = Some((Instant::now(), label));
+    label
+}
+
+/// The local server's context as last read from `/props`, 0 before the first read.
+static LOCAL_CONTEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Asks the local server how it is.
 pub fn server_info() -> ServerInfo {
@@ -657,23 +739,34 @@ pub fn server_info() -> ServerInfo {
         .http_status_as_error(false)
         .build()
         .call();
-    let Ok(mut resp) = resp else { return ServerInfo { loading: true, context: 8192 } };
+    let Ok(mut resp) = resp else { return ServerInfo::local(true, Capabilities::assumed(8192)) };
     if resp.status().as_u16() != 200 {
-        return ServerInfo { loading: true, context: 8192 };
+        return ServerInfo::local(true, Capabilities::assumed(8192));
     }
     let props: serde_json::Value =
         resp.body_mut().read_to_string().ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-    parse_props(&props)
+    let info = parse_props(&props);
+    LOCAL_CONTEXT.store(info.context, Ordering::Relaxed);
+    info
 }
 
+/// What llama.cpp's `/props` says: the context it was started with, and whether the model's
+/// chat template handles tools (`chat_template_caps`, or a template that mentions them).
 fn parse_props(props: &serde_json::Value) -> ServerInfo {
-    ServerInfo {
-        loading: props.get("is_sleeping").and_then(|v| v.as_bool()).unwrap_or(false),
-        context: props
-            .pointer("/default_generation_settings/n_ctx")
-            .and_then(|n| n.as_u64())
-            .map_or(8192, |n| n as usize),
-    }
+    let n_ctx = props.pointer("/default_generation_settings/n_ctx").and_then(|n| n.as_u64()).map(|n| n as usize);
+    let tools = props
+        .pointer("/chat_template_caps/supports_tools")
+        .and_then(|v| v.as_bool())
+        .or_else(|| props.get("chat_template").and_then(|t| t.as_str()).map(|t| t.contains("tools")))
+        .unwrap_or(false);
+    let caps = Capabilities {
+        context: n_ctx.unwrap_or(8192),
+        max_output: 0,
+        tools,
+        reasoning: false,
+        source: if n_ctx.is_some() { Source::Reported } else { Source::Assumed },
+    };
+    ServerInfo::local(props.get("is_sleeping").and_then(|v| v.as_bool()).unwrap_or(false), caps)
 }
 
 /// Token counts in a streamed chunk: llama.cpp's `timings` (with its own cache count) or the
@@ -783,26 +876,19 @@ fn log_tail(path: &str, n: usize) -> String {
     format!("from {path}: {}", lines[lines.len().saturating_sub(n)..].join(" / "))
 }
 
-/// The most tokens one reply may take; the agent keeps this much of the context free.
-/// The most one reply may run to, for a model with `context` tokens. A cloud model gets room
-/// for a whole widget or file in one tool call (and for any thinking it does first); a local
-/// one, whose replies are short and slow, gets less. Never more than a quarter of the context.
-pub fn reply_tokens_for(context: usize, remote: bool) -> usize {
-    let want = if remote { 16_384 } else { 4_096 };
-    want.min(context / 4).max(1_024)
-}
-
 /// Streams a reply to `messages`, telling `on_event` as the prompt is read and each piece of
 /// text arrives. With `tools`, the model may answer with tool calls instead, which come back in
-/// `Reply::calls`. Stops early when `cancel` is set.
+/// `Reply::calls`; `tool_choice` is "required" (every turn is a call) or "auto" (prose is
+/// allowed too). Stops early when `cancel` is set.
 pub fn stream(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
+    tool_choice: &str,
     max_tokens: usize,
     cancel: &AtomicBool,
     on_event: impl FnMut(Event),
 ) -> Result<Reply> {
-    let r = stream_inner(messages, tools, max_tokens, cancel, on_event);
+    let r = stream_inner(messages, tools, tool_choice, max_tokens, cancel, on_event);
     // Settings and Ask show whether the cloud in use last answered.
     if let Some(e) = endpoint() {
         match &r {
@@ -814,15 +900,17 @@ pub fn stream(
     r
 }
 
-fn stream_inner(
+/// The request for one turn. The model on this computer gets llama.cpp's extra knobs; any
+/// other server gets the plain OpenAI request (its extras can be refused), plus OpenRouter's
+/// `reasoning` setting for a model that thinks, so its thinking doesn't eat the reply's budget.
+fn request_body(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
+    tool_choice: &str,
     max_tokens: usize,
-    cancel: &AtomicBool,
-    mut on_event: impl FnMut(Event),
-) -> Result<Reply> {
+    remote: Option<&Endpoint>,
+) -> serde_json::Value {
     let msgs: Vec<_> = messages.iter().map(|m| &m.0).collect();
-    let remote = endpoint();
     let mut body = serde_json::json!({
         "model": "tripppin",
         "stream": true,
@@ -845,22 +933,40 @@ fn stream_inner(
     }
     if let Some(tools) = tools {
         body["tools"] = tools.clone();
-        // Every turn is a tool call (talking to the person is the `reply` tool): the server
-        // constrains decoding to the tools' schemas, so a turn can't be prose or broken JSON.
-        body["tool_choice"] = "required".into();
+        // "required": every turn is a tool call (talking to the person is the `reply` tool),
+        // the server constrains decoding to the tools' schemas, so a turn can't be prose or
+        // broken JSON. "auto" leaves a capable model free to answer in words.
+        body["tool_choice"] = tool_choice.into();
         body["parallel_tool_calls"] = false.into();
     }
-    let url = match &remote {
-        // Other servers get the plain OpenAI request; llama.cpp's extra knobs can be refused.
-        Some(e) => {
-            if let Some(map) = body.as_object_mut() {
-                for k in ["chat_template_kwargs", "top_k", "min_p", "return_progress", "cache_prompt"] {
-                    map.remove(k);
-                }
+    if let Some(e) = remote {
+        if let Some(map) = body.as_object_mut() {
+            for k in ["chat_template_kwargs", "top_k", "min_p", "return_progress", "cache_prompt"] {
+                map.remove(k);
             }
-            body["model"] = e.model.clone().into();
-            format!("{}/chat/completions", e.url)
         }
+        body["model"] = e.model.clone().into();
+        // OpenRouter: thinking tokens count against `max_tokens`, so a model that thinks gets
+        // little effort and its reasoning isn't sent back.
+        if e.caps().reasoning && crate::providers::for_url(&e.url).id == "openrouter" {
+            body["reasoning"] = serde_json::json!({ "effort": "low", "exclude": true });
+        }
+    }
+    body
+}
+
+fn stream_inner(
+    messages: &[Message],
+    tools: Option<&serde_json::Value>,
+    tool_choice: &str,
+    max_tokens: usize,
+    cancel: &AtomicBool,
+    mut on_event: impl FnMut(Event),
+) -> Result<Reply> {
+    let remote = endpoint();
+    let body = request_body(messages, tools, tool_choice, max_tokens, remote.as_ref());
+    let url = match &remote {
+        Some(e) => format!("{}/chat/completions", e.url),
         None => format!("http://127.0.0.1:{PORT}/v1/chat/completions"),
     };
     let send = || {
@@ -985,12 +1091,13 @@ fn server_error(status: u16, body: &str) -> anyhow::Error {
 /// Sends one question and prints the streamed answer (`trip ask`, for scripts and testing).
 pub fn ask(question: &str) -> Result<()> {
     let mut out = io::stdout().lock();
-    let reply = stream(&[Message::system(), Message::user(question)], None, 4096, &AtomicBool::new(false), |e| {
-        if let Event::Text(t) = e {
-            let _ = write!(out, "{t}");
-            let _ = out.flush();
-        }
-    })?;
+    let reply =
+        stream(&[Message::system(), Message::user(question)], None, "required", 4096, &AtomicBool::new(false), |e| {
+            if let Event::Text(t) = e {
+                let _ = write!(out, "{t}");
+                let _ = out.flush();
+            }
+        })?;
     writeln!(out)?;
     if let Some(note) = reply.stats() {
         if io::stderr().is_terminal() {
@@ -1067,7 +1174,12 @@ mod tests {
         let e = parse_endpoint("# x\nurl=https://api.example.com/v1/\nmodel=big\nkey=sk-1\n").unwrap();
         assert_eq!(
             e,
-            Endpoint { url: "https://api.example.com/v1".into(), model: "big".into(), key: "sk-1".into(), context: 0 }
+            Endpoint {
+                url: "https://api.example.com/v1".into(),
+                model: "big".into(),
+                key: "sk-1".into(),
+                ..Default::default()
+            }
         );
         assert!(parse_endpoint("model=big").is_none());
     }
@@ -1169,8 +1281,10 @@ mod tests {
         assert_eq!(read_progress(&chunk), Some((3000, 2000, 2500)));
         assert_eq!(read_progress(&serde_json::json!({"choices":[]})), None);
         let props = serde_json::json!({"default_generation_settings":{"n_ctx":32768},"is_sleeping":true});
-        assert_eq!(parse_props(&props), ServerInfo { loading: true, context: 32768 });
-        assert_eq!(parse_props(&serde_json::json!({})), ServerInfo { loading: false, context: 8192 });
+        let i = parse_props(&props);
+        assert_eq!((i.loading, i.context), (true, 32768));
+        let i = parse_props(&serde_json::json!({}));
+        assert_eq!((i.loading, i.context, i.caps.source), (false, 8192, Source::Assumed));
     }
 
     #[test]
@@ -1197,11 +1311,63 @@ mod tests {
     }
 
     #[test]
-    fn replies_get_room_for_a_whole_widget_on_cloud_models() {
-        assert_eq!(reply_tokens_for(200_000, true), 16_384);
-        assert_eq!(reply_tokens_for(32_768, false), 4_096);
-        // Never more than a quarter of a small context, never less than 1024.
-        assert_eq!(reply_tokens_for(16_384, true), 4_096);
-        assert_eq!(reply_tokens_for(2_048, false), 1_024);
+    fn an_endpoint_remembers_what_its_provider_said() {
+        let e = parse_endpoint(
+            "url=https://openrouter.ai/api/v1\nmodel=a/b\ncontext=200000\nmax_output=16384\ntools=yes\nreasoning=no\n",
+        )
+        .unwrap();
+        let c = e.caps();
+        assert_eq!(
+            (c.context, c.max_output, c.tools, c.reasoning, c.source),
+            (200_000, 16_384, true, false, Source::Reported)
+        );
+        assert_eq!(c.reply_tokens(), 16_384);
+        assert_eq!(remote_info(&e).tier(), Harness::Large);
+        // Nothing said: the provider's usual context, marked as a guess.
+        let plain = parse_endpoint("url=https://openrouter.ai/api/v1\nmodel=a/b\n").unwrap();
+        assert_eq!(plain.caps().source, Source::Assumed);
+        assert_eq!(remote_info(&plain).tier(), Harness::Small);
+    }
+
+    #[test]
+    fn local_capabilities_come_from_props() {
+        let props = serde_json::json!({
+            "default_generation_settings": {"n_ctx": 65536},
+            "chat_template_caps": {"supports_tools": true}
+        });
+        let i = parse_props(&props);
+        assert_eq!((i.caps.context, i.caps.tools, i.caps.source), (65_536, true, Source::Reported));
+        assert_eq!(i.tier(), Harness::Large);
+        let from_template = parse_props(&serde_json::json!({"chat_template": "{% if tools %}..."}));
+        assert!(from_template.caps.tools && from_template.caps.source == Source::Assumed);
+        assert_eq!(
+            parse_props(&serde_json::json!({"default_generation_settings":{"n_ctx":16384}})).tier(),
+            Harness::Small
+        );
+    }
+
+    #[test]
+    fn requests_follow_the_tier_and_the_providers_reasoning() {
+        let msgs = vec![Message::user("hi")];
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "reply"}}]);
+        let router = Endpoint {
+            url: "https://openrouter.ai/api/v1".into(),
+            model: "a/b".into(),
+            context: 200_000,
+            reasoning: Some(true),
+            ..Default::default()
+        };
+        let b = request_body(&msgs, Some(&tools), "auto", 16_384, Some(&router));
+        assert_eq!(b["tool_choice"], "auto");
+        assert_eq!(b["max_tokens"], 16_384);
+        assert_eq!(b["reasoning"], serde_json::json!({"effort": "low", "exclude": true}));
+        assert!(b.get("chat_template_kwargs").is_none() && b.get("cache_prompt").is_none());
+        let b = request_body(&msgs, Some(&tools), "required", 4_096, Some(&router));
+        assert_eq!(b["tool_choice"], "required");
+        // Another provider is not sent OpenRouter's setting, and nor is a model that doesn't think.
+        let other = Endpoint { url: "https://api.openai.com/v1".into(), reasoning: Some(true), ..router.clone() };
+        assert!(request_body(&msgs, None, "auto", 1, Some(&other)).get("reasoning").is_none());
+        let quiet = Endpoint { reasoning: Some(false), ..router };
+        assert!(request_body(&msgs, None, "auto", 1, Some(&quiet)).get("reasoning").is_none());
     }
 }
