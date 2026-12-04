@@ -1,0 +1,241 @@
+//! What the window controls, the drop indicator, the shelf and the tray look like (Industrial
+//! v2: sharp, hairline, mono labels, signal orange).
+
+use super::wm::{Act, Ev, Win, Wm, short_name};
+use crate::kit::{self, El, Icon};
+use crate::theme::{LABEL_BOLD, Palette};
+use iced::widget::{Space, button, column, container, image, mouse_area, pin, row, svg, text};
+use iced::{Alignment, Background, Border, Color, Length, Padding};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+pub const CTL_W: u32 = 244;
+pub const CTL_H: u32 = 30;
+const CELL: f32 = 30.0;
+/// The shelf and tray keys: square, like the dock's.
+pub const KEY: u32 = 72;
+pub const SHELF_W: u32 = KEY + 12;
+pub const SHELF_HEAD: u32 = 56;
+
+fn fill(c: Color) -> container::Style {
+    container::Style { background: Some(Background::Color(c)), ..Default::default() }
+}
+
+fn hair(c: Color) -> Border {
+    Border { color: c, width: 1.0, radius: 0.0.into() }
+}
+
+fn glyphs() -> &'static [svg::Handle; 2] {
+    static H: OnceLock<[svg::Handle; 2]> = OnceLock::new();
+    H.get_or_init(|| {
+        let make = |d: &str| {
+            svg::Handle::from_memory(
+                format!(
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"#fff\" \
+                     stroke-width=\"2\" stroke-linecap=\"square\"><path d=\"{d}\"/></svg>"
+                )
+                .into_bytes(),
+            )
+        };
+        // Corner brackets pulling outward (focus), and two columns of dots (the grip).
+        [
+            make("M4 9V4H9M20 9V4H15M4 15V20H9M20 15V20H15"),
+            make("M8 5h1M8 9h1M8 13h1M8 17h1M8 21h1M8 1h1M15 5h1M15 9h1M15 13h1M15 17h1M15 21h1M15 1h1"),
+        ]
+    })
+}
+
+fn glyph<'a>(i: usize, size: f32, c: Color) -> El<'a, Ev> {
+    svg(glyphs()[i].clone()).width(size).height(size).style(move |_, _| svg::Style { color: Some(c) }).into()
+}
+
+/// The strip that slides down from a window's top edge. `w` is the window it acts on.
+pub fn ctl_view<'a>(wm: &'a Wm, w: &'a Win, p: &'static Palette) -> El<'a, Ev> {
+    let key = |act: Act, art: El<'a, Ev>, danger: bool| -> El<'a, Ev> {
+        let b = button(container(art).center(Length::Fill))
+            .width(CELL)
+            .height(Length::Fill)
+            .padding(0)
+            .style(move |_, st| {
+                let hot = matches!(st, button::Status::Hovered | button::Status::Pressed);
+                button::Style {
+                    background: hot.then_some(Background::Color(if danger { p.signal } else { p.raised })),
+                    text_color: p.text,
+                    ..Default::default()
+                }
+            })
+            .on_press(Ev::Press(act));
+        mouse_area(b).on_enter(Ev::Hover(Some(act))).on_exit(Ev::Hover(None)).into()
+    };
+    let ink = |act: Act, danger: bool| if wm.hover == Some(act) && danger { p.on_signal } else { p.text };
+    let max_icon = if w.fullscreen == 1 { Icon::Restore } else { Icon::Maximise };
+    let label = wm.hover.map_or_else(|| short_name(&w.class), |a| a.name().to_string());
+    let grip = mouse_area(
+        container(glyph(1, 16.0, if wm.hover == Some(Act::Grip) { p.signal } else { p.muted }))
+            .width(CELL - 2.0)
+            .height(Length::Fill)
+            .center(Length::Shrink),
+    )
+    .on_press(Ev::Press(Act::Grip))
+    .on_enter(Ev::Hover(Some(Act::Grip)))
+    .on_exit(Ev::Hover(None))
+    .interaction(iced::mouse::Interaction::Grab);
+    let strip = row![
+        grip,
+        kit::vrule(p.line),
+        container(kit::mono(label, 10.0, if wm.hover.is_some() { p.signal } else { p.muted }))
+            .width(Length::Fill)
+            .padding(Padding::from([0.0, 10.0]))
+            .center_y(Length::Fill),
+        kit::vrule(p.line),
+        key(Act::Minimise, kit::icon(Icon::Minimise, 14.0, ink(Act::Minimise, false)), false),
+        key(Act::Focus, glyph(0, 14.0, ink(Act::Focus, false)), false),
+        key(Act::Maximise, kit::icon(max_icon, 14.0, ink(Act::Maximise, false)), false),
+        key(Act::Close, kit::icon(Icon::Close, 14.0, ink(Act::Close, true)), true),
+    ]
+    .height(Length::Fill);
+    let body = mouse_area(container(strip).width(CTL_W as f32).height(CTL_H as f32).style(move |_| container::Style {
+        background: Some(Background::Color(p.inset)),
+        border: hair(p.line_strong),
+        ..Default::default()
+    }))
+    .on_double_click(Ev::Double);
+    // It slides in from behind the window's top edge: the surface clips what is still above it.
+    let t = wm.reveal.value.clamp(0.0, 1.0);
+    pin(body).y(-(1.0 - t) * CTL_H as f32).width(Length::Fill).height(Length::Fill).into()
+}
+
+/// The translucent orange square over the tile a drag would swap with.
+pub fn drop_view<'a>(wm: &'a Wm, p: &'static Palette) -> El<'a, Ev> {
+    let Some(d) = &wm.drag else { return Space::new().into() };
+    let Some(t) = d.target.as_deref().and_then(|a| wm.win(a)) else { return Space::new().into() };
+    let (x, y) = ((t.at.0 - wm.f.mon.x) as f32, (t.at.1 - wm.f.mon.y) as f32);
+    let src = wm.win(&d.src).map(|w| short_name(&w.class)).unwrap_or_default();
+    let (sig, fillc) = (p.signal, Color { a: 0.22, ..p.signal });
+    let tile = container(
+        container(kit::mono(format!("SWAP {src} WITH {}", short_name(&t.class)), 11.0, p.on_signal))
+            .padding(Padding::from([5.0, 10.0]))
+            .style(move |_| fill(sig)),
+    )
+    .width(t.size.0 as f32)
+    .height(t.size.1 as f32)
+    .center(Length::Shrink)
+    .style(move |_| container::Style {
+        background: Some(Background::Color(fillc)),
+        border: Border { color: sig, width: 2.0, radius: 0.0.into() },
+        ..Default::default()
+    });
+    pin(tile).x(x).y(y).width(Length::Fill).height(Length::Fill).into()
+}
+
+fn art<'a>(class: &str, name: &str, icons: &HashMap<String, Option<PathBuf>>, p: &'static Palette) -> El<'a, Ev> {
+    let size = 32.0;
+    let found = icons.get(&class.to_lowercase()).and_then(Option::as_ref);
+    match found {
+        Some(path) if path.extension().is_some_and(|e| e == "svg") => {
+            svg(svg::Handle::from_path(path)).width(size).height(size).into()
+        }
+        Some(path) => image(image::Handle::from_path(path)).width(size).height(size).into(),
+        None => {
+            let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
+            container(text(initial).font(LABEL_BOLD).size(13).color(p.muted))
+                .width(size)
+                .height(size)
+                .center(Length::Shrink)
+                .style(move |_| container::Style { border: hair(p.line_strong), ..Default::default() })
+                .into()
+        }
+    }
+}
+
+/// A square key for a window: its icon and short name, F-key style like the dock.
+pub fn win_key<'a>(
+    w: &'a Win,
+    n: usize,
+    icons: &HashMap<String, Option<PathBuf>>,
+    p: &'static Palette,
+    on: Ev,
+) -> El<'a, Ev> {
+    let name = short_name(&w.class);
+    let body = iced::widget::stack![
+        container(
+            column![art(&w.class, &w.class, icons, p), kit::mono(&name, 9.0, p.muted)]
+                .spacing(4)
+                .align_x(Alignment::Center)
+        )
+        .center(Length::Fill),
+        container(kit::mono(format!("{n}"), 9.0, p.dim)).padding(5),
+    ];
+    button(body)
+        .width(KEY as f32)
+        .height(KEY as f32)
+        .padding(0)
+        .style(move |_, st| button::Style {
+            background: Some(Background::Color(if matches!(st, button::Status::Hovered | button::Status::Pressed) {
+                p.raised
+            } else {
+                p.panel
+            })),
+            text_color: p.text,
+            border: hair(p.line_strong),
+            ..Default::default()
+        })
+        .on_press(on)
+        .into()
+}
+
+/// The shelf: a header that leaves focus mode, then the windows that are out of the way.
+pub fn shelf_view<'a>(wm: &'a Wm, icons: &HashMap<String, Option<PathBuf>>, p: &'static Palette) -> El<'a, Ev> {
+    let head = button(
+        container(
+            column![glyph(0, 16.0, p.signal), kit::mono("LEAVE", 9.0, p.signal)].spacing(4).align_x(Alignment::Center),
+        )
+        .center(Length::Fill),
+    )
+    .width(KEY as f32)
+    .height(SHELF_HEAD as f32)
+    .padding(0)
+    .style(move |_, st| button::Style {
+        background: Some(Background::Color(if matches!(st, button::Status::Hovered) { p.raised } else { p.inset })),
+        text_color: p.text,
+        border: hair(p.signal),
+        ..Default::default()
+    })
+    .on_press(Ev::FocusToggle);
+    let mut col = column![head].spacing(6).align_x(Alignment::Center);
+    for (i, w) in wm.shelf().into_iter().enumerate() {
+        col = col.push(win_key(w, i + 1, icons, p, Ev::ShelfSwap(w.addr.clone())));
+    }
+    container(col)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(Padding { top: 6.0, left: 6.0, right: 6.0, bottom: 6.0 })
+        .style(move |_| container::Style {
+            background: Some(Background::Color(p.inset)),
+            border: hair(p.line_strong),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Minimised windows, a key each; pressing one brings it back.
+pub fn tray_view<'a>(wm: &'a Wm, icons: &HashMap<String, Option<PathBuf>>, p: &'static Palette) -> El<'a, Ev> {
+    let mut r =
+        row![container(kit::mono("MIN", 9.0, p.dim)).center_y(Length::Fill)].spacing(6).align_y(Alignment::Center);
+    for (i, w) in wm.minimised().into_iter().enumerate() {
+        r = r.push(win_key(w, i + 1, icons, p, Ev::Restore(w.addr.clone())));
+    }
+    container(r)
+        .padding(6)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(p.inset)),
+            border: hair(p.line_strong),
+            ..Default::default()
+        })
+        .into()
+}
+
+pub fn tray_size(n: usize) -> (u32, u32) {
+    (30 + n as u32 * (KEY + 6) + 12, KEY + 12)
+}

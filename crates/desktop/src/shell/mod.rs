@@ -16,6 +16,8 @@ mod overview;
 mod status;
 #[cfg(target_os = "linux")]
 mod ui;
+mod wm;
+mod wmui;
 
 use trip::timex::{Local, WEEKDAYS};
 
@@ -34,7 +36,12 @@ pub fn run() -> anyhow::Result<()> {
 }
 
 /// What `tripppin-desktop shell` was asked: the shell itself, or one of its overlays.
-pub fn run_with(overview: bool, layouts: bool, apps: bool) -> anyhow::Result<()> {
+pub fn run_with(overview: bool, layouts: bool, apps: bool, focus: bool) -> anyhow::Result<()> {
+    if focus {
+        // The running shell toggles focus mode; with none running there is nothing to do.
+        overview::signal("tripppin-shell", "focus");
+        return Ok(());
+    }
     if apps {
         if overlay::toggle_running_apps() {
             return Ok(());

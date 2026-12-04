@@ -5,6 +5,8 @@
 use super::dictate::{self, Dictation};
 use super::launcher::{self, Launcher};
 use super::notify::{self, Note};
+use super::wm::{self, Ev as WmEv};
+use super::wmui;
 use super::{desk, dock, hypr, overview, short_date, status};
 use crate::kit::{self, El};
 use crate::spring::Spring;
@@ -98,6 +100,14 @@ enum Kind {
     Launcher,
     /// The menu a right-click on a dock key opens.
     DockMenu,
+    /// The strip of controls on the focused window.
+    Ctl,
+    /// The orange square a drag shows over the tile it would swap with.
+    Drop,
+    /// Focus mode's shelf.
+    Shelf,
+    /// Minimised windows.
+    Tray,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -154,6 +164,13 @@ struct Shell {
     apps: Option<(Id, Launcher)>,
     /// The dock key whose menu is open.
     dock_menu: Option<usize>,
+    /// Window controls, drag, focus mode and the tile limit.
+    wm: wm::Wm,
+    /// The controls' surface and where it sits (monitor pixels).
+    ctl: Option<(Id, (i32, i32))>,
+    drop_id: Option<Id>,
+    shelf_id: Option<Id>,
+    tray: Option<(Id, usize)>,
 }
 
 impl Shell {
@@ -196,6 +213,11 @@ impl Shell {
             ov: None,
             apps: None,
             dock_menu: None,
+            wm: wm::Wm::new(),
+            ctl: None,
+            drop_id: None,
+            shelf_id: None,
+            tray: None,
         };
         s.rebuild_keys();
         let dock = Task::done(Msg::NewLayerShell {
@@ -224,8 +246,9 @@ impl Shell {
         })
         .chain(desk::Desk::start().map(Msg::Desk));
         let snapshot = Task::perform(async { hypr::snapshot() }, Msg::Hypr);
+        let windows = Task::perform(async { wm::fetch() }, |f| Msg::Wm(WmEv::Fetched(f.map(Box::new))));
         let st = Task::perform(async { status::read(&status::Status::default(), true) }, Msg::Status);
-        (s, Task::batch([dock, widgets, snapshot, st]))
+        (s, Task::batch([dock, widgets, snapshot, windows, st]))
     }
 
     fn p(&self) -> &'static Palette {
@@ -409,6 +432,7 @@ enum Msg {
     /// A right-click on a dock key.
     DockMenu(usize),
     DockAct(DockAct),
+    Wm(WmEv),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -420,6 +444,7 @@ enum DockAct {
 /// The overview's messages are handled here; everything else is `update_main`.
 fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
     match m {
+        Msg::Wm(ev) => return wm_update(s, ev),
         Msg::OvToggle => return ov_toggle(s),
         Msg::AppsToggle => return apps_toggle(s),
         Msg::Apps(ev) => {
@@ -622,7 +647,8 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
                 sp.tick(now);
             }
             s.dict.spring.tick(now);
-            return dict_sync(s);
+            s.wm.reveal.tick(now);
+            return Task::batch([dict_sync(s), wm_sync(s)]);
         }
         Msg::Hypr(snap) => {
             if let Some(snap) = snap {
@@ -689,6 +715,10 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
                 return apps_toggle(s);
             }
             let Some(k) = s.keys.get(i) else { return Task::none() };
+            if let Some(w) = s.wm.minimised().into_iter().find(|w| w.class.eq_ignore_ascii_case(&k.class)) {
+                let a = w.addr.clone();
+                return wm_update(s, WmEv::Restore(a));
+            }
             let (class, exec, running) = (k.class.clone(), k.exec.clone(), k.running);
             // A little press: shrink, then spring back.
             s.scales[i].value = 0.82;
@@ -854,10 +884,13 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
         Subscription::run(hypr_events),
         window::close_events().map(Msg::WindowClosed),
         Subscription::run(desk::arrange_events).map(Msg::Desk),
+        Subscription::run(wm_events),
         s.desk.subscription().map(Msg::Desk),
         Subscription::run(|| {
-            iced::futures::StreamExt::map(overview::requests("tripppin-shell"), |line| {
-                if line == "apps" { Msg::AppsToggle } else { Msg::OvToggle }
+            iced::futures::StreamExt::map(overview::requests("tripppin-shell"), |line| match line.as_str() {
+                "apps" => Msg::AppsToggle,
+                "focus" => Msg::Wm(WmEv::FocusToggle),
+                _ => Msg::OvToggle,
             })
         }),
     ];
@@ -876,10 +909,34 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
     if let Some((_, l)) = &s.apps {
         subs.push(launcher::subscription(l, true).map(Msg::Apps));
     }
-    if s.scales.iter().any(Spring::moving) || s.dict.spring.moving() {
+    if s.scales.iter().any(Spring::moving) || s.dict.spring.moving() || s.wm.reveal.moving() {
         subs.push(window::frames().map(Msg::Frame));
     }
     subs.push(Subscription::run(dictate_events));
+    if s.wm.polling() {
+        let every = std::time::Duration::from_millis(if s.wm.drag.is_some() { 33 } else { 100 });
+        subs.push(iced::time::every(every).map(|_| Msg::Wm(WmEv::Poll)));
+    }
+    if s.wm.drag.is_some() {
+        subs.push(event::listen_with(|e, _, _| match e {
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+                Some(Msg::Wm(WmEv::DragEnd))
+            }
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) => Some(Msg::Wm(WmEv::Cancel)),
+            _ => None,
+        }));
+    } else if s.wm.shelf_visible() {
+        subs.push(event::listen_with(|e, _, _| match e {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) => Some(Msg::Wm(WmEv::FocusToggle)),
+            _ => None,
+        }));
+    }
     if s.dict.active() {
         subs.push(iced::time::every(std::time::Duration::from_millis(100)).map(Msg::DictTick));
     }
@@ -951,6 +1008,304 @@ fn hypr_events() -> impl iced::futures::Stream<Item = Msg> {
     })
 }
 
+// ---- window management ----------------------------------------------------------------------
+
+/// Hyprland's raw events, as a stream, for the window controls, focus mode and tile limit.
+fn wm_events() -> impl iced::futures::Stream<Item = Msg> {
+    iced::stream::channel(32, async |mut out: iced::futures::channel::mpsc::Sender<Msg>| {
+        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<String>();
+        std::thread::spawn(move || {
+            hypr::listen_lines(|l| !wm::interesting(l) || tx.unbounded_send(l.to_string()).is_ok());
+        });
+        while let Some(l) = rx.next().await {
+            if out.send(Msg::Wm(WmEv::Line(l))).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// Runs Hyprland commands off the UI thread.
+fn wm_run(cmds: Vec<String>) -> Task<Msg> {
+    Task::perform(async move { wm::dispatch_all(&cmds) }, |()| Msg::Wm(WmEv::Noop))
+}
+
+fn wm_fetch(s: &mut Shell) -> Task<Msg> {
+    if s.wm.fetch_busy {
+        s.wm.fetch_again = true;
+        return Task::none();
+    }
+    s.wm.fetch_busy = true;
+    Task::perform(async { wm::fetch() }, |f| Msg::Wm(WmEv::Fetched(f.map(Box::new))))
+}
+
+fn ensure_icon(s: &mut Shell, class: &str) {
+    s.icons.entry(class.to_lowercase()).or_insert_with(|| {
+        let name = dock::icon_name(class, "").unwrap_or_else(|| class.to_lowercase());
+        dock::find_icon(&name)
+    });
+}
+
+fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
+    let now = Instant::now();
+    match ev {
+        WmEv::Line(l) => {
+            let name = l.split(">>").next().unwrap_or_default();
+            let mut tasks = Vec::new();
+            match name {
+                "openwindow" => {
+                    let a = wm::event_args(&l, 4);
+                    if let [address, ws, ..] = a.as_slice() {
+                        let address = wm::addr(address);
+                        // On a desktop in focus mode a new window takes the focus; anywhere
+                        // else the tile limit decides where it opens.
+                        let in_focus = s.wm.focus.as_ref().is_some_and(|f| ws.parse::<i64>().ok() == Some(f.ws));
+                        if in_focus {
+                            if let Some(f) = &mut s.wm.focus
+                                && let Some(old) = f.adopt(&address)
+                            {
+                                tasks.push(wm_run(f.adopt_cmds(&old)));
+                            }
+                        } else {
+                            tasks.push(Task::perform(async move { wm::enforce_limit(&address) }, |r| {
+                                Msg::Wm(WmEv::Full(r))
+                            }));
+                        }
+                    }
+                }
+                "closewindow" => {
+                    let address = wm::addr(&wm::event_args(&l, 1).concat());
+                    s.wm.from_ws.remove(&address);
+                    if let Some(f) = &mut s.wm.focus {
+                        match f.closed(&address) {
+                            wm::Closed::Nothing => {}
+                            wm::Closed::Promote(_) => tasks.push(wm_run(f.promote_cmds())),
+                            wm::Closed::Leave => s.wm.focus = None,
+                        }
+                    }
+                }
+                _ => {}
+            }
+            tasks.push(wm_fetch(s));
+            Task::batch(tasks)
+        }
+        WmEv::Fetched(f) => {
+            s.wm.fetch_busy = false;
+            if let Some(f) = f {
+                s.wm.apply(*f, now);
+                let classes: Vec<String> =
+                    s.wm.shelf().iter().chain(s.wm.minimised().iter()).map(|w| w.class.clone()).collect();
+                for c in classes {
+                    ensure_icon(s, &c);
+                }
+            }
+            let again = std::mem::take(&mut s.wm.fetch_again);
+            Task::batch([wm_sync(s), if again { wm_fetch(s) } else { Task::none() }])
+        }
+        WmEv::Poll => {
+            if s.wm.poll_busy {
+                return Task::none();
+            }
+            s.wm.poll_busy = true;
+            Task::perform(async { wm::poll() }, |p| Msg::Wm(WmEv::Pointer(p)))
+        }
+        WmEv::Pointer(p) => {
+            s.wm.poll_busy = false;
+            if let Some((c, geo)) = p {
+                s.wm.pointer(c, geo, now);
+            }
+            wm_sync(s)
+        }
+        WmEv::Hover(h) => {
+            s.wm.hover = h;
+            Task::none()
+        }
+        WmEv::Press(act) => {
+            let Some(w) = s.wm.cand_win().cloned() else { return Task::none() };
+            let focus = format!("focuswindow address:{}", w.addr);
+            match act {
+                wm::Act::Minimise => {
+                    s.wm.from_ws.insert(w.addr.clone(), w.ws);
+                    wm_run(vec![format!("movetoworkspacesilent {},address:{}", wm::MINIMISED, w.addr)])
+                }
+                wm::Act::Focus => wm_update(s, WmEv::FocusToggle),
+                wm::Act::Maximise => wm_run(vec![focus, wm::maximise_cmd(&w)]),
+                wm::Act::Close => wm_run(vec![format!("closewindow address:{}", w.addr)]),
+                wm::Act::Grip => {
+                    s.wm.drag = Some(wm::Drag { src: w.addr, target: None });
+                    let id = Id::unique();
+                    s.drop_id = Some(id);
+                    s.surfaces.insert(id, Kind::Drop);
+                    Task::done(Msg::NewLayerShell {
+                        settings: NewLayerShellSettings {
+                            size: Some((0, 0)),
+                            layer: Layer::Overlay,
+                            anchor: Anchor::all(),
+                            exclusive_zone: Some(-1),
+                            keyboard_interactivity: KeyboardInteractivity::None,
+                            namespace: Some("tripppin-drop".into()),
+                            ..Default::default()
+                        },
+                        id,
+                    })
+                }
+            }
+        }
+        WmEv::Double => match s.wm.cand_win().cloned() {
+            Some(w) => wm_run(vec![format!("focuswindow address:{}", w.addr), wm::maximise_cmd(&w)]),
+            None => Task::none(),
+        },
+        WmEv::DragEnd | WmEv::Cancel => {
+            let Some(d) = s.wm.drag.take() else { return Task::none() };
+            let close = s.drop_id.take().map_or_else(Task::none, window::close);
+            match d.target.filter(|_| matches!(ev, WmEv::DragEnd)) {
+                Some(t) => Task::batch([
+                    close,
+                    wm_run(vec![format!("focuswindow address:{}", d.src), format!("swapwindow address:{t}")]),
+                ]),
+                None => close,
+            }
+        }
+        WmEv::FocusToggle => {
+            if let Some(f) = s.wm.focus.take() {
+                return Task::batch([wm_run(f.leave_cmds()), wm_sync(s)]);
+            }
+            let Some(a) = s.wm.active_win().cloned() else { return Task::none() };
+            if a.ws <= 0 || s.wm.f.wins.iter().filter(|w| w.ws == a.ws).count() < 2 {
+                return Task::none();
+            }
+            let f = wm::Focus::enter(a.ws, &a.addr, &s.wm.f.wins);
+            let cmds = f.enter_cmds();
+            s.wm.focus = Some(f);
+            Task::batch([wm_run(cmds), wm_sync(s)])
+        }
+        WmEv::ShelfSwap(to) => {
+            let Some(f) = &mut s.wm.focus else { return Task::none() };
+            match f.swap_to(&to) {
+                Some(old) => wm_run(f.swap_cmds(&old)),
+                None => Task::none(),
+            }
+        }
+        WmEv::Restore(a) => {
+            let home = s.wm.home_of(&a);
+            wm_run(vec![format!("movetoworkspace {home},address:{a}"), format!("focuswindow address:{a}")])
+        }
+        WmEv::Full(Some((from, to))) => {
+            notify::append(&Note {
+                t: s.unix,
+                src: "SYSTEM · DESKTOPS".into(),
+                body: wm::full_message(from, to),
+                action: None,
+                cmd: None,
+                tone: Some("signal".into()),
+            });
+            Task::none()
+        }
+        WmEv::Full(None) | WmEv::Noop => Task::none(),
+    }
+}
+
+/// Opens, moves and closes the window management surfaces to match the state.
+fn wm_sync(s: &mut Shell) -> Task<Msg> {
+    let mut tasks = Vec::new();
+    let new = |settings, id| Task::done(Msg::NewLayerShell { settings, id });
+
+    // The controls on the focused window.
+    let want =
+        s.wm.cand_win()
+            .filter(|_| s.wm.want || s.wm.reveal.value > 0.01 || s.wm.drag.is_some())
+            .map(|w| s.wm.ctl_origin(w, wmui::CTL_W as i32));
+    match (s.ctl, want) {
+        (None, Some(o)) => {
+            let id = Id::unique();
+            s.surfaces.insert(id, Kind::Ctl);
+            s.ctl = Some((id, o));
+            tasks.push(new(
+                NewLayerShellSettings {
+                    size: Some((wmui::CTL_W, wmui::CTL_H)),
+                    layer: Layer::Overlay,
+                    anchor: Anchor::Top | Anchor::Left,
+                    exclusive_zone: Some(-1),
+                    margin: Some((o.1.max(0), 0, 0, o.0.max(0))),
+                    keyboard_interactivity: KeyboardInteractivity::None,
+                    namespace: Some("tripppin-window-controls".into()),
+                    ..Default::default()
+                },
+                id,
+            ));
+        }
+        (Some((id, _)), None) => {
+            s.ctl = None;
+            tasks.push(window::close(id));
+        }
+        (Some((id, at)), Some(o)) if at != o => {
+            s.ctl = Some((id, o));
+            tasks.push(Task::done(Msg::MarginChange { id, margin: (o.1.max(0), 0, 0, o.0.max(0)) }));
+        }
+        _ => {}
+    }
+
+    // The shelf, while focus mode is on for the desktop in view.
+    match (s.shelf_id, s.wm.shelf_visible()) {
+        (None, true) => {
+            let id = Id::unique();
+            s.surfaces.insert(id, Kind::Shelf);
+            s.shelf_id = Some(id);
+            tasks.push(new(
+                NewLayerShellSettings {
+                    size: Some((wmui::SHELF_W, 0)),
+                    layer: Layer::Top,
+                    anchor: Anchor::Top | Anchor::Bottom | Anchor::Right,
+                    exclusive_zone: Some(wmui::SHELF_W as i32),
+                    margin: Some((4, 4, 4, 0)),
+                    keyboard_interactivity: KeyboardInteractivity::OnDemand,
+                    namespace: Some("tripppin-shelf".into()),
+                    ..Default::default()
+                },
+                id,
+            ));
+        }
+        (Some(id), false) => {
+            s.shelf_id = None;
+            tasks.push(window::close(id));
+        }
+        _ => {}
+    }
+
+    // Minimised windows, bottom left.
+    let n = s.wm.minimised().len();
+    match (s.tray, n) {
+        (None, 1..) => {
+            let id = Id::unique();
+            s.surfaces.insert(id, Kind::Tray);
+            s.tray = Some((id, n));
+            tasks.push(new(
+                NewLayerShellSettings {
+                    size: Some(wmui::tray_size(n)),
+                    layer: Layer::Top,
+                    anchor: Anchor::Bottom | Anchor::Left,
+                    exclusive_zone: Some(-1),
+                    margin: Some((0, 0, 4, 8)),
+                    keyboard_interactivity: KeyboardInteractivity::None,
+                    namespace: Some("tripppin-tray".into()),
+                    ..Default::default()
+                },
+                id,
+            ));
+        }
+        (Some((id, _)), 0) => {
+            s.tray = None;
+            tasks.push(window::close(id));
+        }
+        (Some((id, was)), n) if was != n => {
+            s.tray = Some((id, n));
+            tasks.push(Task::done(Msg::SizeChange { id, size: wmui::tray_size(n) }));
+        }
+        _ => {}
+    }
+    Task::batch(tasks)
+}
+
 // ---- views ------------------------------------------------------------------------------
 
 fn view(s: &Shell, id: Id) -> El<'_, Msg> {
@@ -975,6 +1330,13 @@ fn view(s: &Shell, id: Id) -> El<'_, Msg> {
             None => Space::new().into(),
         },
         Some(Kind::DockMenu) => dock_menu(s),
+        Some(Kind::Ctl) => match s.wm.cand_win() {
+            Some(w) => wmui::ctl_view(&s.wm, w, s.p()).map(Msg::Wm),
+            None => Space::new().into(),
+        },
+        Some(Kind::Drop) => wmui::drop_view(&s.wm, s.p()).map(Msg::Wm),
+        Some(Kind::Shelf) => wmui::shelf_view(&s.wm, &s.icons, s.p()).map(Msg::Wm),
+        Some(Kind::Tray) => wmui::tray_view(&s.wm, &s.icons, s.p()).map(Msg::Wm),
     }
 }
 
@@ -1025,15 +1387,10 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     let p = s.p();
     let t = |x: String| kit::mono(x, 11.5, p.text);
 
-    let menu = flat(
-        row![svg(logo_svg(p)).width(14).height(17), text("TRIPPPIN").font(LABEL_BOLD).size(11.5).color(p.text)]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .padding(Padding::from([0.0, 16.0])),
-        p,
-        Some(Msg::OpenMenu),
-    )
-    .height(Length::Fill);
+    // Just the mark, centred in a square cell.
+    let menu = flat(container(svg(logo_svg(p)).width(16).height(19)).center(Length::Fill), p, Some(Msg::OpenMenu))
+        .width(BAR_H as f32 - 1.0)
+        .height(Length::Fill);
 
     let top = s.snap.workspaces.iter().copied().max().unwrap_or(1).max(s.snap.workspace).max(3);
     let squares = (1..=top).fold(row![].spacing(4).align_y(Alignment::Center), |r, n| {
