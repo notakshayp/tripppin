@@ -990,7 +990,7 @@ impl Files {
         self.edit = Mode_::Path { text, comps, hi: None, err: false };
         Task::batch([
             iced::widget::operation::focus(iced::widget::Id::new("files-path")),
-            iced::widget::operation::move_cursor_to_end(iced::widget::Id::new("files-path")),
+            iced::widget::operation::select_all(iced::widget::Id::new("files-path")),
         ])
     }
 
