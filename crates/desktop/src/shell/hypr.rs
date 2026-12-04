@@ -25,7 +25,7 @@ pub struct Snapshot {
     pub clients: Vec<Client>,
 }
 
-fn socket(name: &str) -> Option<PathBuf> {
+pub(super) fn socket(name: &str) -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_RUNTIME_DIR")?;
     let sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
     Some(PathBuf::from(dir).join("hypr").join(sig).join(name))

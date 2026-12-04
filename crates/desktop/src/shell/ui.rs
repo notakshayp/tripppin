@@ -4,7 +4,7 @@
 
 use super::dictate::{self, Dictation};
 use super::notify::{self, Note};
-use super::{dock, hypr, short_date, status};
+use super::{desk, dock, hypr, short_date, status};
 use crate::kit::{self, El};
 use crate::spring::Spring;
 use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI};
@@ -80,6 +80,8 @@ pub fn run() -> anyhow::Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Dock,
+    /// The widgets: under the windows, or over them while arranging.
+    Desk,
     /// Fills the screen under an open panel and closes it when clicked.
     Catcher,
     Quick,
@@ -134,6 +136,9 @@ struct Shell {
     power: bool,
     dict: Dictation,
     dict_id: Option<Id>,
+
+    desk: desk::Desk,
+    desk_id: Id,
 }
 
 impl Shell {
@@ -145,6 +150,7 @@ impl Shell {
         notes.reverse();
         notes.truncate(notify::KEEP);
         let dock_id = Id::unique();
+        let desk_id = Id::unique();
         let mut s = Shell {
             mode: Mode::load(),
             look_mtime: look_mtime(),
@@ -165,11 +171,13 @@ impl Shell {
             notified: 0,
             notes,
             tail,
-            surfaces: HashMap::from([(dock_id, Kind::Dock)]),
+            surfaces: HashMap::from([(dock_id, Kind::Dock), (desk_id, Kind::Desk)]),
             open: None,
             power: false,
             dict: Dictation::default(),
             dict_id: None,
+            desk: desk::Desk::default(),
+            desk_id,
         };
         s.rebuild_keys();
         let dock = Task::done(Msg::NewLayerShell {
@@ -184,9 +192,22 @@ impl Shell {
             },
             id: dock_id,
         });
+        let widgets = Task::done(Msg::NewLayerShell {
+            settings: NewLayerShellSettings {
+                size: Some((0, 0)),
+                layer: Layer::Background,
+                anchor: Anchor::all(),
+                exclusive_zone: Some(-1),
+                keyboard_interactivity: KeyboardInteractivity::None,
+                namespace: Some("tripppin-widgets".into()),
+                ..Default::default()
+            },
+            id: desk_id,
+        })
+        .chain(desk::Desk::start().map(Msg::Desk));
         let snapshot = Task::perform(async { hypr::snapshot() }, Msg::Hypr);
         let st = Task::perform(async { status::read(&status::Status::default(), true) }, Msg::Status);
-        (s, Task::batch([dock, snapshot, st]))
+        (s, Task::batch([dock, widgets, snapshot, st]))
     }
 
     fn p(&self) -> &'static Palette {
@@ -360,6 +381,7 @@ enum Msg {
     ClearLog,
     Dict(dictate::Event),
     DictTick(Instant),
+    Desk(desk::Msg),
 }
 
 fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
@@ -496,17 +518,37 @@ fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
                 });
             }
         }
+        Msg::Desk(desk::Msg::Toggle) => return arrange(s, !s.desk.arranging),
+        Msg::Desk(desk::Msg::Arrange(on)) => return arrange(s, on),
+        Msg::Desk(m) => return s.desk.update(m).map(Msg::Desk),
         Msg::Noop => {}
         _ => unreachable!(),
     }
     Task::none()
 }
 
+/// Widgets can only take the pointer above the windows, so arranging lifts their surface to
+/// the top layer with the keyboard (for Esc) and puts it back afterwards.
+fn arrange(s: &mut Shell, on: bool) -> Task<Msg> {
+    let id = s.desk_id;
+    let (layer, keyboard_interactivity) = if on {
+        (Layer::Top, KeyboardInteractivity::Exclusive)
+    } else {
+        (Layer::Background, KeyboardInteractivity::None)
+    };
+    let end = s.desk.update(desk::Msg::Arrange(on)).map(Msg::Desk);
+    Task::batch([
+        Task::done(Msg::LayerChange { id, layer }),
+        Task::done(Msg::KeyboardInteractivityChange { id, keyboard_interactivity }),
+        end,
+    ])
+}
+
 fn tick(s: &mut Shell) -> Task<Msg> {
     s.ticks = s.ticks.wrapping_add(1);
     s.now = s.clock.now();
     s.unix = trip::timex::unix_now();
-    let mut tasks = Vec::new();
+    let mut tasks = vec![s.desk.refresh().map(Msg::Desk)];
 
     let m = look_mtime();
     if m != s.look_mtime {
@@ -586,7 +628,18 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
         iced::time::every(TICK).map(|_| Msg::Tick),
         Subscription::run(hypr_events),
         window::close_events().map(Msg::WindowClosed),
+        Subscription::run(desk::arrange_events).map(Msg::Desk),
+        s.desk.subscription().map(Msg::Desk),
     ];
+    if s.desk.arranging {
+        subs.push(event::listen_with(|e, _, _| match e {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape | keyboard::key::Named::Enter),
+                ..
+            }) => Some(Msg::Desk(desk::Msg::Arrange(false))),
+            _ => None,
+        }));
+    }
     if s.scales.iter().any(Spring::moving) || s.dict.spring.moving() {
         subs.push(window::frames().map(Msg::Frame));
     }
@@ -668,6 +721,7 @@ fn view(s: &Shell, id: Id) -> El<'_, Msg> {
     match s.surfaces.get(&id) {
         None => bar(s),
         Some(Kind::Dock) => dock_view(s),
+        Some(Kind::Desk) => desk::view(&s.desk, s.p()).map(Msg::Desk),
         Some(Kind::Catcher) => mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(Msg::ClosePanel)
             .on_right_press(Msg::ClosePanel)
