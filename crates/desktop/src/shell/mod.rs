@@ -4,6 +4,7 @@
 // The drawing is Linux-only; on other systems the parts it uses (and their tests) still build.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+mod dictate;
 mod dock;
 mod hypr;
 mod notify;
