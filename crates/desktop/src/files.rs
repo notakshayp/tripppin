@@ -1999,7 +1999,8 @@ fn thumb_or_glyph<'a>(s: &Files, e: &Entry, w: f32, h: f32, big: bool, p: &'stat
         }
         None => {
             let _ = h;
-            glyph_block(e.kind, &ext_of(&e.name), w, big, p)
+            let ext = if e.is_dir { String::new() } else { ext_of(&e.name) };
+            glyph_block(e.kind, &ext, w, big, p)
         }
     }
 }
