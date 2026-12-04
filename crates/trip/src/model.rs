@@ -985,7 +985,7 @@ fn server_error(status: u16, body: &str) -> anyhow::Error {
 /// Sends one question and prints the streamed answer (`trip ask`, for scripts and testing).
 pub fn ask(question: &str) -> Result<()> {
     let mut out = io::stdout().lock();
-    let reply = stream(&[Message::system(), Message::user(question)], None, &AtomicBool::new(false), |e| {
+    let reply = stream(&[Message::system(), Message::user(question)], None, 4096, &AtomicBool::new(false), |e| {
         if let Event::Text(t) = e {
             let _ = write!(out, "{t}");
             let _ = out.flush();
