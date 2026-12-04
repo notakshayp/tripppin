@@ -2,6 +2,7 @@
 //! open, quick settings with the log under it, or the Tripppin menu, each over a catcher
 //! surface that closes them on an outside click.
 
+use super::dictate::{self, Dictation};
 use super::notify::{self, Note};
 use super::{dock, hypr, short_date, status};
 use crate::kit::{self, El};
@@ -84,6 +85,8 @@ enum Kind {
     Quick,
     Log,
     Menu,
+    /// The dictation pill.
+    Dictate,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,6 +132,8 @@ struct Shell {
     surfaces: HashMap<Id, Kind>,
     open: Option<Open>,
     power: bool,
+    dict: Dictation,
+    dict_id: Option<Id>,
 }
 
 impl Shell {
@@ -163,6 +168,8 @@ impl Shell {
             surfaces: HashMap::from([(dock_id, Kind::Dock)]),
             open: None,
             power: false,
+            dict: Dictation::default(),
+            dict_id: None,
         };
         s.rebuild_keys();
         let dock = Task::done(Msg::NewLayerShell {
@@ -351,15 +358,27 @@ enum Msg {
     Volume(u8),
     PowerRow,
     ClearLog,
+    Dict(dictate::Event),
+    DictTick(Instant),
 }
 
 fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
     match m {
         Msg::Tick => return tick(s),
+        Msg::Dict(e) => {
+            s.dict.on(e, Instant::now());
+            return dict_sync(s);
+        }
+        Msg::DictTick(now) => {
+            s.dict.tick(now);
+            return dict_sync(s);
+        }
         Msg::Frame(now) => {
             for sp in &mut s.scales {
                 sp.tick(now);
             }
+            s.dict.spring.tick(now);
+            return dict_sync(s);
         }
         Msg::Hypr(snap) => {
             if let Some(snap) = snap {
@@ -399,6 +418,9 @@ fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
         }
         Msg::WindowClosed(id) => {
             s.surfaces.remove(&id);
+            if s.dict_id == Some(id) {
+                s.dict_id = None;
+            }
         }
         Msg::OpenQuick | Msg::OpenMenu => {
             // The catcher swallows the click that would have toggled it, so a click on an
@@ -565,8 +587,12 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
         Subscription::run(hypr_events),
         window::close_events().map(Msg::WindowClosed),
     ];
-    if s.scales.iter().any(Spring::moving) {
+    if s.scales.iter().any(Spring::moving) || s.dict.spring.moving() {
         subs.push(window::frames().map(Msg::Frame));
+    }
+    subs.push(Subscription::run(dictate_events));
+    if s.dict.active() {
+        subs.push(iced::time::every(std::time::Duration::from_millis(100)).map(Msg::DictTick));
     }
     if s.open.is_some() {
         subs.push(event::listen_with(|e, _, _| match e {
@@ -578,6 +604,49 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
         }));
     }
     Subscription::batch(subs)
+}
+
+/// Dictation pills from `trip dictate`, as a stream: a thread owns the socket.
+fn dictate_events() -> impl iced::futures::Stream<Item = Msg> {
+    iced::stream::channel(32, async |mut out: iced::futures::channel::mpsc::Sender<Msg>| {
+        let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<dictate::Event>();
+        std::thread::spawn(move || dictate::listen(move |e| tx.unbounded_send(e).is_ok()));
+        while let Some(e) = rx.next().await {
+            if out.send(Msg::Dict(e)).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
+/// Opens the dictation pill's surface when there is something to show, closes it when it has
+/// slid away.
+fn dict_sync(s: &mut Shell) -> Task<Msg> {
+    match (s.dict.active(), s.dict_id) {
+        (true, None) => {
+            let id = Id::unique();
+            s.dict_id = Some(id);
+            s.surfaces.insert(id, Kind::Dictate);
+            Task::done(Msg::NewLayerShell {
+                settings: NewLayerShellSettings {
+                    size: Some(dictate::SURFACE),
+                    layer: Layer::Overlay,
+                    anchor: Anchor::Bottom,
+                    exclusive_zone: Some(-1),
+                    margin: Some((0, 0, 124, 0)),
+                    keyboard_interactivity: KeyboardInteractivity::None,
+                    namespace: Some("tripppin-dictate".into()),
+                    ..Default::default()
+                },
+                id,
+            })
+        }
+        (false, Some(id)) => {
+            s.dict_id = None;
+            window::close(id)
+        }
+        _ => Task::none(),
+    }
 }
 
 /// Hyprland's events, as a stream: a thread reads the socket, this forwards what matters.
@@ -606,6 +675,7 @@ fn view(s: &Shell, id: Id) -> El<'_, Msg> {
         Some(Kind::Quick) => quick(s),
         Some(Kind::Log) => log(s),
         Some(Kind::Menu) => menu(s),
+        Some(Kind::Dictate) => dictate::view(&s.dict, s.p()),
     }
 }
 

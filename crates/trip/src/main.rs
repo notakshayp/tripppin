@@ -71,7 +71,7 @@ enum Command {
         #[arg(long)]
         cancel: bool,
         /// Started by the TUI: report there even if another window is in front.
-        #[arg(long, hide = true)]
+        #[arg(long, hide = true, alias = "from-ask")]
         from_tui: bool,
     },
     /// Show the tripppin logo with a short system summary.

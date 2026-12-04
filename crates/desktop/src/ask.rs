@@ -435,6 +435,9 @@ pub enum Msg {
     Done(u64, Box<Session>, Result<String, String>),
     Frame(Instant),
     Dictate,
+    /// A pill from the dictation (only the words matter here).
+    Dictated(trip::dictate::Pill),
+    Focus(bool),
     ModelSettings,
     Shot(window::Screenshot),
 }
@@ -447,6 +450,8 @@ pub struct Ask {
     /// (label, runs on this computer), refreshed when a request starts or ends.
     model: (String, bool),
     has_model: bool,
+    /// Whether the window has the keyboard, for `trip dictate` to ask over the socket.
+    focused: Arc<AtomicBool>,
 }
 
 pub fn run(prompt: Option<String>) -> anyhow::Result<()> {
@@ -485,7 +490,11 @@ impl Ask {
             next_id: 1,
             model: trip::models::model_label(),
             has_model: trip::models::has_model(),
+            focused: Arc::new(AtomicBool::new(true)),
         };
+        trip::dictate::listen_at(trip::dictate::ask_socket_path(), a.focused.clone(), |p| {
+            bus().tx.unbounded_send(Msg::Dictated(p)).is_ok()
+        });
         if std::env::var_os("TRIPPPIN_ASK_DEMO").is_some() {
             a.demo();
             return a;
@@ -703,11 +712,21 @@ fn update(a: &mut Ask, m: Msg) -> Task<Msg> {
         }
         Msg::Frame(now) => a.tabs.iter_mut().for_each(|t| t.tick(now)),
         Msg::Dictate => {
-            // The recording finishes and the words arrive through the clipboard/typing path,
-            // so they land in this box like anything typed; nothing to read back here.
-            let _ = std::process::Command::new("trip").arg("dictate").spawn();
+            // Starts or finishes the recording (the shell shows the pill); the words come back
+            // over this app's own socket.
+            let _ = std::process::Command::new("trip").args(["dictate", "--from-ask"]).spawn();
             return iced::widget::operation::focus(COMPOSER);
         }
+        Msg::Dictated(trip::dictate::Pill::Text(words)) => {
+            let draft = &mut a.tabs[a.active].draft;
+            if !draft.is_empty() && !draft.ends_with(' ') {
+                draft.push(' ');
+            }
+            draft.push_str(&words);
+            return iced::widget::operation::focus(COMPOSER);
+        }
+        Msg::Dictated(_) => {}
+        Msg::Focus(on) => a.focused.store(on, Ordering::Relaxed),
         Msg::ModelSettings => {
             if let Ok(me) = std::env::current_exe() {
                 let _ = std::process::Command::new(me).args(["settings", "AI and models"]).spawn();
@@ -730,7 +749,12 @@ fn subscription(a: &Ask) -> Subscription<Msg> {
         }
         _ => None,
     });
-    let mut subs = vec![Subscription::run(bus_stream), keys];
+    let focus = iced::event::listen_with(|e, _, _| match e {
+        iced::Event::Window(window::Event::Focused) => Some(Msg::Focus(true)),
+        iced::Event::Window(window::Event::Unfocused) => Some(Msg::Focus(false)),
+        _ => None,
+    });
+    let mut subs = vec![Subscription::run(bus_stream), keys, focus];
     if a.animating() {
         subs.push(window::frames().map(Msg::Frame));
     }
@@ -1155,6 +1179,7 @@ mod tests {
             next_id: 1,
             model: (String::new(), true),
             has_model: true,
+            focused: Arc::new(AtomicBool::new(true)),
         };
         a.close(0);
         assert_eq!(a.tabs.len(), 1);
