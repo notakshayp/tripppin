@@ -1,3 +1,8 @@
+> **Superseded for the desktop:** widgets are now web widgets (HTML and JavaScript in a folder with
+> `widget.json`), shown by `tripppin-widgets`. See `crates/trip/src/webwidget.rs` (format and checks),
+> `crates/widgets/assets/` (design CSS and the `window.tripppin` bridge) and the `widget_create` tool
+> description. The rest of this file describes the older script-based widgets.
+
 # Desktop widgets
 
 Small cards on the desktop that show something live: system load, the local model, a

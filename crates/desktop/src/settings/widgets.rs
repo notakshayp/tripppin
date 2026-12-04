@@ -4,7 +4,7 @@ use super::ui::{self, work};
 use crate::kit::{self, El, Key};
 use crate::theme::Palette;
 use iced::{Length, Task};
-use trip::widgets::{self, Widget};
+use trip::webwidget::{self as widgets, WebWidget as Widget};
 
 #[derive(Default)]
 pub struct State {
@@ -75,12 +75,16 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             s.list
                 .iter()
                 .map(|w| {
-                    let cmd: String = w.command.chars().take(70).collect();
+                    let cmd: String = format!(
+                        "{} command(s) · net: {}",
+                        w.permissions.commands.len(),
+                        if w.permissions.net.is_empty() { "none".to_string() } else { w.permissions.net.join(", ") }
+                    );
                     ui::line(vec![
-                        ui::cell(ui::name(&w.name, &cmd, p), Length::Fill),
-                        ui::cell(ui::muted(format!("{} · {}×{}", w.layout.name(), w.w, w.h), p), 130),
-                        ui::cell(ui::muted(format!("every {} s", w.every_secs), p), 100),
-                        kit::key("Remove", Key::Ghost, Some(Msg::Remove(w.name.clone())), p),
+                        ui::cell(ui::name(&w.title, &cmd, p), Length::Fill),
+                        ui::cell(ui::muted(format!("web · {}×{}", w.w, w.h), p), 130),
+                        ui::cell(ui::muted(w.id.clone(), p), 100),
+                        kit::key("Remove", Key::Ghost, Some(Msg::Remove(w.id.clone())), p),
                     ])
                 })
                 .collect(),

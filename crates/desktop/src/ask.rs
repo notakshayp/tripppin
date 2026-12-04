@@ -34,16 +34,26 @@ const WIDGET_TITLE: &str = "NEW WIDGET";
 /// Ends the hidden brief of a widget chat; what follows is the person's own words.
 const WIDGET_ASK: &str = "The person's request: ";
 /// Hidden in front of the first message of a widget chat. It matches `widget_create` in the
-/// agent's tools (trip/src/tools.rs) and the layouts in trip/src/widgets.rs.
-const WIDGET_BRIEF: &str = "[widget mode] You are creating a desktop widget with the widget_create tool. \
-Its fields: name (letters, numbers, spaces or dashes, up to 32 characters), layout (one of big, list, bars, \
-meter, text), command (one line, up to 600 characters), every_secs (refresh, at least 5), and optionally w \
-(3 to 16) and h (2 to 12) in 40 px cells. What each layout draws: big = line 1 is the value, line 2 a caption; \
-list = rows `label | value | ok/warn/bad`; bars = numbers, one per line; meter = rows `NAME 0-100 TEXT`; \
-text = plain lines. JSON works too. Pick exactly one layout that fits. The command must be one shell pipeline \
-using busybox or standard tools, printing JSON or lines in that layout's format. Test it with exec first and \
-fix it until the output is right. Do not install packages unless there is no other way. Call widget_create \
-once, then reply with a short line about what the widget shows. ";
+/// agent's tools (trip/src/tools.rs), the format in trip/src/webwidget.rs, and the design CSS and
+/// bridge in widgets/assets.
+const WIDGET_BRIEF: &str = "[widget mode] You are creating a desktop WEB widget with the widget_create tool. A widget is a \
+small web page (HTML and JavaScript) shown on the desktop, in the Tripppin look. Fields: title (letters, numbers, spaces, \
+dashes, up to 32 characters), w and h (size in 40 px cells, w 2 to 16, h 2 to 12), html (the body markup only), optional js \
+and css, and optional permissions. The page already has the design CSS (tripppin.css): the page is a panel with a hairline; \
+classes .card, .label (small uppercase mono caption), .big and .huge (mono numbers), .muted, .mono, .ok .warn .bad .signal \
+(colours), .row, .col, .grow, .end, .btn and .btn.signal (keys), .bar with <i style=width:60%> inside (progress), .cells, \
+.spark with <i style=height:40%> bars (bar chart), svg.chart with path.line and path.area (line chart, viewBox 0 0 100 40), \
+.list with .item rows. Colours are CSS variables (--text --muted --signal --spark --line --panel --ok --warn --bad) and \
+follow light and dark themes, so never hard-code colours or a page background. Keep it simple and sharp: no rounded \
+corners, no shadows, no emoji. JavaScript talks to the system only through window.tripppin: run(name) returns the stdout \
+of a command declared in permissions.commands; on(name, f) receives the output of commands that have every_secs and, with \
+name 'tick', fires every refresh; fetch(url) and json(url) work only for hosts listed in permissions.net; open(appOrUrl); \
+notify(text). permissions = {net: [bare host names], commands: [{name, cmd, every_secs}]}; cmd is ONE busybox shell line \
+that prints a little text and exits (no installs, sudo or loops). No eval, no iframes, no remote scripts: draw charts with \
+CSS or inline SVG. Test every command with exec first and fix it until the output is what the page expects; for web data \
+test the URL with curl -fsS -m 8 and declare its host in net. Pick the data source that fits (a command for the system, \
+fetch for the web) and parse its output defensively in the page. Call widget_create once, then reply with one short line \
+about what the widget shows. ";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Status {
@@ -1584,7 +1594,7 @@ fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
     });
     if t.widget {
         col = col.push(
-            text("DESCRIBE A WIDGET · e.g. 'battery and Wi-Fi strength', 'next 3 calendar events', 'BTC price'")
+            text("DESCRIBE A WIDGET · e.g. 'CPU graph with a refresh button', 'bitcoin price in USD', 'pomodoro timer', 'battery and Wi-Fi'")
                 .font(LABEL)
                 .size(crate::theme::T_LABEL)
                 .color(p.muted),

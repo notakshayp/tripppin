@@ -162,8 +162,6 @@ struct Shell {
     dict: Dictation,
     dict_id: Option<Id>,
 
-    desk: desk::Desk,
-    desk_id: Id,
     /// The desktops overview, while it is open: its surface and state.
     ov: Option<(Id, overview::Overview)>,
     /// The app launcher, while it is open.
@@ -230,8 +228,6 @@ impl Shell {
             power: false,
             dict: Dictation::default(),
             dict_id: None,
-            desk: desk::Desk::default(),
-            desk_id,
             ov: None,
             apps: None,
             dock_menu: None,
@@ -270,12 +266,11 @@ impl Shell {
                 anchor: Anchor::all(),
                 exclusive_zone: Some(-1),
                 keyboard_interactivity: KeyboardInteractivity::None,
-                namespace: Some("tripppin-widgets".into()),
+                namespace: Some("tripppin-desk".into()),
                 ..Default::default()
             },
             id: desk_id,
-        })
-        .chain(desk::Desk::start().map(Msg::Desk));
+        });
         let snapshot = Task::perform(async { hypr::snapshot() }, Msg::Hypr);
         let windows = Task::perform(async { wm::fetch() }, |f| Msg::Wm(WmEv::Fetched(f.map(Box::new))));
         let st = Task::perform(async { status::read(&status::Status::default(), true) }, Msg::Status);
@@ -1026,30 +1021,10 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             spawn("tripppin-desktop ask --widget");
             return Task::none();
         }
-        Msg::Desk(desk::Msg::Toggle) => return arrange(s, !s.desk.arranging),
-        Msg::Desk(desk::Msg::Arrange(on)) => return arrange(s, on),
-        Msg::Desk(m) => return s.desk.update(m).map(Msg::Desk),
         Msg::Noop => {}
         _ => unreachable!(),
     }
     Task::none()
-}
-
-/// Widgets can only take the pointer above the windows, so arranging lifts their surface to
-/// the top layer with the keyboard (for Esc) and puts it back afterwards.
-fn arrange(s: &mut Shell, on: bool) -> Task<Msg> {
-    let id = s.desk_id;
-    let (layer, keyboard_interactivity) = if on {
-        (Layer::Top, KeyboardInteractivity::Exclusive)
-    } else {
-        (Layer::Background, KeyboardInteractivity::None)
-    };
-    let end = s.desk.update(desk::Msg::Arrange(on)).map(Msg::Desk);
-    Task::batch([
-        Task::done(Msg::LayerChange { id, layer }),
-        Task::done(Msg::KeyboardInteractivityChange { id, keyboard_interactivity }),
-        end,
-    ])
 }
 
 /// Applies the pointer's place in fader `k`: 0 is display, 1 is sound.
@@ -1062,7 +1037,7 @@ fn tick(s: &mut Shell) -> Task<Msg> {
     s.ticks = s.ticks.wrapping_add(1);
     s.now = s.clock.now();
     s.unix = trip::timex::unix_now();
-    let mut tasks = vec![s.desk.refresh().map(Msg::Desk)];
+    let mut tasks = vec![];
 
     let m = look_mtime();
     if m != s.look_mtime {
@@ -1168,9 +1143,7 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
         iced::time::every(TICK).map(|_| Msg::Tick),
         Subscription::run(hypr_events),
         window::close_events().map(Msg::WindowClosed),
-        Subscription::run(desk::arrange_events).map(Msg::Desk),
         Subscription::run(wm_events),
-        s.desk.subscription().map(Msg::Desk),
         Subscription::run(|| {
             iced::futures::StreamExt::map(overview::requests("tripppin-shell"), |line| match line.as_str() {
                 "apps" => Msg::AppsToggle,
@@ -1179,15 +1152,6 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
             })
         }),
     ];
-    if s.desk.arranging {
-        subs.push(event::listen_with(|e, _, _| match e {
-            iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Escape | keyboard::key::Named::Enter),
-                ..
-            }) => Some(Msg::Desk(desk::Msg::Arrange(false))),
-            _ => None,
-        }));
-    }
     if let Some((_, o)) = &s.ov {
         subs.push(overview::subscription(o, true).map(Msg::Ov));
     }
@@ -1616,7 +1580,7 @@ fn view(s: &Shell, id: Id) -> El<'_, Msg> {
     match s.surfaces.get(&id) {
         None => bar(s),
         Some(Kind::Dock) => dock_view(s),
-        Some(Kind::Desk) => desk::view(&s.desk, s.p()).map(Msg::Desk),
+        Some(Kind::Desk) => desk::view(s.p()).map(Msg::Desk),
         Some(Kind::Catcher) => mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
             .on_press(Msg::ClosePanel)
             .on_right_press(Msg::ClosePanel)

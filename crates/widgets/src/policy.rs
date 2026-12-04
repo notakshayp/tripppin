@@ -1,0 +1,169 @@
+//! The rules the host enforces, kept free of GTK so they can be tested anywhere: which hosts a
+//! widget may reach, which files it may read, the page's security policy, and the design
+//! assets served to every page.
+
+/// The host of an http(s) URL, lower case, without user info or port.
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    // `user@host` is how URLs hide the real host from a naive check: refuse it outright.
+    if authority.contains('@') {
+        return None;
+    }
+    let host = authority.split(':').next()?.to_lowercase();
+    (!host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')).then_some(host)
+}
+
+/// Whether `host` is one of the declared hosts or a sub-domain of one.
+pub fn host_allowed(host: &str, net: &[String]) -> bool {
+    net.iter().any(|n| host == n || host.ends_with(&format!(".{n}")))
+}
+
+/// A relative path inside a widget folder, or `None` when it tries to leave it.
+pub fn safe_rel(path: &str) -> Option<String> {
+    let p = path.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
+    let p = if p.is_empty() { "index.html" } else { p };
+    let ok = p.split('/').all(|seg| {
+        !seg.is_empty()
+            && !seg.starts_with('.')
+            && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    });
+    ok.then(|| p.to_string())
+}
+
+pub fn content_type(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or("") {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ttf" => "font/ttf",
+        "woff2" => "font/woff2",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The page's Content-Security-Policy: it can load its own files and the declared hosts, and
+/// can't use `eval`, frames or plug-ins.
+pub fn csp(net: &[String]) -> String {
+    let hosts: String = net.iter().map(|h| format!(" https://{h} https://*.{h}")).collect();
+    format!(
+        "default-src tripppin: data: blob:; script-src tripppin: 'unsafe-inline'{hosts}; \
+style-src tripppin: 'unsafe-inline'; img-src tripppin: data: blob:{hosts}; font-src tripppin: data:; \
+media-src tripppin: data: blob:{hosts}; connect-src tripppin:{hosts}; object-src 'none'; base-uri 'none'; \
+form-action 'none'; frame-src 'none'"
+    )
+}
+
+/// The saved theme in `appearance.json` text ("dark" when unreadable).
+pub fn theme_of(json: &str) -> &'static str {
+    match serde_json::from_str::<serde_json::Value>(json).ok().as_ref().and_then(|v| v["mode"].as_str()) {
+        Some("light") => "light",
+        _ => "dark",
+    }
+}
+
+/// Puts `head` as the first thing inside `<head>` (or in front of everything without one).
+pub fn inject(html: &str, head: &str) -> String {
+    let low = html.to_lowercase();
+    if let Some(i) = low.find("<head")
+        && let Some(close) = low[i..].find('>')
+    {
+        let at = i + close + 1;
+        return format!("{}{}{}", &html[..at], head, &html[at..]);
+    }
+    if let Some(i) = low.find("<html")
+        && let Some(close) = low[i..].find('>')
+    {
+        let at = i + close + 1;
+        return format!("{}<head>{}</head>{}", &html[..at], head, &html[at..]);
+    }
+    format!("{head}{html}")
+}
+
+/// What goes at the top of every widget page: the policy, the theme, the design CSS and the bridge.
+pub fn head(net: &[String], theme: &str) -> String {
+    format!(
+        "<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">\
+<script>document.documentElement.dataset.theme='{theme}'</script>\
+<link rel=\"stylesheet\" href=\"/_/tripppin.css\"><script src=\"/_/bridge.js\"></script>",
+        csp(net).replace('"', "&quot;")
+    )
+}
+
+pub const CSS: &str = include_str!("../assets/tripppin.css");
+pub const BRIDGE_JS: &str = include_str!("../assets/bridge.js");
+pub const INTER: &[u8] = include_bytes!("../../desktop/fonts/InterTight.ttf");
+pub const MONO: &[u8] = include_bytes!("../../desktop/fonts/JetBrainsMono.ttf");
+
+/// A built-in asset for `/_/<name>`.
+pub fn asset(name: &str) -> Option<&'static [u8]> {
+    match name {
+        "tripppin.css" => Some(CSS.as_bytes()),
+        "bridge.js" => Some(BRIDGE_JS.as_bytes()),
+        "fonts/InterTight.ttf" => Some(INTER),
+        "fonts/JetBrainsMono.ttf" => Some(MONO),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hosts_are_parsed_strictly() {
+        assert_eq!(url_host("https://Api.Example.com:8443/x?y=1").as_deref(), Some("api.example.com"));
+        assert_eq!(url_host("http://wttr.in").as_deref(), Some("wttr.in"));
+        assert_eq!(url_host("https://good.com@evil.com/"), None);
+        assert_eq!(url_host("file:///etc/passwd"), None);
+        assert_eq!(url_host("ftp://x.com"), None);
+        assert_eq!(url_host("https:///x"), None);
+    }
+
+    #[test]
+    fn allowlist_matches_hosts_and_subdomains_only() {
+        let net = vec!["wttr.in".to_string()];
+        assert!(host_allowed("wttr.in", &net));
+        assert!(host_allowed("a.wttr.in", &net));
+        assert!(!host_allowed("evilwttr.in", &net));
+        assert!(!host_allowed("wttr.in.evil.com", &net));
+        assert!(!host_allowed("x.com", &[]));
+    }
+
+    #[test]
+    fn paths_cannot_leave_the_folder() {
+        assert_eq!(safe_rel("/").as_deref(), Some("index.html"));
+        assert_eq!(safe_rel("/app.js?v=1").as_deref(), Some("app.js"));
+        assert_eq!(safe_rel("/img/a.png").as_deref(), Some("img/a.png"));
+        assert_eq!(safe_rel("/../secret"), None);
+        assert_eq!(safe_rel("/a/../../b"), None);
+        assert_eq!(safe_rel("/.widget.json.tmp"), None);
+        assert_eq!(safe_rel("/a//b"), None);
+    }
+
+    #[test]
+    fn head_goes_first_and_policy_blocks_eval() {
+        let out = inject("<!doctype html><html><head><title>x</title></head><body></body></html>", "<b>H</b>");
+        assert!(out.contains("<head><b>H</b><title>"));
+        assert_eq!(inject("<p>x</p>", "H"), "H<p>x</p>");
+        let c = csp(&["wttr.in".into()]);
+        assert!(!c.contains("unsafe-eval") && c.contains("https://*.wttr.in") && c.contains("frame-src 'none'"));
+        assert_eq!(theme_of("{\"mode\":\"light\"}"), "light");
+        assert_eq!(theme_of("nonsense"), "dark");
+    }
+
+    #[test]
+    fn assets_exist() {
+        for a in ["tripppin.css", "bridge.js", "fonts/InterTight.ttf", "fonts/JetBrainsMono.ttf"] {
+            assert!(asset(a).is_some_and(|b| !b.is_empty()), "{a}");
+        }
+        assert!(asset("../x").is_none());
+    }
+}

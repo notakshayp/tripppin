@@ -1,0 +1,360 @@
+//! The host: the widget surfaces, the custom `tripppin://` scheme that serves their files, the
+//! folder watch, the live theme, and the Hyprland arrange event.
+
+use crate::grid::Cells;
+use crate::{arrange, bridge, builtins, chrome, policy};
+use gtk::prelude::*;
+use gtk4 as gtk;
+use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::time::{Duration, SystemTime};
+use trip::webwidget::{self, Permissions, WebWidget};
+use webkit6::prelude::*;
+use webkit6::{NavigationPolicyDecision, PolicyDecisionType, UserContentManager, WebContext, WebView, gdk, gio, glib};
+
+/// Every file of a widget folder with its modified time: a change means reload.
+type Stamp = Vec<(String, Option<SystemTime>)>;
+
+pub struct Live {
+    pub win: gtk::Window,
+    pub view: WebView,
+    pub meta: RefCell<WebWidget>,
+    perms: Rc<RefCell<Permissions>>,
+    stamp: RefCell<Stamp>,
+    timers: RefCell<Vec<glib::SourceId>>,
+}
+
+pub struct Host {
+    ctx: WebContext,
+    pub live: RefCell<HashMap<String, Rc<Live>>>,
+    pub canvas: RefCell<Option<Rc<arrange::Canvas>>>,
+    theme: Cell<&'static str>,
+    theme_stamp: Cell<Option<SystemTime>>,
+}
+
+const CSS: &str = "
+window.tw { background: transparent; }
+window.tw-canvas { background: rgba(0, 0, 0, 0.0); }
+.tw-strip { background: rgba(255, 90, 31, 0.92); }
+.tw-striptext { color: #0c0c0c; font: 700 10px monospace; padding: 0 8px; }
+.tw-strip .tw-x { color: #0c0c0c; font: 700 14px monospace; }
+.tw-handle { background: #ff5a1f; border: 1px solid #0c0c0c; }
+.tw-frame { border: 2px solid #ff5a1f; background: rgba(255, 90, 31, 0.08); }
+.tw-tag { background: #ff5a1f; color: #0c0c0c; font: 600 10px monospace; padding: 2px 6px; }
+.tw-x { background: #ff5a1f; color: #0c0c0c; font: 700 16px monospace; padding: 0 8px; margin: 2px; }
+.tw-grip { background: #ff5a1f; min-width: 16px; min-height: 16px; margin: 2px; }
+.tw-banner { background: #151515; border: 1px solid #3a3a3a; padding: 8px 14px; color: #e8e4dc; font: 600 11px monospace; }
+.tw-banner button { background: #ff5a1f; color: #0c0c0c; border: 0; border-radius: 0; padding: 4px 12px; font: 700 11px monospace; }
+";
+
+fn appearance_stamp() -> Option<SystemTime> {
+    std::fs::metadata(trip::paths::config_dir().join("appearance.json")).and_then(|m| m.modified()).ok()
+}
+
+fn current_theme() -> &'static str {
+    policy::theme_of(&std::fs::read_to_string(trip::paths::config_dir().join("appearance.json")).unwrap_or_default())
+}
+
+fn stamp_of(id: &str) -> Stamp {
+    let mut out: Stamp = std::fs::read_dir(webwidget::dir_of(id))
+        .map(|d| {
+            d.flatten()
+                .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.metadata().and_then(|m| m.modified()).ok()))
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// What the `tripppin://<id>/<path>` scheme answers with.
+fn serve(uri: &str, theme: &str) -> Option<(Vec<u8>, &'static str)> {
+    let rest = uri.strip_prefix("tripppin://")?;
+    let (id, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if !webwidget::valid_id(id) {
+        return None;
+    }
+    let rel = policy::safe_rel(path)?;
+    if let Some(name) = rel.strip_prefix("_/") {
+        return policy::asset(name).map(|b| (b.to_vec(), policy::content_type(name)));
+    }
+    let bytes = std::fs::read(webwidget::dir_of(id).join(&rel)).ok()?;
+    if rel == "index.html" {
+        let w = webwidget::read(id)?;
+        let html = policy::inject(&String::from_utf8_lossy(&bytes), &policy::head(&w.permissions.net, theme));
+        return Some((html.into_bytes(), policy::content_type(&rel)));
+    }
+    Some((bytes, policy::content_type(&rel)))
+}
+
+impl Host {
+    fn new() -> Rc<Host> {
+        let ctx = WebContext::new();
+        if let Some(sm) = ctx.security_manager() {
+            sm.register_uri_scheme_as_secure("tripppin");
+            sm.register_uri_scheme_as_cors_enabled("tripppin");
+        }
+        ctx.register_uri_scheme("tripppin", |req| {
+            let uri = req.uri().map(|s| s.to_string()).unwrap_or_default();
+            match serve(&uri, current_theme()) {
+                Some((bytes, ct)) => {
+                    let len = bytes.len() as i64;
+                    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
+                    req.finish(&stream, len, Some(ct));
+                }
+                None => req.finish_error(&mut glib::Error::new(gio::IOErrorEnum::NotFound, "no such widget file")),
+            }
+        });
+        Rc::new(Host {
+            ctx,
+            live: RefCell::new(HashMap::new()),
+            canvas: RefCell::new(None),
+            theme: Cell::new(current_theme()),
+            theme_stamp: Cell::new(appearance_stamp()),
+        })
+    }
+
+    fn create(self: &Rc<Self>, meta: WebWidget) {
+        let id = meta.id.clone();
+        let perms = Rc::new(RefCell::new(meta.permissions.clone()));
+        let ucm = UserContentManager::new();
+        ucm.register_script_message_handler("trip", None);
+        let view = WebView::builder().web_context(&self.ctx).user_content_manager(&ucm).build();
+        view.set_background_color(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.0));
+        if let Some(s) = WebViewExt::settings(&view) {
+            s.set_enable_developer_extras(false);
+            s.set_enable_write_console_messages_to_stdout(true);
+            s.set_enable_back_forward_navigation_gestures(false);
+        }
+        view.connect_context_menu(|_, _, _| true);
+        // A widget page stays on its own files; links and new windows go nowhere (use tripppin.open).
+        view.connect_decide_policy(|_, decision, kind| {
+            if !matches!(kind, PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction) {
+                return false;
+            }
+            let uri = decision
+                .downcast_ref::<NavigationPolicyDecision>()
+                .and_then(|d| d.navigation_action())
+                .and_then(|mut a| a.request())
+                .and_then(|r| r.uri())
+                .map(|u| u.to_string())
+                .unwrap_or_default();
+            if kind == PolicyDecisionType::NavigationAction && uri.starts_with("tripppin://") {
+                return false;
+            }
+            decision.ignore();
+            true
+        });
+        bridge::listen(&ucm, &view, &meta.title, perms.clone());
+
+        let win = gtk::Window::new();
+        win.set_decorated(false);
+        win.add_css_class("tw");
+        win.init_layer_shell();
+        win.set_layer(Layer::Bottom);
+        win.set_namespace(Some("tripppin-widget"));
+        win.set_anchor(Edge::Top, true);
+        win.set_anchor(Edge::Left, true);
+        win.set_exclusive_zone(-1);
+        win.set_keyboard_mode(KeyboardMode::OnDemand);
+        win.set_child(Some(&chrome::wrap(self, &id, &meta.title, &win, &view)));
+
+        let live = Rc::new(Live {
+            win,
+            view,
+            meta: RefCell::new(meta),
+            perms,
+            stamp: RefCell::new(stamp_of(&id)),
+            timers: RefCell::new(Vec::new()),
+        });
+        apply(&live, cells(&live.meta.borrow()));
+        {
+            let l = Rc::downgrade(&live);
+            live.view.connect_load_changed(move |_, ev| {
+                if ev == webkit6::LoadEvent::Finished
+                    && let Some(l) = l.upgrade()
+                {
+                    bridge::start_sources(&l.view, &l.perms.borrow(), l.meta.borrow().refresh_secs, &l.timers);
+                }
+            });
+        }
+        live.view.load_uri(&format!("tripppin://{id}/index.html"));
+        live.win.present();
+        self.live.borrow_mut().insert(id, live);
+    }
+
+    fn destroy(&self, id: &str) {
+        if let Some(l) = self.live.borrow_mut().remove(id) {
+            for t in l.timers.borrow_mut().drain(..) {
+                t.remove();
+            }
+            l.win.destroy();
+        }
+    }
+
+    /// Notices added, removed and changed widget folders, and a changed theme.
+    fn sync(self: &Rc<Self>) {
+        let want = webwidget::load_placed();
+        let gone: Vec<String> =
+            self.live.borrow().keys().filter(|id| !want.iter().any(|w| &w.id == *id)).cloned().collect();
+        for id in gone {
+            self.destroy(&id);
+            if let Some(c) = self.canvas.borrow().as_ref() {
+                c.forget(&id);
+            }
+        }
+        for w in want {
+            let live = self.live.borrow().get(&w.id).cloned();
+            let Some(live) = live else {
+                self.create(w);
+                continue;
+            };
+            let st = stamp_of(&w.id);
+            if *live.stamp.borrow() == st {
+                continue;
+            }
+            // Only widget.json changed, or the page too?
+            let json_only = {
+                let strip = |s: &Stamp| s.iter().filter(|(n, _)| n != "widget.json").cloned().collect::<Stamp>();
+                strip(&st) == strip(&live.stamp.borrow())
+            };
+            *live.stamp.borrow_mut() = st;
+            let old = live.meta.replace(w.clone());
+            apply(&live, cells(&w));
+            if !json_only || old.permissions != w.permissions || old.refresh_secs != w.refresh_secs {
+                *live.perms.borrow_mut() = w.permissions.clone();
+                live.view.reload();
+            }
+        }
+        let theme_stamp = appearance_stamp();
+        if theme_stamp != self.theme_stamp.get() {
+            self.theme_stamp.set(theme_stamp);
+            let t = current_theme();
+            if t != self.theme.get() {
+                self.theme.set(t);
+                for l in self.live.borrow().values() {
+                    bridge::js(&l.view, &format!("window.tripppin&&tripppin._theme('{t}')"));
+                }
+            }
+        }
+    }
+
+    /// Writes a widget's new place and size to its `widget.json`.
+    pub fn save_geometry(&self, id: &str, c: Cells) {
+        let Some(live) = self.live.borrow().get(id).cloned() else { return };
+        let mut m = live.meta.borrow().clone();
+        (m.x, m.y, m.w, m.h) = (c.x, c.y, c.w, c.h);
+        if webwidget::save(&m).is_ok() {
+            *live.meta.borrow_mut() = m;
+            *live.stamp.borrow_mut() = stamp_of(id);
+        }
+    }
+
+    pub fn remove(&self, id: &str) {
+        if webwidget::remove(id) {
+            self.destroy(id);
+        }
+    }
+
+    pub fn toggle_arrange(self: &Rc<Self>) {
+        if self.canvas.borrow().is_some() {
+            arrange::leave(self);
+        } else {
+            arrange::enter(self);
+        }
+    }
+
+    /// The widgets' places, in drawing order.
+    pub fn placed(&self) -> Vec<(String, String, Cells)> {
+        let mut all: Vec<(String, String, Cells)> = self
+            .live
+            .borrow()
+            .values()
+            .map(|l| (l.meta.borrow().id.clone(), l.meta.borrow().title.clone(), cells(&l.meta.borrow())))
+            .collect();
+        all.sort_by(|a, b| (a.2.y, a.2.x).cmp(&(b.2.y, b.2.x)));
+        all
+    }
+}
+
+pub fn cells(w: &WebWidget) -> Cells {
+    Cells { x: w.x, y: w.y, w: w.w, h: w.h }
+}
+
+/// Moves and sizes a widget's surface.
+pub fn apply(live: &Live, c: Cells) {
+    let (x, y, w, h) = c.px();
+    live.win.set_margin(Edge::Left, x);
+    live.win.set_margin(Edge::Top, y);
+    live.win.set_default_size(w, h);
+    live.view.set_size_request(w, h);
+}
+
+/// Lines from Hyprland's event socket; the arrange submap is how the shell and Settings ask for
+/// arranging.
+fn hypr_events(tx: async_channel::Sender<()>) {
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        loop {
+            let path = std::env::var_os("XDG_RUNTIME_DIR")
+                .zip(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE"))
+                .map(|(run, sig)| std::path::Path::new(&run).join("hypr").join(sig).join(".socket2.sock"));
+            if let Some(path) = path
+                && let Ok(s) = std::os::unix::net::UnixStream::connect(path)
+            {
+                for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
+                    if line.trim() == "submap>>arrange" && tx.send_blocking(()).is_err() {
+                        return;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    });
+}
+
+pub fn run() -> ExitCode {
+    let app = gtk::Application::builder().application_id("in.trippp.widgets").build();
+    app.connect_activate(|app| {
+        let Some(display) = gdk::Display::default() else { return };
+        // Widgets are drawn for 96 dpi like the rest of the desktop; WebKit would otherwise scale pages by the
+        // system font dpi (the whole page grew 1.6x on the laptop).
+        if let Some(s) = gtk::Settings::default() {
+            s.set_gtk_xft_dpi(96 * 1024);
+        }
+        let css = gtk::CssProvider::new();
+        css.load_from_string(CSS);
+        gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        builtins::ensure();
+        let host = Host::new();
+        host.sync();
+        let h = host.clone();
+        glib::timeout_add_local(Duration::from_millis(1500), move || {
+            h.sync();
+            glib::ControlFlow::Continue
+        });
+        let (tx, rx) = async_channel::unbounded();
+        hypr_events(tx);
+        let h = host.clone();
+        glib::spawn_future_local(async move {
+            while rx.recv().await.is_ok() {
+                h.toggle_arrange();
+            }
+        });
+        // SIGUSR1 toggles arrange mode too (for scripts and tests; Hyprland's submap is the usual way).
+        let h = host.clone();
+        glib::unix_signal_add_local(10, move || {
+            h.toggle_arrange();
+            glib::ControlFlow::Continue
+        });
+        // Keep the host alive with no windows (every widget may have been removed).
+        std::mem::forget(app.hold());
+        std::mem::forget(host);
+    });
+    app.run_with_args::<&str>(&[]);
+    ExitCode::SUCCESS
+}

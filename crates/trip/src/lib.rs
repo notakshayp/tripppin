@@ -29,5 +29,6 @@ pub mod tools;
 pub mod tui;
 pub mod voice;
 pub mod web;
+pub mod webwidget;
 pub mod widgetdata;
 pub mod widgets;
