@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" width="1200" height="520" role="img" aria-label="The Tripppin mark drawing itself on grid paper: guide lines, then the spark, then the ring">
+<style>
+.paper{fill:#e6e3dc}.minor{stroke:#dcd8d0}.major{stroke:#d3cfc6}.frame{stroke:#b3aea4}.tick{stroke:#121212}
+.guide{stroke:#b3aea4}.ring{stroke:#121212}.spark{fill:#1f9d55}
+@media (prefers-color-scheme:dark){.paper{fill:#101010}.minor{stroke:#191919}.major{stroke:#232323}.frame{stroke:#3a3a3a}.tick{stroke:#e8e4dc}.guide{stroke:#3a3a3a}.ring{stroke:#e8e4dc}.spark{fill:#3ddc84}}
+.tick{animation:in .5s ease .1s both}
+.guide{transform-box:fill-box;transform-origin:center;animation:grow .9s cubic-bezier(.65,0,.35,1) .2s both,rest 1s ease 2.4s forwards}
+.circ{animation:spin 1.1s cubic-bezier(.2,.8,.2,1) .4s both,rest 1s ease 2.4s forwards}
+.spark{transform-box:fill-box;transform-origin:center;animation:grow .6s cubic-bezier(.2,.8,.2,1) .7s both}
+.ring{stroke-dasharray:1 2;animation:draw 1.2s cubic-bezier(.65,0,.35,1) 1s both}
+@keyframes in{from{opacity:0}}
+@keyframes grow{from{transform:scale(0)}}
+@keyframes spin{from{opacity:0;transform:rotate(-40deg)}}
+@keyframes draw{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}
+@keyframes rest{to{opacity:.5}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}.ring{stroke-dashoffset:0}}
+</style>
+<defs>
+<pattern id="m" width="24" height="24" patternUnits="userSpaceOnUse"><path class="minor" d="M24 0H0V24" fill="none" stroke-width="1"/></pattern>
+<pattern id="M" width="120" height="120" patternUnits="userSpaceOnUse"><path class="major" d="M120 0H0V120" fill="none" stroke-width="1"/></pattern>
+</defs>
+<rect class="paper" width="1200" height="520"/>
+<rect width="1200" height="520" fill="url(#m)"/>
+<rect width="1200" height="520" fill="url(#M)"/>
+<rect class="frame" x="24.5" y="24.5" width="1151" height="471" fill="none" stroke-dasharray="4 4"/>
+<g class="tick" fill="none" stroke-width="1.5"><path d="M24 40V24H40"/><path d="M1160 24H1176V40"/><path d="M24 480V496H40"/><path d="M1176 480V496H1160"/></g>
+<g transform="translate(600 282) scale(1.9) translate(-100 -114)">
+ <g class="guide" fill="none" stroke-width=".55"><path d="M-60 114H260"/></g>
+ <g class="guide" fill="none" stroke-width=".55"><path d="M100 -14V242"/></g>
+ <g style="transform-origin:100px 114px"><circle class="guide circ" cx="100" cy="114" r="86" fill="none" stroke-width=".55" stroke-dasharray="2 3"/></g>
+ <path class="ring" pathLength="1" d="M58.32 70.84A60 60 0 1 0 141.68 70.84" fill="none" stroke-width="22" stroke-linecap="round"/>
+ <path class="spark" d="M100 14 106.11 43.89 136 50 106.11 56.11 100 86 93.89 56.11 64 50 93.89 43.89Z"/>
+</g>
+</svg>
