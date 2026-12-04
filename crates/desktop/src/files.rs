@@ -71,6 +71,7 @@ pub enum Msg {
     EmptyTrash,
     DropOn(PathBuf),
     DragEnd,
+    DragClear,
     Win(kit::Win),
     Ev(kit::WinEvent),
     Shot(iced::window::Screenshot),
@@ -1213,6 +1214,7 @@ fn update(s: &mut Files, m: Msg) -> Task<Msg> {
             | Msg::Ev(_)
             | Msg::Context(_)
             | Msg::DragEnd
+            | Msg::DragClear
             | Msg::Key(..)
     ) {
         s.menu = None;
@@ -1401,7 +1403,22 @@ fn update(s: &mut Files, m: Msg) -> Task<Msg> {
             s.drop_on(dir);
             return s.reload();
         }
-        Msg::DragEnd => s.drag = None,
+        // The release reaches the app both from the item under the pointer (a drop) and from
+        // the window; let the drop go first, then forget the drag.
+        Msg::DragEnd => {
+            return Task::perform(
+                async {
+                    let (tx, rx) = iced::futures::channel::oneshot::channel();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(80));
+                        let _ = tx.send(());
+                    });
+                    let _ = rx.await;
+                },
+                |_| Msg::DragClear,
+            );
+        }
+        Msg::DragClear => s.drag = None,
         Msg::Win(w) => return kit::win_task(w),
         Msg::Ev(kit::WinEvent::Focus(f)) => s.focused = f,
         Msg::Ev(kit::WinEvent::Escape) => return kit::win_task(kit::Win::Escape),
@@ -2002,7 +2019,7 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     let mut head = row![container(words).width(Length::Fill)].align_y(Alignment::Center).spacing(8);
     let small = |i: kit::Icon, label: &'static str, m: Msg| kit::icon_button(i, label, Some(m), p);
     if s.in_trash() {
-        head = head.push(small(kit::Icon::Copy, "Restore", Msg::Restore)).push(kit::ikey(
+        head = head.push(kit::ikey(kit::Icon::Update, "Restore", Key::Solid, Some(Msg::Restore), p)).push(kit::ikey(
             kit::Icon::Trash,
             "Empty trash",
             Key::Ghost,
