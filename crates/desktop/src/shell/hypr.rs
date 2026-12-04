@@ -137,12 +137,18 @@ pub fn relevant(line: &str) -> bool {
 /// Blocks, calling `on` for every relevant event; reconnects when the socket goes away.
 /// Returns when `on` returns false.
 pub fn listen(mut on: impl FnMut() -> bool) {
+    listen_lines(|line| !relevant(line) || on());
+}
+
+/// Blocks, calling `on` with every event line (`name>>data`); reconnects when the socket goes
+/// away. Returns when `on` returns false.
+pub fn listen_lines(mut on: impl FnMut(&str) -> bool) {
     loop {
         if let Some(path) = socket(".socket2.sock")
             && let Ok(s) = UnixStream::connect(path)
         {
             for line in BufReader::new(s).lines().map_while(Result::ok) {
-                if relevant(&line) && !on() {
+                if !on(&line) {
                     return;
                 }
             }

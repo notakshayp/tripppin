@@ -94,7 +94,16 @@ pub fn parse_pins(s: &str) -> Option<Vec<Pin>> {
 }
 
 fn short(s: &str) -> String {
-    s.chars().filter(|c| c.is_alphanumeric()).take(6).collect::<String>().to_uppercase()
+    super::wm::short_name(s)
+}
+
+/// The label under a pinned key: the one written in `dock.json`, unless that is an old name cut
+/// off mid-word ("BITWAR"), which is made again from the name.
+fn label_of(p: &Pin) -> String {
+    let given = p.label.to_uppercase();
+    let name = p.name.to_uppercase().replace(' ', "");
+    let cut = !given.is_empty() && given.len() < name.len() && name.starts_with(&given) && given.len() >= 5;
+    if given.is_empty() || cut { short(&p.name) } else { given }
 }
 
 /// Pinned apps in their order, then every other running app; at most [`MAX`].
@@ -111,7 +120,7 @@ pub fn merge(pins: &[Pin], clients: &[Client], focused: &str) -> Vec<Key> {
             };
             Key {
                 name: p.name.clone(),
-                label: if p.label.is_empty() { short(&p.name) } else { p.label.to_uppercase() },
+                label: label_of(p),
                 glyph: p.glyph.clone(),
                 pinned: true,
                 running: open(&class),

@@ -57,6 +57,9 @@ enum What {
         /// Toggle the app launcher (Super+D).
         #[arg(long)]
         apps: bool,
+        /// Toggle focus mode: the focused window takes the screen, the rest go on a shelf (Super+F).
+        #[arg(long)]
+        focus: bool,
     },
     /// Lock the screen (Wayland session lock; asks for the account password).
     Lock,
@@ -78,7 +81,7 @@ fn main() -> anyhow::Result<()> {
         What::Ask { prompt } => ask::run(prompt),
         What::Files { path } => files::run(path.as_deref()),
         What::Apps { query } => apps::run(query),
-        What::Shell { overview, layouts, apps } => shell::run_with(overview, layouts, apps),
+        What::Shell { overview, layouts, apps, focus } => shell::run_with(overview, layouts, apps, focus),
         What::Lock => lock::run(),
         What::Installer => installer::run(),
         What::Settings { page } => settings::run(page.as_deref()),

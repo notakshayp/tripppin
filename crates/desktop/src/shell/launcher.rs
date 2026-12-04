@@ -140,7 +140,7 @@ fn icon_in(name: &str) -> Option<PathBuf> {
 }
 
 fn short(s: &str) -> String {
-    s.chars().filter(|c| c.is_alphanumeric()).take(6).collect::<String>().to_uppercase()
+    super::wm::short_name(s)
 }
 
 /// Ours first (in their order), the rest by name; one entry per name, and none that duplicates ours.
