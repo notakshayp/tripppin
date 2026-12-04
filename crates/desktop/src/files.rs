@@ -14,7 +14,14 @@ const THUMB: u32 = 320;
 const THUMBS_AT_ONCE: usize = 4;
 const GAP: f32 = 12.0;
 const SIDEBAR: f32 = 200.0;
+const RAIL: f32 = 44.0;
 const DETAILS: f32 = 300.0;
+
+/// Widths of the places column and the details pane for a window `w` px wide: the places
+/// shrink to an icon rail under 640 px, the details pane hides under 1000 px.
+fn panes(w: f32) -> (f32, f32) {
+    (if w < 640.0 { RAIL } else { SIDEBAR }, if w < 1000.0 { 0.0 } else { DETAILS })
+}
 
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -45,7 +52,8 @@ pub enum Msg {
     Paste,
     AskEmpty,
     EmptyTrash,
-    Close,
+    Win(kit::Win),
+    Ev(kit::WinEvent),
     Shot(iced::window::Screenshot),
 }
 
@@ -205,7 +213,7 @@ fn date(secs: u64) -> String {
 }
 
 fn ellipsize(s: &str, n: usize) -> String {
-    if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
+    kit::ellipsize(s, n)
 }
 
 fn home() -> PathBuf {
@@ -322,6 +330,7 @@ pub struct Files {
     find: String,
     list_view: bool,
     win_w: f32,
+    focused: bool,
     edit: Mode_,
     note: String,
     clip: Option<PathBuf>,
@@ -345,6 +354,7 @@ pub fn run(path: Option<&str>) -> anyhow::Result<()> {
                 find: String::new(),
                 list_view: false,
                 win_w: 1280.0,
+                focused: true,
                 edit: Mode_::Browse,
                 note: String::new(),
                 clip: None,
@@ -358,7 +368,8 @@ pub fn run(path: Option<&str>) -> anyhow::Result<()> {
             };
             f.refresh_places();
             let t = f.after_load();
-            (f, Task::batch([t, crate::shot::take(Msg::Shot)]))
+            let size = iced::window::latest().and_then(iced::window::size).map(|sz| Msg::Resized(sz.width));
+            (f, Task::batch([t, size, crate::shot::take(Msg::Shot)]))
         },
         update,
         view,
@@ -372,9 +383,10 @@ pub fn run(path: Option<&str>) -> anyhow::Result<()> {
         Subscription::batch([
             keyboard::listen().map(Msg::Key),
             iced::window::resize_events().map(|(_, size)| Msg::Resized(size.width)),
+            kit::win_events().map(Msg::Ev),
         ])
     })
-    .window_size((1280.0, 800.0))
+    .window_size(crate::shot::size((1280.0, 800.0)))
     .run()?;
     Ok(())
 }
@@ -415,7 +427,8 @@ impl Files {
         if self.list_view {
             return 1;
         }
-        let w = self.win_w - SIDEBAR - DETAILS - 60.0;
+        let (side, det) = panes(self.win_w);
+        let w = self.win_w - side - det - 60.0;
         (((w + GAP) / (150.0 + GAP)) as usize).max(1)
     }
 
@@ -721,7 +734,9 @@ fn update(s: &mut Files, m: Msg) -> Task<Msg> {
             s.note = "TRASH EMPTIED".into();
             return s.reload();
         }
-        Msg::Close => return iced::exit(),
+        Msg::Win(w) => return kit::win_task(w),
+        Msg::Ev(kit::WinEvent::Focus(f)) => s.focused = f,
+        Msg::Ev(kit::WinEvent::Escape) => return kit::win_task(kit::Win::Escape),
         Msg::Shot(sh) => return crate::shot::save(sh),
     }
     Task::none()
@@ -848,22 +863,23 @@ fn flat(
 
 fn view(s: &Files) -> El<'_, Msg> {
     let p = s.mode.palette();
-    let body =
-        row![sidebar(s, p), kit::vrule(p.line), content(s, p), kit::vrule(p.line), details(s, p)].height(Length::Fill);
+    let (_, det) = panes(s.win_w);
+    let narrow = s.win_w < 760.0;
+    kit::set_layout(s.win_w < 900.0, narrow);
+    let mut body = row![sidebar(s, p), kit::vrule(p.line), content(s, p)];
+    if det > 0.0 {
+        body = body.push(kit::vrule(p.line)).push(details(s, p));
+    }
     container(column![
-        kit::title_strip(2, "Files", true, Some(Msg::Close), p),
+        kit::title_strip(2, "Files", s.focused, Msg::Win, p),
         tabs(s, p),
         toolbar(s, p),
         kit::rule(p.line),
-        body
+        body.height(Length::Fill)
     ])
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(p.panel)),
-        border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
-        ..Default::default()
-    })
+    .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
     .into()
 }
 
@@ -873,7 +889,10 @@ fn tabs<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         let on = i == s.active;
         let label = row![
             text(format!("{:02}", i + 1)).font(theme::LABEL).size(11.5).color(p.dim),
-            text(ellipsize(&t.name(), 18)).font(theme::LABEL).size(11.5).color(if on { p.text } else { p.muted }),
+            text(ellipsize(&t.name(), if s.win_w < 760.0 { 10 } else { 18 }))
+                .font(theme::LABEL)
+                .size(11.5)
+                .color(if on { p.text } else { p.muted }),
         ]
         .spacing(8);
         let cell = row![
@@ -884,7 +903,7 @@ fn tabs<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
                 Some(Msg::Tab(i))
             ),
             flat(
-                container(text("×").font(theme::LABEL).size(13).color(p.muted)).center(28).height(34),
+                container(kit::icon(kit::Icon::Close, 10.0, p.muted)).center(28).height(34),
                 None,
                 p.raised,
                 Some(Msg::CloseTab(i))
@@ -896,12 +915,13 @@ fn tabs<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         });
         r = r.push(cell).push(kit::vrule(p.line));
     }
-    r = r.push(flat(
-        container(text("+").font(theme::LABEL).size(13).color(p.text)).center(40).height(34),
+    let plus = flat(
+        container(kit::icon(kit::Icon::Plus, 12.0, p.text)).center(40).height(34),
         None,
         p.raised,
         Some(Msg::NewTab),
-    ));
+    );
+    r = r.push(kit::tip(plus, "New tab", p));
     column![
         container(r.height(34))
             .width(Length::Fill)
@@ -913,31 +933,37 @@ fn tabs<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
 
 fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     let t = s.tab();
-    let arrow = |g: &'static str, on: bool, m: Msg| {
-        flat(
-            container(text(g).font(theme::LABEL).size(12).color(if on { p.text } else { p.dim })).center(44).height(44),
-            None,
-            p.raised,
-            on.then_some(m),
+    let narrow = s.win_w < 760.0;
+    let arrow = |i: kit::Icon, label: &'static str, on: bool, m: Msg| {
+        kit::tip(
+            flat(
+                container(kit::icon(i, 15.0, if on { p.text } else { p.dim })).center(44).height(44),
+                None,
+                p.raised,
+                on.then_some(m),
+            ),
+            label,
+            p,
         )
     };
     let mut crumbs = breadcrumb(&t.path);
-    if crumbs.len() > 4 {
-        crumbs.drain(..crumbs.len() - 4);
+    let keep = if narrow { 2 } else { 4 };
+    if crumbs.len() > keep {
+        crumbs.drain(..crumbs.len() - keep);
     }
     let mut path = row![].align_y(Alignment::Center);
     let n = crumbs.len();
     for (i, (name, to)) in crumbs.into_iter().enumerate() {
         let last = i + 1 == n;
         path = path.push(flat(
-            text(name).font(theme::LABEL).size(12).color(if last { p.text } else { p.muted }),
+            text(ellipsize(&name, 18)).font(theme::LABEL).size(12).color(if last { p.text } else { p.muted }),
             None,
             p.raised,
             Some(Msg::Go(to)),
         ));
     }
     let find = row![
-        kit::label_c("Find", p.spark),
+        kit::icon(kit::Icon::Search, 14.0, p.spark),
         text_input("name or kind: photos, pdf, music", &s.find)
             .id(iced::widget::Id::new("files-find"))
             .on_input(Msg::Find)
@@ -948,38 +974,45 @@ fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     ]
     .spacing(10)
     .align_y(Alignment::Center)
-    .padding(Padding::from([0, 14]))
-    .width(340);
+    .padding(Padding::from([0, 14]));
     let seg = |label: &'static str, on: bool, i: usize| {
         flat(
             container(text(label).font(theme::LABEL).size(12).color(if on { p.text } else { p.muted }))
-                .padding(Padding::from([0, 14]))
+                .padding(Padding::from([0, if narrow { 4 } else { 14 }]))
                 .center_y(44),
             on.then_some(p.raised),
             p.raised,
             Some(Msg::View(i)),
         )
     };
-    row![
-        arrow("←", !t.back.is_empty(), Msg::Back),
+    let mut top = row![
+        arrow(kit::Icon::Back, "Back", !t.back.is_empty(), Msg::Back),
         kit::vrule(p.line),
-        arrow("→", !t.forward.is_empty(), Msg::Forward),
+        arrow(kit::Icon::Forward, "Forward", !t.forward.is_empty(), Msg::Forward),
         kit::vrule(p.line),
-        container(path).padding(Padding::from([0, 8])).center_y(44),
-        Space::new().width(Length::Fill),
-        kit::vrule(p.line),
-        find,
-        kit::vrule(p.line),
-        seg("GRID", !s.list_view, 0),
-        kit::vrule(p.line),
-        seg("LIST", s.list_view, 1),
-    ]
-    .height(44)
-    .align_y(Alignment::Center)
-    .into()
+        container(path).padding(Padding::from([0, 8])).center_y(44).width(Length::Fill).clip(true),
+    ];
+    let mut below = None;
+    if !narrow {
+        top = top.push(kit::vrule(p.line)).push(container(find).width(340).center_y(44));
+    } else {
+        below = Some(find);
+    }
+    top = top.push(kit::vrule(p.line));
+    top = top.push(seg("GRID", !s.list_view, 0)).push(kit::vrule(p.line)).push(seg("LIST", s.list_view, 1));
+    let top = top.height(44).align_y(Alignment::Center);
+    match below {
+        Some(find) => {
+            column![top, kit::rule(p.line), container(find).height(36).width(Length::Fill).center_y(36)].into()
+        }
+        None => top.into(),
+    }
 }
 
 fn sidebar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
+    if panes(s.win_w).0 == RAIL {
+        return sidebar_rail(s, p);
+    }
     let mut col = column![];
     for (name, path, n) in &s.places {
         let on = s.tab().path == *path;
@@ -1048,6 +1081,44 @@ fn sidebar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     container(scrollable(col)).width(SIDEBAR).height(Length::Fill).into()
 }
 
+/// The places as a column of icons, each with a tooltip.
+fn sidebar_rail<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
+    let mut col = column![];
+    for (name, path, _) in &s.places {
+        let on = s.tab().path == *path;
+        let i = match *name {
+            "Home" => kit::Icon::Home,
+            "Desktop" => kit::Icon::Display,
+            "Documents" => kit::Icon::File,
+            "Downloads" => kit::Icon::Download,
+            "Photos" => kit::Icon::Image,
+            "Music" => kit::Icon::Music,
+            _ => kit::Icon::Trash,
+        };
+        let b = flat(
+            container(kit::icon(i, 16.0, if on { p.text } else { p.muted })).center(Length::Fill),
+            on.then_some(p.raised),
+            p.raised,
+            Some(Msg::Go(path.clone())),
+        )
+        .width(Length::Fill)
+        .height(38);
+        col = col.push(kit::tip(b, *name, p));
+    }
+    for (name, path) in &s.devices {
+        let b = flat(
+            container(kit::icon(kit::Icon::Folder, 16.0, p.spark)).center(Length::Fill),
+            None,
+            p.raised,
+            Some(Msg::Go(path.clone())),
+        )
+        .width(Length::Fill)
+        .height(38);
+        col = col.push(kit::tip(b, name.clone(), p));
+    }
+    container(scrollable(col)).width(RAIL).height(Length::Fill).into()
+}
+
 fn glyph_block(kind: Kind, ext: &str, size: f32, big: bool, p: &'static Palette) -> El<'static, Msg> {
     let g = text(kind.glyph()).font(theme::LABEL_BOLD).size(if big { 40 } else { 22 }).color(if kind == Kind::Folder {
         p.signal
@@ -1094,16 +1165,25 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     } else {
         format!("{} MATCHES · FOUND BY NAME OR KIND · ON THIS COMPUTER", vis.len())
     };
-    let mut head = row![kit::mono(status, 11.0, p.muted)].align_y(Alignment::Center).spacing(14);
+    let mut words = column![kit::mono(status, 11.0, p.muted)].spacing(2);
     if !s.note.is_empty() {
-        head = head.push(kit::mono(format!("· {}", s.note), 11.0, p.spark));
+        words = words.push(kit::mono(format!("· {}", s.note), 11.0, p.spark));
     }
-    head = head.push(Space::new().width(Length::Fill));
-    let small = |label: &'static str, m: Msg| kit::key(label, Key::Ghost, Some(m), p);
+    let mut head = row![container(words).width(Length::Fill)].align_y(Alignment::Center).spacing(8);
+    let small = |i: kit::Icon, label: &'static str, m: Option<Msg>| kit::ikey(i, label, Key::Ghost, m, p);
+    // With the details pane hidden, rename and trash live here.
+    if panes(s.win_w).1 == 0.0 {
+        let has = s.tab().sel.is_some();
+        head = head.push(small(kit::Icon::File, "Rename", has.then_some(Msg::Rename))).push(small(
+            kit::Icon::Trash,
+            "Trash",
+            has.then_some(Msg::Trash),
+        ));
+    }
     if s.in_trash() {
-        head = head.push(small("Empty trash", Msg::AskEmpty));
+        head = head.push(small(kit::Icon::Trash, "Empty trash", Some(Msg::AskEmpty)));
     } else {
-        head = head.push(small("New folder", Msg::NewFolder));
+        head = head.push(small(kit::Icon::Plus, "New folder", Some(Msg::NewFolder)));
     }
 
     let mut col = column![head].spacing(14);
@@ -1122,8 +1202,8 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
                             .size(12)
                             .padding(0)
                             .style(bare_input(p)),
-                        kit::key("OK", Key::Solid, Some(Msg::Submit), p),
-                        kit::key("Cancel", Key::Ghost, Some(Msg::Cancel), p),
+                        kit::ikey(kit::Icon::Check, "OK", Key::Solid, Some(Msg::Submit), p),
+                        kit::ikey(kit::Icon::Close, "Cancel", Key::Ghost, Some(Msg::Cancel), p),
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center),
@@ -1139,10 +1219,13 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
             col = col.push(
                 container(
                     row![
-                        kit::label_c(format!("Delete {} items forever?", count(&trash_dir().join("files"))), p.signal),
-                        Space::new().width(Length::Fill),
-                        kit::key("Empty trash", Key::Signal, Some(Msg::EmptyTrash), p),
-                        kit::key("Cancel", Key::Ghost, Some(Msg::Cancel), p),
+                        container(kit::label_c(
+                            format!("Delete {} items forever?", count(&trash_dir().join("files"))),
+                            p.signal
+                        ))
+                        .width(Length::Fill),
+                        kit::ikey(kit::Icon::Trash, "Empty trash", Key::Signal, Some(Msg::EmptyTrash), p),
+                        kit::ikey(kit::Icon::Close, "Cancel", Key::Ghost, Some(Msg::Cancel), p),
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center),
@@ -1168,12 +1251,16 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         grid(s, &vis, sel, p)
     };
     col = col.push(scrollable(list).height(Length::Fill).width(Length::Fill));
-    container(col.padding(Padding::from([18, 20]))).width(Length::Fill).height(Length::Fill).into()
+    container(col.padding(if s.win_w < 760.0 { Padding::from([12, 12]) } else { Padding::from([18, 20]) }))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 fn grid<'a>(s: &'a Files, vis: &[&'a Entry], sel: Option<&PathBuf>, p: &'static Palette) -> El<'a, Msg> {
     let cols = s.cols();
-    let w = s.win_w - SIDEBAR - DETAILS - 60.0;
+    let (side, det) = panes(s.win_w);
+    let w = s.win_w - side - det - 60.0;
     let tile = ((w - GAP * (cols as f32 - 1.0)) / cols as f32).floor().max(80.0) - 4.0;
     let mut rows = column![].spacing(GAP);
     for chunk in vis.chunks(cols) {
@@ -1207,28 +1294,36 @@ fn grid<'a>(s: &'a Files, vis: &[&'a Entry], sel: Option<&PathBuf>, p: &'static 
     rows.into()
 }
 
-fn list_rows<'a>(_s: &'a Files, vis: &[&'a Entry], sel: Option<&PathBuf>, p: &'static Palette) -> El<'a, Msg> {
+fn list_rows<'a>(s: &'a Files, vis: &[&'a Entry], sel: Option<&PathBuf>, p: &'static Palette) -> El<'a, Msg> {
     let cell = |t: String, w: Length, c: Color| text(t).font(theme::LABEL).size(11.5).color(c).width(w);
-    let mut col = column![
-        row![
-            cell("NAME".into(), Length::FillPortion(5), p.dim),
-            cell("SIZE".into(), Length::FillPortion(2), p.dim),
-            cell("MODIFIED".into(), Length::FillPortion(2), p.dim),
-            cell("KIND".into(), Length::FillPortion(2), p.dim),
-        ]
-        .padding(Padding::from([8, 12])),
-        kit::rule(p.line_strong)
-    ];
+    let narrow = s.win_w < 760.0;
+    let mut head =
+        row![cell("NAME".into(), Length::FillPortion(5), p.dim), cell("SIZE".into(), Length::FillPortion(2), p.dim),];
+    if !narrow {
+        head = head.push(cell("MODIFIED".into(), Length::FillPortion(2), p.dim)).push(cell(
+            "KIND".into(),
+            Length::FillPortion(2),
+            p.dim,
+        ));
+    }
+    let mut col = column![head.padding(Padding::from([8, 12])), kit::rule(p.line_strong)];
     for e in vis {
         let on = sel == Some(&e.path);
         let fg = if on { p.text } else { p.muted };
-        let r = row![
-            cell(e.name.clone(), Length::FillPortion(5), p.text).wrapping(text::Wrapping::None),
-            cell(if e.is_dir { "—".into() } else { human(e.size) }, Length::FillPortion(2), fg),
-            cell(e.modified.map(date).unwrap_or_default(), Length::FillPortion(2), fg),
-            cell(e.kind.name().to_uppercase(), Length::FillPortion(2), fg),
-        ]
-        .padding(Padding::from([9, 12]));
+        let mut r = row![
+            container(cell(e.name.clone(), Length::Fill, p.text).wrapping(text::Wrapping::None))
+                .clip(true)
+                .width(Length::FillPortion(5)),
+            cell(if e.is_dir { "-".into() } else { human(e.size) }, Length::FillPortion(2), fg),
+        ];
+        if !narrow {
+            r = r.push(cell(e.modified.map(date).unwrap_or_default(), Length::FillPortion(2), fg)).push(cell(
+                e.kind.name().to_uppercase(),
+                Length::FillPortion(2),
+                fg,
+            ));
+        }
+        let r = r.padding(Padding::from([9, 12]));
         let r = container(r).style(move |_| container::Style {
             background: on.then_some(Background::Color(p.raised)),
             border: Border { color: if on { p.signal } else { Color::TRANSPARENT }, width: 0.0, radius: 0.0.into() },
@@ -1303,8 +1398,8 @@ fn details<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     ]
     .height(44);
     let tools = row![
-        kit::key("Rename", Key::Ghost, entry.map(|_| Msg::Rename), p),
-        kit::key("Trash", Key::Ghost, entry.map(|_| Msg::Trash), p),
+        kit::ikey(kit::Icon::File, "Rename", Key::Ghost, entry.map(|_| Msg::Rename), p),
+        kit::ikey(kit::Icon::Trash, "Trash", Key::Ghost, entry.map(|_| Msg::Trash), p),
     ]
     .spacing(8)
     .padding(Padding::from([10, 14]));

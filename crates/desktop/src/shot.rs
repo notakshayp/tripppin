@@ -15,6 +15,17 @@ pub fn target() -> Option<std::path::PathBuf> {
     TARGET.get().cloned()
 }
 
+/// The window size to open at: `TRIPPPIN_SHOT_SIZE=WxH` overrides `default` (for checking layouts).
+pub fn size(default: (f32, f32)) -> (f32, f32) {
+    std::env::var("TRIPPPIN_SHOT_SIZE")
+        .ok()
+        .and_then(|v| {
+            let (w, h) = v.split_once('x')?;
+            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+        })
+        .unwrap_or(default)
+}
+
 /// A task that waits for the first frames, then captures the window and hands it to `done`.
 pub fn take<M: Send + 'static>(done: fn(window::Screenshot) -> M) -> Task<M> {
     if target().is_none() {
