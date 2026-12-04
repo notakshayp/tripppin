@@ -1397,8 +1397,20 @@ fn perform(action: &Action, cancel: &AtomicBool, ui: &mut dyn Ui) -> String {
 /// After an install: opens the apps it added, so "install chromium" ends with it on screen.
 fn open_installed(args: &Value, session: &mut Session, ui: &mut dyn Ui) -> String {
     let names: Vec<String> = args["names"].as_str().unwrap_or("").split_whitespace().map(String::from).collect();
+    let names: Vec<String> = names.iter().map(|n| crate::apk::resolve(n)).collect();
     let apps = crate::apps::of_packages(&names);
     if apps.is_empty() {
+        let siblings: Vec<String> = names
+            .iter()
+            .flat_map(|n| ["qt", "gtk"].map(|s| format!("{n}-{s}")))
+            .filter(|n| crate::apk::search(n).iter().any(|p| &p.name == n))
+            .collect();
+        if !siblings.is_empty() {
+            return format!(
+                "No app with a window came with it: it is the command-line version. The window version is {}; install that with pkg_add.",
+                siblings.join(" or ")
+            );
+        }
         return "No app with a window came with it (it's a command-line program or a library).".into();
     }
     apps.iter()
@@ -1618,7 +1630,7 @@ mod tests {
         }
         let mut s = session_with(h);
         s.turns[0].start = 5;
-        let d = compact(&mut s, 10_500).unwrap();
+        let d = compact(&mut s, 10_900).unwrap();
         assert_eq!(d.steps, ["exec", "exec", "exec"], "the earlier request's step and the two oldest current ones");
         let roles: Vec<String> = s.history.iter().map(|m| m.0["role"].as_str().unwrap().to_string()).collect();
         assert_eq!(roles, ["system", "user", "assistant", "user", "assistant", "tool", "assistant", "tool"]);

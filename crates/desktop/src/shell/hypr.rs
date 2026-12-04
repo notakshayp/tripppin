@@ -42,6 +42,19 @@ pub fn request(cmd: &str) -> std::io::Result<String> {
     Ok(out)
 }
 
+/// The focused monitor's width in logical pixels.
+pub fn monitor_width() -> Option<f32> {
+    parse_monitor_width(&request("j/monitors").ok()?)
+}
+
+pub fn parse_monitor_width(s: &str) -> Option<f32> {
+    let v = json(s);
+    let all = v.as_array()?;
+    let m = all.iter().find(|m| m["focused"].as_bool().unwrap_or(false)).or_else(|| all.first())?;
+    let scale = m["scale"].as_f64().filter(|s| *s > 0.0).unwrap_or(1.0);
+    Some((m["width"].as_f64()? / scale) as f32)
+}
+
 /// `hyprctl dispatch <args>`.
 pub fn dispatch(args: &str) {
     let _ = request(&format!("dispatch {args}"));
@@ -169,6 +182,13 @@ mod tests {
         let got = parse_clients(c);
         assert_eq!(got.len(), 2);
         assert_eq!(got[1], Client { class: "Code".into(), title: "d".into(), workspace: 2 });
+    }
+
+    #[test]
+    fn reads_the_monitor_width_in_logical_pixels() {
+        let m = r#"[{"width":1920,"scale":1.0,"focused":false},{"width":2880,"scale":2.0,"focused":true}]"#;
+        assert_eq!(parse_monitor_width(m), Some(1440.0));
+        assert_eq!(parse_monitor_width("[]"), None);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! surface that closes them on an outside click.
 
 use super::dictate::{self, Dictation};
+use super::launcher::{self, Launcher};
 use super::notify::{self, Note};
 use super::{desk, dock, hypr, overview, short_date, status};
 use crate::kit::{self, El};
@@ -41,7 +42,9 @@ const NOTE_H: f32 = 128.0;
 const LOG_SHOWN: usize = 3;
 const MENU_W: u32 = 200;
 const MENU_ROW: u32 = 36;
-const MENU_ITEMS: usize = 5;
+const MENU_ITEMS: usize = 6;
+/// Between the pinned apps and the other running ones in the dock.
+const SEP_W: f32 = 8.0;
 
 /// How long a tick is: the bar's clock, the files it polls and the status all hang off it.
 const TICK: std::time::Duration = std::time::Duration::from_secs(2);
@@ -91,6 +94,10 @@ enum Kind {
     Dictate,
     /// The desktops overview, full screen.
     Overview,
+    /// The app launcher, full screen.
+    Launcher,
+    /// The menu a right-click on a dock key opens.
+    DockMenu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,6 +150,10 @@ struct Shell {
     desk_id: Id,
     /// The desktops overview, while it is open: its surface and state.
     ov: Option<(Id, overview::Overview)>,
+    /// The app launcher, while it is open.
+    apps: Option<(Id, Launcher)>,
+    /// The dock key whose menu is open.
+    dock_menu: Option<usize>,
 }
 
 impl Shell {
@@ -169,7 +180,7 @@ impl Shell {
             keys: Vec::new(),
             icons: HashMap::new(),
             hover: None,
-            scales: vec![Spring::new(1.0); dock::MAX],
+            scales: vec![Spring::new(1.0); dock::MAX + 1],
             st: status::Status::default(),
             updates: 0,
             notified: 0,
@@ -183,6 +194,8 @@ impl Shell {
             desk: desk::Desk::default(),
             desk_id,
             ov: None,
+            apps: None,
+            dock_menu: None,
         };
         s.rebuild_keys();
         let dock = Task::done(Msg::NewLayerShell {
@@ -390,12 +403,50 @@ enum Msg {
     /// `tripppin-desktop shell --overview` was run: open the overview, or close it.
     OvToggle,
     Ov(overview::Ev),
+    /// `tripppin-desktop shell --apps` (or the dock's last key): open the launcher, or close it.
+    AppsToggle,
+    Apps(launcher::Ev),
+    /// A right-click on a dock key.
+    DockMenu(usize),
+    DockAct(DockAct),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DockAct {
+    TogglePin(usize),
+    Close(usize),
 }
 
 /// The overview's messages are handled here; everything else is `update_main`.
 fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
     match m {
         Msg::OvToggle => return ov_toggle(s),
+        Msg::AppsToggle => return apps_toggle(s),
+        Msg::Apps(ev) => {
+            let Some((id, l)) = &mut s.apps else { return Task::none() };
+            let id = *id;
+            let moved = matches!(ev, launcher::Ev::Key(_));
+            match l.update(ev) {
+                launcher::Act::Close => {
+                    s.apps = None;
+                    return window::close(id);
+                }
+                launcher::Act::Pinned => {
+                    s.pins = dock::load_pins();
+                    s.rebuild_keys();
+                }
+                launcher::Act::None => {}
+            }
+            if moved && let Some((_, l)) = &s.apps {
+                return l.follow().map(Msg::Apps);
+            }
+            return Task::none();
+        }
+        Msg::DockMenu(i) => return open_dock_menu(s, i),
+        Msg::DockAct(a) => {
+            let t = dock_act(s, a);
+            return Task::batch([t, s.close_panel()]);
+        }
         Msg::Ov(ev) => {
             let Some((id, o)) = &mut s.ov else { return Task::none() };
             let id = *id;
@@ -417,10 +468,129 @@ fn ov_fetch() -> Task<Msg> {
     Task::perform(async { overview::fetch() }, |d| Msg::Ov(overview::Ev::Data(d)))
 }
 
+fn apps_toggle(s: &mut Shell) -> Task<Msg> {
+    if let Some((id, _)) = s.apps.take() {
+        return window::close(id);
+    }
+    let mut closing = Task::none();
+    if let Some((id, _)) = s.ov.take() {
+        closing = window::close(id);
+    }
+    let id = Id::unique();
+    s.surfaces.insert(id, Kind::Launcher);
+    s.apps = Some((id, Launcher::new(s.mode)));
+    let settings = NewLayerShellSettings {
+        size: Some((0, 0)),
+        layer: Layer::Overlay,
+        anchor: Anchor::all(),
+        exclusive_zone: Some(-1),
+        keyboard_interactivity: KeyboardInteractivity::Exclusive,
+        namespace: Some("tripppin-apps".into()),
+        ..Default::default()
+    };
+    closing.chain(Task::done(Msg::NewLayerShell { settings, id })).chain(Launcher::load().map(Msg::Apps))
+}
+
+/// Where a dock key starts, from the left edge of the keys.
+fn key_x(keys: &[dock::Key], i: usize) -> f32 {
+    (0..i)
+        .map(|j| {
+            let sep = j + 1 < keys.len() && keys[j].pinned && !keys[j + 1].pinned;
+            KEY_W + if sep { SEP_W } else { 1.0 }
+        })
+        .sum()
+}
+
+fn dock_menu_rows(k: &dock::Key) -> usize {
+    1 + usize::from(k.running)
+}
+
+fn open_dock_menu(s: &mut Shell, i: usize) -> Task<Msg> {
+    if s.open.is_some() {
+        return s.close_panel();
+    }
+    let Some(k) = s.keys.get(i) else { return Task::none() };
+    let rows = dock_menu_rows(k) as u32;
+    let width = hypr::monitor_width().unwrap_or(1920.0);
+    let plate_left = (width - DOCK_SURFACE.0 as f32) / 2.0 + 8.0;
+    let left = (plate_left + key_x(&s.keys, i) + KEY_W / 2.0 - MENU_W as f32 / 2.0).max(4.0);
+    let (catcher, menu) = (Id::unique(), Id::unique());
+    s.surfaces.insert(catcher, Kind::Catcher);
+    s.surfaces.insert(menu, Kind::DockMenu);
+    s.dock_menu = Some(i);
+    s.open = Some(Open { ids: vec![catcher, menu], quick: menu, log: menu });
+    let new = |settings, id| Task::done(Msg::NewLayerShell { settings, id });
+    new(
+        NewLayerShellSettings {
+            size: Some((0, 0)),
+            layer: Layer::Overlay,
+            anchor: Anchor::all(),
+            exclusive_zone: Some(-1),
+            keyboard_interactivity: KeyboardInteractivity::Exclusive,
+            namespace: Some("tripppin-catcher".into()),
+            ..Default::default()
+        },
+        catcher,
+    )
+    .chain(new(
+        NewLayerShellSettings {
+            size: Some((MENU_W + SHADOW, MENU_ROW * rows + rows + SHADOW)),
+            layer: Layer::Overlay,
+            anchor: Anchor::Bottom | Anchor::Left,
+            exclusive_zone: Some(-1),
+            margin: Some((0, 0, DOCK_SURFACE.1 as i32 + 4, left as i32)),
+            keyboard_interactivity: KeyboardInteractivity::None,
+            namespace: Some("tripppin-menu".into()),
+            ..Default::default()
+        },
+        menu,
+    ))
+}
+
+fn dock_act(s: &mut Shell, a: DockAct) -> Task<Msg> {
+    match a {
+        DockAct::TogglePin(i) => {
+            let Some(k) = s.keys.get(i) else { return Task::none() };
+            let pin = if k.pinned {
+                dock::Pin {
+                    name: k.name.clone(),
+                    exec: k.exec.clone(),
+                    class: k.class.clone(),
+                    label: k.label.clone(),
+                    glyph: k.glyph.clone(),
+                }
+            } else {
+                // A running app that isn't pinned: its launcher says how to start it again.
+                launcher::scan().into_iter().find(|a| a.class.eq_ignore_ascii_case(&k.class)).map_or_else(
+                    || dock::Pin {
+                        name: k.name.clone(),
+                        exec: k.class.to_lowercase(),
+                        class: k.class.clone(),
+                        label: k.label.clone(),
+                        glyph: None,
+                    },
+                    |a| a.pin(),
+                )
+            };
+            dock::toggle_pin(pin);
+            s.pins = dock::load_pins();
+            s.rebuild_keys();
+        }
+        DockAct::Close(i) => {
+            if let Some(k) = s.keys.get(i) {
+                let class = k.class.clone();
+                std::thread::spawn(move || hypr::dispatch(&format!("closewindow class:^({class})$")));
+            }
+        }
+    }
+    Task::none()
+}
+
 fn ov_toggle(s: &mut Shell) -> Task<Msg> {
     if let Some((id, _)) = s.ov.take() {
         return window::close(id);
     }
+    let closing = s.apps.take().map_or_else(Task::none, |(id, _)| window::close(id));
     let id = Id::unique();
     s.surfaces.insert(id, Kind::Overview);
     s.ov = Some((id, overview::Overview::new(s.mode)));
@@ -433,7 +603,7 @@ fn ov_toggle(s: &mut Shell) -> Task<Msg> {
         namespace: Some("tripppin-overview".into()),
         ..Default::default()
     };
-    Task::done(Msg::NewLayerShell { settings, id }).chain(ov_fetch())
+    closing.chain(Task::done(Msg::NewLayerShell { settings, id })).chain(ov_fetch())
 }
 
 fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
@@ -515,6 +685,9 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             s.hover = h;
         }
         Msg::DockClick(i) => {
+            if i >= s.keys.len() {
+                return apps_toggle(s);
+            }
             let Some(k) = s.keys.get(i) else { return Task::none() };
             let (class, exec, running) = (k.class.clone(), k.exec.clone(), k.running);
             // A little press: shrink, then spring back.
@@ -682,7 +855,11 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
         window::close_events().map(Msg::WindowClosed),
         Subscription::run(desk::arrange_events).map(Msg::Desk),
         s.desk.subscription().map(Msg::Desk),
-        Subscription::run(|| iced::futures::StreamExt::map(overview::requests("tripppin-shell"), |_| Msg::OvToggle)),
+        Subscription::run(|| {
+            iced::futures::StreamExt::map(overview::requests("tripppin-shell"), |line| {
+                if line == "apps" { Msg::AppsToggle } else { Msg::OvToggle }
+            })
+        }),
     ];
     if s.desk.arranging {
         subs.push(event::listen_with(|e, _, _| match e {
@@ -695,6 +872,9 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
     }
     if let Some((_, o)) = &s.ov {
         subs.push(overview::subscription(o, true).map(Msg::Ov));
+    }
+    if let Some((_, l)) = &s.apps {
+        subs.push(launcher::subscription(l, true).map(Msg::Apps));
     }
     if s.scales.iter().any(Spring::moving) || s.dict.spring.moving() {
         subs.push(window::frames().map(Msg::Frame));
@@ -790,6 +970,11 @@ fn view(s: &Shell, id: Id) -> El<'_, Msg> {
             Some((_, o)) => overview::view(o).map(Msg::Ov),
             None => Space::new().into(),
         },
+        Some(Kind::Launcher) => match &s.apps {
+            Some((_, l)) => launcher::view(l).map(Msg::Apps),
+            None => Space::new().into(),
+        },
+        Some(Kind::DockMenu) => dock_menu(s),
     }
 }
 
@@ -935,10 +1120,23 @@ fn dock_view(s: &Shell) -> El<'_, Msg> {
     let mut keys = row![].height(Length::Fill);
     for (i, k) in s.keys.iter().enumerate() {
         if i > 0 {
-            keys = keys.push(kit::vrule(p.line));
+            keys = keys.push(if k.pinned || !s.keys[i - 1].pinned {
+                kit::vrule(p.line)
+            } else {
+                // A hairline between the pinned apps and the ones that are just running.
+                container(container(Space::new().width(1).height(Length::Fill)).style(move |_| fill(p.line_strong)))
+                    .width(SEP_W)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .padding(Padding::from([10.0, 0.0]))
+                    .into()
+            });
         }
         keys = keys.push(dock_key(s, i, k));
     }
+    // The last key opens the launcher with every app.
+    keys = keys.push(kit::vrule(p.line));
+    keys = keys.push(all_apps_key(s, s.keys.len()));
     let plate = container(keys).width(DOCK_W as f32).height(DOCK_H as f32).style(move |_| container::Style {
         background: Some(Background::Color(p.panel)),
         border: line(p.line_strong),
@@ -1007,9 +1205,67 @@ fn dock_key<'a>(s: &'a Shell, i: usize, k: &'a dock::Key) -> El<'a, Msg> {
             })
             .on_press(Msg::DockClick(i)),
     )
+    .on_right_press(Msg::DockMenu(i))
     .on_enter(Msg::Hover(Some(i)))
     .on_exit(Msg::Hover(None))
     .into()
+}
+
+fn all_apps_key(s: &Shell, i: usize) -> El<'_, Msg> {
+    let p = s.p();
+    let scale = s.scales[i].value.max(0.0);
+    let size = 34.0 * scale;
+    let art = container(text("[::]").font(LABEL_BOLD).size(13.0 * scale.max(0.5)).color(p.text))
+        .width(size)
+        .height(size)
+        .center(Length::Shrink)
+        .style(move |_| container::Style { border: line(p.text), ..Default::default() });
+    let art = container(art).width(42).height(42).center(Length::Shrink);
+    let body = container(column![art, kit::mono("ALL", 9.0, p.muted)].spacing(2).align_x(Alignment::Center))
+        .center(Length::Fill);
+    mouse_area(
+        button(body)
+            .width(KEY_W)
+            .height(Length::Fill)
+            .padding(0)
+            .style(move |_, st| button::Style {
+                background: matches!(st, button::Status::Hovered | button::Status::Pressed)
+                    .then_some(Background::Color(p.raised)),
+                text_color: p.text,
+                ..Default::default()
+            })
+            .on_press(Msg::DockClick(i)),
+    )
+    .on_enter(Msg::Hover(Some(i)))
+    .on_exit(Msg::Hover(None))
+    .into()
+}
+
+fn dock_menu(s: &Shell) -> El<'_, Msg> {
+    let p = s.p();
+    let Some((i, k)) = s.dock_menu.and_then(|i| Some((i, s.keys.get(i)?))) else { return Space::new().into() };
+    let mut items = vec![(if k.pinned { "UNPIN" } else { "PIN TO DOCK" }, DockAct::TogglePin(i), p.text)];
+    if k.running {
+        items.push(("CLOSE", DockAct::Close(i), p.signal));
+    }
+    let mut col = column![];
+    for (n, (name, act, c)) in items.into_iter().enumerate() {
+        if n > 0 {
+            col = col.push(kit::rule(p.line));
+        }
+        col = col.push(
+            flat(
+                container(kit::mono(name, 11.0, c)).padding(Padding::from([0.0, 16.0])).center_y(Length::Fill),
+                p,
+                Some(Msg::DockAct(act)),
+            )
+            .width(Length::Fill)
+            .height(MENU_ROW),
+        );
+    }
+    container(kit::floating(col, p).width(MENU_W as f32))
+        .padding(Padding { right: SHADOW as f32, bottom: SHADOW as f32, ..Padding::ZERO })
+        .into()
 }
 
 /// The panel's shell: a floating body with room right and below for the gap and shadow.
@@ -1229,6 +1485,7 @@ fn log(s: &Shell) -> El<'_, Msg> {
 fn menu(s: &Shell) -> El<'_, Msg> {
     let p = s.p();
     let items: [(&str, &str); MENU_ITEMS] = [
+        ("ALL APPS", "tripppin-desktop shell --apps"),
         ("ABOUT", "tripppin-desktop settings about"),
         ("SETTINGS", "tripppin-desktop settings"),
         ("LOCK", "tripppin-desktop lock || loginctl lock-session"),
@@ -1240,7 +1497,7 @@ fn menu(s: &Shell) -> El<'_, Msg> {
         if i > 0 {
             col = col.push(kit::rule(p.line));
         }
-        let c = if i >= 3 { p.signal } else { p.text };
+        let c = if i >= 4 { p.signal } else { p.text };
         col = col.push(
             flat(
                 container(kit::mono(name, 11.0, c)).padding(Padding::from([0.0, 16.0])).center_y(Length::Fill),

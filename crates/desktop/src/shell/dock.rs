@@ -2,14 +2,14 @@
 //! with each app's icon found the way a launcher would (`Icon=` in its `.desktop` file).
 
 use super::hypr::Client;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// The dock has F1 to F9.
-pub const MAX: usize = 9;
+/// Eight app keys (F1 to F8) and the all-apps key after them.
+pub const MAX: usize = 8;
 
 /// One pinned app, as written in `dock.json`.
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Pin {
     pub name: String,
     /// The command to launch it.
@@ -21,7 +21,7 @@ pub struct Pin {
     #[serde(default)]
     pub label: String,
     /// Drawn as a square glyph tile instead of an icon.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glyph: Option<String>,
 }
 
@@ -36,6 +36,8 @@ pub struct Key {
     pub exec: String,
     pub running: bool,
     pub focused: bool,
+    /// Whether it is in the pin list (as opposed to just running).
+    pub pinned: bool,
 }
 
 fn pin(name: &str, exec: &str, class: &str, label: &str, glyph: Option<&str>) -> Pin {
@@ -57,7 +59,34 @@ pub fn defaults() -> Vec<Pin> {
 /// The pinned apps: `dock.json` if it holds a list, the defaults otherwise.
 pub fn load_pins() -> Vec<Pin> {
     let path = trip::paths::config_dir().join("dock.json");
-    std::fs::read_to_string(path).ok().and_then(|s| parse_pins(&s)).filter(|p| !p.is_empty()).unwrap_or_else(defaults)
+    std::fs::read_to_string(path).ok().and_then(|s| parse_pins(&s)).unwrap_or_else(defaults)
+}
+
+/// `pins` with `p` added, or removed when a pin of that name (or window class) is already there.
+pub fn toggled(mut pins: Vec<Pin>, p: Pin) -> Vec<Pin> {
+    let same = |q: &Pin| {
+        q.name.eq_ignore_ascii_case(&p.name) || (!p.class.is_empty() && q.class.eq_ignore_ascii_case(&p.class))
+    };
+    if pins.iter().any(same) {
+        pins.retain(|q| !same(q));
+    } else {
+        pins.push(p);
+    }
+    pins
+}
+
+/// Writes the pin list where the dock reads it.
+pub fn save_pins(pins: &[Pin]) {
+    let dir = trip::paths::config_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(json) = serde_json::to_string_pretty(pins) {
+        let _ = std::fs::write(dir.join("dock.json"), json);
+    }
+}
+
+/// Pins `p`, or unpins it when it is pinned.
+pub fn toggle_pin(p: Pin) {
+    save_pins(&toggled(load_pins(), p));
 }
 
 pub fn parse_pins(s: &str) -> Option<Vec<Pin>> {
@@ -84,6 +113,7 @@ pub fn merge(pins: &[Pin], clients: &[Client], focused: &str) -> Vec<Key> {
                 name: p.name.clone(),
                 label: if p.label.is_empty() { short(&p.name) } else { p.label.to_uppercase() },
                 glyph: p.glyph.clone(),
+                pinned: true,
                 running: open(&class),
                 focused: is_focused(&class),
                 class,
@@ -102,6 +132,7 @@ pub fn merge(pins: &[Pin], clients: &[Client], focused: &str) -> Vec<Key> {
             class: c.class.clone(),
             exec: String::new(),
             running: true,
+            pinned: false,
             focused: is_focused(&c.class),
         });
     }
@@ -120,7 +151,7 @@ fn app_dirs() -> Vec<PathBuf> {
 }
 
 /// `Icon=` and `StartupWMClass=` from a launcher file's main section.
-fn icon_of(text: &str) -> (Option<String>, Option<String>) {
+pub(super) fn icon_of(text: &str) -> (Option<String>, Option<String>) {
     let (mut icon, mut wm, mut main) = (None, None, false);
     for line in text.lines().map(str::trim) {
         if line.starts_with('[') {
@@ -165,7 +196,7 @@ pub fn find_icon(name: &str) -> Option<PathBuf> {
     find_icon_in(Path::new("/usr/share"), name)
 }
 
-fn find_icon_in(share: &Path, name: &str) -> Option<PathBuf> {
+pub(super) fn find_icon_in(share: &Path, name: &str) -> Option<PathBuf> {
     if name.starts_with('/') {
         return Path::new(name).exists().then(|| PathBuf::from(name));
     }
@@ -187,6 +218,16 @@ fn find_icon_in(share: &Path, name: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn pinning_toggles_by_name_or_class() {
+        let pins = toggled(defaults(), pin("VLC", "vlc", "vlc", "VLC", None));
+        assert_eq!(pins.len(), 8);
+        let pins = toggled(pins, pin("vlc", "vlc", "", "", None));
+        assert_eq!(pins.len(), 7);
+        let pins = toggled(pins, pin("Other", "x", "firefox", "", None));
+        assert!(pins.iter().all(|p| p.name != "Firefox"));
+    }
+
     fn client(class: &str) -> Client {
         Client { class: class.into(), title: String::new(), workspace: 1 }
     }
@@ -206,12 +247,11 @@ mod tests {
     #[test]
     fn other_running_apps_follow_the_pins_and_the_dock_stops_at_nine() {
         let clients: Vec<Client> = (0..6).map(|i| client(&format!("app{i}"))).collect();
-        let keys = merge(&defaults(), &clients, "app1");
+        let keys = merge(&defaults(), &clients, "app0");
         assert_eq!(keys.len(), MAX);
         assert_eq!(keys[7].class, "app0");
-        assert!(keys[7].exec.is_empty() && keys[7].running);
-        assert!(keys[8].focused);
-        assert_eq!(keys[8].label, "APP1");
+        assert!(keys[7].exec.is_empty() && keys[7].running && !keys[7].pinned);
+        assert!(keys[0].pinned);
     }
 
     #[test]

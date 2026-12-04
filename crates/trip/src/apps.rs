@@ -25,6 +25,9 @@ fn dirs() -> Vec<PathBuf> {
         d.push(PathBuf::from(home).join(".local/share/applications"));
     }
     d.push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    if let Some(home) = std::env::var_os("HOME") {
+        d.push(PathBuf::from(home).join(".local/share/flatpak/exports/share/applications"));
+    }
     d
 }
 
@@ -136,7 +139,10 @@ fn pick(all: &[Entry], query: &str) -> Result<Entry, String> {
 
 /// Opens `e` in the session and waits for its window. `Ok` says it's on screen.
 pub fn open(e: &Entry) -> Result<String, String> {
-    if std::env::var_os("SWAYSOCK").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+    if std::env::var_os("SWAYSOCK").is_none()
+        && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none()
+        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+    {
         return Err("there's no screen session here (this is a text console), so apps can't open.".into());
     }
     use std::os::unix::process::CommandExt;
@@ -206,6 +212,11 @@ struct Window {
 }
 
 fn windows() -> Option<Vec<Window>> {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        let out =
+            crate::quiet::run(crate::quiet::command("hyprctl").args(["clients", "-j"]), Duration::from_secs(5)).ok()?;
+        return Some(hypr_windows(&serde_json::from_slice::<Value>(&out.stdout).ok()?));
+    }
     let out =
         crate::quiet::run(crate::quiet::command("swaymsg").args(["-t", "get_tree", "-r"]), Duration::from_secs(5))
             .ok()?;
@@ -213,6 +224,20 @@ fn windows() -> Option<Vec<Window>> {
     let mut all = Vec::new();
     collect(&tree, &mut all);
     Some(all)
+}
+
+/// Windows from `hyprctl clients -j`.
+fn hypr_windows(clients: &Value) -> Vec<Window> {
+    clients
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let pid = c.get("pid")?.as_u64()?;
+            let app = c.get("class").and_then(Value::as_str).unwrap_or("").to_lowercase();
+            Some(Window { pid, app })
+        })
+        .collect()
 }
 
 /// The process ids of every window sway shows.
@@ -248,10 +273,16 @@ fn is_of(w: &Window, e: &Entry) -> bool {
 /// Brings `e`'s window to the front when it already has one.
 fn focus_existing(e: &Entry) -> Option<String> {
     let w = windows()?.into_iter().find(|w| is_of(w, e))?;
-    let _ = crate::quiet::run(
-        crate::quiet::command("swaymsg").arg(format!("[pid={}] focus, fullscreen enable", w.pid)),
-        Duration::from_secs(5),
-    );
+    let mut cmd = if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        let mut c = crate::quiet::command("hyprctl");
+        c.args(["dispatch", "focuswindow", &format!("pid:{}", w.pid)]);
+        c
+    } else {
+        let mut c = crate::quiet::command("swaymsg");
+        c.arg(format!("[pid={}] focus, fullscreen enable", w.pid));
+        c
+    };
+    let _ = crate::quiet::run(&mut cmd, Duration::from_secs(5));
     Some(format!("{} was already open; it's in front now.", e.name))
 }
 
@@ -283,6 +314,13 @@ mod tests {
         assert_eq!(pick(&all, "fire").unwrap().id, "firefox");
         assert!(pick(&all, "vlc").unwrap_err().contains("Installed apps: Chromium, Firefox, Calculator"));
         assert!(pick(&[], "vlc").unwrap_err().contains("no apps"));
+    }
+
+    #[test]
+    fn reads_hyprland_clients() {
+        let w = hypr_windows(&serde_json::json!([{"pid": 5, "class": "VLC"}, {"class": "x"}]));
+        assert_eq!(w.len(), 1);
+        assert_eq!((w[0].pid, w[0].app.as_str()), (5, "vlc"));
     }
 
     #[test]

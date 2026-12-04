@@ -150,7 +150,22 @@ const ALIASES: &[(&str, &str)] = &[
     ("office", "libreoffice"),
     ("word", "libreoffice"),
     ("excel", "libreoffice"),
+    // On Alpine plain `vlc` is the command-line player; the window one is vlc-qt.
+    ("vlc", "vlc-qt"),
+    ("vlc media player", "vlc-qt"),
+    ("vlc-media-player", "vlc-qt"),
+    ("obs", "obs-studio"),
+    ("telegram", "telegram-desktop"),
+    ("libre office", "libreoffice"),
+    ("powerpoint", "libreoffice"),
+    ("photoshop", "gimp"),
 ];
+
+/// The package a requested name means on this system (`vlc` is `vlc-qt`), or the name itself.
+pub fn resolve(name: &str) -> String {
+    let lower = name.trim().to_lowercase();
+    ALIASES.iter().find(|(asked, _)| *asked == lower).map_or_else(|| name.to_string(), |(_, pkg)| (*pkg).to_string())
+}
 
 pub fn search(query: &str) -> Vec<Pkg> {
     let q = query.trim();
@@ -240,6 +255,7 @@ pub fn which(cmd: &str) -> bool {
 }
 
 pub fn add_command(names: &[String]) -> String {
+    let names: Vec<String> = names.iter().map(|n| resolve(n)).collect();
     format!("{}apk add --no-progress {}", privilege(), names.join(" "))
 }
 
@@ -250,6 +266,14 @@ pub fn del_command(names: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gui_names_resolve() {
+        assert_eq!(resolve("vlc"), "vlc-qt");
+        assert_eq!(resolve("VLC"), "vlc-qt");
+        assert_eq!(resolve("gimp"), "gimp");
+        assert!(add_command(&["vlc".into(), "curl".into()]).ends_with("apk add --no-progress vlc-qt curl"));
+    }
 
     #[test]
     fn splits_names_and_versions() {

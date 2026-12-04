@@ -54,6 +54,9 @@ enum What {
         /// Show the layout keypad for the focused desktop.
         #[arg(long)]
         layouts: bool,
+        /// Toggle the app launcher (Super+D).
+        #[arg(long)]
+        apps: bool,
     },
     /// Lock the screen (Wayland session lock; asks for the account password).
     Lock,
@@ -75,7 +78,7 @@ fn main() -> anyhow::Result<()> {
         What::Ask { prompt } => ask::run(prompt),
         What::Files { path } => files::run(path.as_deref()),
         What::Apps { query } => apps::run(query),
-        What::Shell { overview, layouts } => shell::run_with(overview, layouts),
+        What::Shell { overview, layouts, apps } => shell::run_with(overview, layouts, apps),
         What::Lock => lock::run(),
         What::Installer => installer::run(),
         What::Settings { page } => settings::run(page.as_deref()),

@@ -4,10 +4,11 @@
 // The drawing is Linux-only; on other systems the parts it uses (and their tests) still build.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-mod dictate;
 mod desk;
+mod dictate;
 mod dock;
 mod hypr;
+mod launcher;
 mod layouts;
 mod notify;
 mod overlay;
@@ -33,7 +34,13 @@ pub fn run() -> anyhow::Result<()> {
 }
 
 /// What `tripppin-desktop shell` was asked: the shell itself, or one of its overlays.
-pub fn run_with(overview: bool, layouts: bool) -> anyhow::Result<()> {
+pub fn run_with(overview: bool, layouts: bool, apps: bool) -> anyhow::Result<()> {
+    if apps {
+        if overlay::toggle_running_apps() {
+            return Ok(());
+        }
+        return overlay::run_apps();
+    }
     if layouts {
         return overlay::run_layouts();
     }

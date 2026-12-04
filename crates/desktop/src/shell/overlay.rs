@@ -4,6 +4,7 @@
 //! On Linux both are full-screen Wayland layer surfaces. Elsewhere they are plain windows with
 //! sample data, so they can be previewed with `--shot`.
 
+use super::launcher::{self, Launcher};
 use super::layouts::{self, Keypad};
 use super::overview::{self, Act, Overview};
 use crate::theme::{self, Mode};
@@ -21,6 +22,11 @@ pub fn toggle_running_overview() -> bool {
     overview::signal("tripppin-shell", "overview")
 }
 
+/// Asks a running shell (or standalone launcher) to toggle the app launcher.
+pub fn toggle_running_apps() -> bool {
+    overview::signal("tripppin-shell", "apps")
+}
+
 #[cfg(target_os = "linux")]
 fn settings() -> Settings {
     Settings {
@@ -36,6 +42,78 @@ fn settings() -> Settings {
         default_font: theme::UI,
         ..Default::default()
     }
+}
+
+// ---- the app launcher, alone ------------------------------------------------------------
+
+struct AppsApp(Launcher);
+
+#[cfg_attr(target_os = "linux", to_layer_message)]
+#[derive(Debug, Clone)]
+enum AppsMsg {
+    Ev(launcher::Ev),
+    /// A line from the socket: the launcher toggles, so it closes.
+    Sock(String),
+}
+
+fn apps_boot() -> (AppsApp, Task<AppsMsg>) {
+    (AppsApp(Launcher::new(Mode::load())), Launcher::load().map(AppsMsg::Ev))
+}
+
+fn apps_update(a: &mut AppsApp, m: AppsMsg) -> Task<AppsMsg> {
+    match m {
+        AppsMsg::Ev(ev) => {
+            let moved = matches!(ev, launcher::Ev::Key(_));
+            if a.0.update(ev) != launcher::Act::None {
+                return iced::exit();
+            }
+            if moved {
+                return a.0.follow().map(AppsMsg::Ev);
+            }
+        }
+        AppsMsg::Sock(_) => return iced::exit(),
+        #[cfg(target_os = "linux")]
+        _ => {}
+    }
+    Task::none()
+}
+
+fn apps_view(a: &AppsApp) -> iced::Element<'_, AppsMsg> {
+    launcher::view(&a.0).map(AppsMsg::Ev)
+}
+
+fn apps_subs(a: &AppsApp) -> Subscription<AppsMsg> {
+    #[allow(unused_mut)]
+    let mut subs = vec![launcher::subscription(&a.0, true).map(AppsMsg::Ev)];
+    #[cfg(target_os = "linux")]
+    subs.push(Subscription::run(|| iced::futures::StreamExt::map(overview::requests("tripppin-shell"), AppsMsg::Sock)));
+    Subscription::batch(subs)
+}
+
+pub fn run_apps() -> anyhow::Result<()> {
+    #[cfg(target_os = "linux")]
+    iced_layershell::application(apps_boot, || "tripppin-apps".to_string(), apps_update, apps_view)
+        .subscription(apps_subs)
+        .theme(|a: &AppsApp| Some(theme::iced_theme(a.0.mode)))
+        .style(|a: &AppsApp, _| iced::theme::Style {
+            background_color: iced::Color::TRANSPARENT,
+            text_color: a.0.mode.palette().text,
+        })
+        .settings(settings())
+        .font(theme::INTER)
+        .font(theme::MONO)
+        .run()?;
+    #[cfg(not(target_os = "linux"))]
+    iced::application(apps_boot, apps_update, apps_view)
+        .title("Apps")
+        .theme(|a: &AppsApp| theme::iced_theme(a.0.mode))
+        .font(theme::INTER)
+        .font(theme::MONO)
+        .default_font(theme::UI)
+        .subscription(apps_subs)
+        .window_size((1440.0, 900.0))
+        .run()?;
+    Ok(())
 }
 
 // ---- the overview, alone ----------------------------------------------------------------
