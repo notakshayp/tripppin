@@ -169,3 +169,55 @@ fn a_chat_remembers_earlier_requests_and_prose_counts_as_a_reply() {
         assert!(second.contains("my name is Ann") && second.contains("Nice to meet you, Ann."));
     });
 }
+
+#[test]
+fn a_large_model_may_answer_in_words_and_gets_its_own_reply_room() {
+    isolated("a_large_model_may_answer_in_words_and_gets_its_own_reply_room", || {
+        let file = std::env::temp_dir().join(format!("trip-harness-large-{}.txt", std::process::id()));
+        let path = file.to_string_lossy().into_owned();
+        let (url, seen) = server(vec![
+            Turn::Call("write_file", json!({"path": path, "content": "hi"})),
+            // No tool call: with tool_choice auto, prose is the answer.
+            Turn::Text("Wrote it."),
+        ]);
+        let dir = std::path::PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join("tripppin");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("ai"),
+            format!("url={url}\nmodel=big\nkey=\ncontext=200000\nmax_output=16384\ntools=yes\nreasoning=yes\n"),
+        )
+        .unwrap();
+        let mut s = Session::new("test");
+        s.ask("write hi to a file");
+        let done = agent::run(&mut s, &AtomicBool::new(false), &mut Quiet).unwrap();
+        assert_eq!(done.answer, "Wrote it.");
+        let bodies = seen.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        for b in bodies.iter() {
+            assert_eq!(b["tool_choice"], "auto");
+            assert_eq!(b["max_tokens"], 16_384);
+            // Not OpenRouter, so no `reasoning` setting is sent.
+            assert!(b.get("reasoning").is_none());
+        }
+        // No plan and nothing dropped: the large model gets no notebook riding on its turns.
+        assert!(!messages(&bodies[1]).contains("TASK NOTEBOOK"));
+        let _ = std::fs::remove_file(file);
+    });
+}
+
+#[test]
+fn a_small_model_is_made_to_call_tools_and_gets_the_notebook() {
+    isolated("a_small_model_is_made_to_call_tools_and_gets_the_notebook", || {
+        let (url, seen) =
+            server(vec![Turn::Call("note", json!({"text": "a fact"})), Turn::Call("reply", json!({"message": "ok"}))]);
+        use_server(&url);
+        let mut s = Session::new("test");
+        s.ask("remember a fact");
+        agent::run(&mut s, &AtomicBool::new(false), &mut Quiet).unwrap();
+        let bodies = seen.lock().unwrap();
+        assert!(bodies.iter().all(|b| b["tool_choice"] == "required"));
+        // The context wasn't reported: a guess of 32K gives a quarter of it to the reply.
+        assert!(bodies.iter().all(|b| b["max_tokens"] == 8_192));
+        assert!(messages(&bodies[1]).contains("TASK NOTEBOOK"));
+    });
+}

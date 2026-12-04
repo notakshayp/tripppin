@@ -21,8 +21,8 @@ use trip::providers::{self, RemoteModel};
 use trip::session::{self, Session};
 use trip::tools::{Confirm, Decision};
 
-/// Chats reopened on start.
-const REOPEN: usize = 4;
+/// The search box in the history list.
+const HIST_SEARCH: &str = "history-search";
 /// Where the agent starts summarising old turns (see `COMPACT_AT_PERCENT` in the agent).
 const SUMMARISES_AT: usize = 85;
 const MEMORY_CELLS: usize = 20;
@@ -532,6 +532,7 @@ pub enum Msg {
     PickClose,
     PickTab(usize),
     PickQuery(String),
+    PickPref(picker::Pref),
     PickLocals(Vec<trip::models::LocalModel>),
     PickListed(String, Result<Vec<RemoteModel>, String>),
     PickUse(String),
@@ -541,6 +542,47 @@ pub enum Msg {
     /// A selection or caret move in a read-only text (item, slot).
     Sel(usize, usize, text_editor::Action),
     CopyItem(usize),
+    /// Opens or closes the list of past chats.
+    HistOpen,
+    HistClose,
+    HistQuery(String),
+    HistListed(Vec<session::Summary>),
+    /// Opens a past chat in a tab (or goes to the tab that has it).
+    HistPick(String),
+    /// Asks "delete this chat?"; `HistDelete` is the yes.
+    HistAsk(String),
+    HistCancel,
+    HistDelete(String),
+}
+
+/// The list of past chats over the tab bar.
+struct Hist {
+    all: Vec<session::Summary>,
+    query: String,
+    loading: bool,
+    /// The chat whose delete is waiting for a yes.
+    confirm: Option<String>,
+}
+
+/// Where the open tabs are remembered, next to the saved chats.
+fn tabs_file() -> std::path::PathBuf {
+    let dir = session::dir();
+    dir.parent().map(std::path::Path::to_path_buf).unwrap_or(dir).join("ask-tabs.json")
+}
+
+/// What `ask-tabs.json` holds: the open chats in tab order, and the one in front.
+#[derive(Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct OpenTabs {
+    #[serde(default)]
+    open: Vec<String>,
+    #[serde(default)]
+    active: Option<String>,
+}
+
+impl OpenTabs {
+    fn parse(json: &str) -> Self {
+        serde_json::from_str(json).unwrap_or_default()
+    }
 }
 
 /// The model list over the composer: this computer's models, and each connected provider's.
@@ -572,6 +614,11 @@ pub struct Ask {
     /// Whether this window is the focused one, for the strip colour.
     win_focus: bool,
     side_open: bool,
+    hist: Option<Hist>,
+    /// Whether to remember the open tabs (not for the demo or screenshots).
+    remember: bool,
+    /// What `ask-tabs.json` holds now, to write only on a change.
+    remembered: String,
 }
 
 pub fn run(prompt: Option<String>, widget: bool) -> anyhow::Result<()> {
@@ -621,6 +668,9 @@ impl Ask {
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
             side_open: false,
+            hist: None,
+            remember: std::env::var_os("TRIPPPIN_ASK_DEMO").is_none() && crate::shot::target().is_none(),
+            remembered: String::new(),
         };
         trip::dictate::listen_at(trip::dictate::ask_socket_path(), a.focused.clone(), |p| {
             bus().tx.unbounded_send(Msg::Dictated(p)).is_ok()
@@ -629,28 +679,68 @@ impl Ask {
             a.demo();
             return a;
         }
-        // Newest first from `list`; tabs read oldest to newest.
-        let mut saved: Vec<Session> = session::list(40)
-            .into_iter()
-            .filter(|s| s.source == "gui" && s.turns > 0)
-            .take(REOPEN)
-            .filter_map(|s| session::load(&s.id))
-            .collect();
-        saved.reverse();
-        for s in saved {
+        // Only the chats that were open when this window last changed; the rest are in History.
+        let open = OpenTabs::parse(&std::fs::read_to_string(tabs_file()).unwrap_or_default());
+        let mut front = None;
+        for sid in &open.open {
+            let Some(s) = session::load(sid).filter(|s| s.source == "gui" && !s.turns.is_empty()) else { continue };
+            if open.active.as_ref() == Some(sid) {
+                front = Some(a.tabs.len());
+            }
             let id = a.id();
             a.tabs.push(Tab::resume(id, s));
         }
         if a.tabs.is_empty() {
             a.new_tab();
         }
-        a.active = a.tabs.len() - 1;
+        a.active = front.unwrap_or(a.tabs.len() - 1);
+        a.remembered = a.open_tabs_json();
         a
     }
 
     fn id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// The ids of the chats in the tabs (a chat that has not been answered yet has none), as JSON.
+    fn open_tabs_json(&self) -> String {
+        let ids = |t: &Tab| t.session.as_ref().map(|s| s.id.clone());
+        let open = OpenTabs {
+            open: self.tabs.iter().filter_map(ids).collect(),
+            active: self.tabs.get(self.active).and_then(ids),
+        };
+        serde_json::to_string(&open).unwrap_or_default()
+    }
+
+    /// Writes which chats are open, when that changed.
+    fn remember_tabs(&mut self) {
+        if !self.remember {
+            return;
+        }
+        let now = self.open_tabs_json();
+        if now == self.remembered {
+            return;
+        }
+        let file = tabs_file();
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if std::fs::write(&file, &now).is_ok() {
+            self.remembered = now;
+        }
+    }
+
+    /// Opens a saved chat in a tab, or goes to the tab that already has it.
+    fn open_chat(&mut self, sid: &str) {
+        if let Some(i) = self.tabs.iter().position(|t| t.session.as_ref().is_some_and(|s| s.id == sid)) {
+            self.active = i;
+            return;
+        }
+        let Some(s) = session::load(sid) else { return };
+        let id = self.id();
+        self.tabs.push(Tab::resume(id, s));
+        self.active = self.tabs.len() - 1;
     }
 
     fn new_tab(&mut self) {
@@ -812,6 +902,7 @@ fn update(a: &mut Ask, m: Msg) -> Task<Msg> {
     let task = step(a, m);
     if !quiet {
         a.sync();
+        a.remember_tabs();
     }
     task
 }
@@ -892,6 +983,66 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
             a.pop = None;
             return iced::widget::operation::focus(COMPOSER);
         }
+        Msg::HistOpen => {
+            if a.hist.take().is_some() {
+                return iced::widget::operation::focus(COMPOSER);
+            }
+            a.pop = None;
+            a.hist = Some(Hist { all: Vec::new(), query: String::new(), loading: true, confirm: None });
+            return Task::batch([
+                iced::widget::operation::focus(HIST_SEARCH),
+                Task::perform(
+                    async { session::list(200).into_iter().filter(|s| s.source == "gui").collect::<Vec<_>>() },
+                    Msg::HistListed,
+                ),
+            ]);
+        }
+        Msg::HistClose => {
+            a.hist = None;
+            return iced::widget::operation::focus(COMPOSER);
+        }
+        Msg::HistQuery(q) => {
+            if let Some(h) = a.hist.as_mut() {
+                h.query = q;
+                h.confirm = None;
+            }
+        }
+        Msg::HistListed(l) => {
+            if let Some(h) = a.hist.as_mut() {
+                h.all = l;
+                h.loading = false;
+            }
+        }
+        Msg::HistPick(sid) => {
+            a.hist = None;
+            a.open_chat(&sid);
+            return iced::widget::operation::focus(COMPOSER);
+        }
+        Msg::HistAsk(sid) => {
+            if let Some(h) = a.hist.as_mut() {
+                h.confirm = Some(sid);
+            }
+        }
+        Msg::HistCancel => {
+            if let Some(h) = a.hist.as_mut() {
+                h.confirm = None;
+            }
+        }
+        Msg::HistDelete(sid) => {
+            // A chat in a tab may still be answering and would save itself again: close it first.
+            let open = a.tabs.iter().any(|t| t.session.as_ref().is_some_and(|s| s.id == sid));
+            if let Some(h) = a.hist.as_mut().filter(|_| !open && !sid.contains('/')) {
+                let dir = session::dir();
+                let _ = std::fs::remove_file(dir.join(format!("{sid}.json")));
+                let _ = std::fs::remove_file(dir.join(format!("{sid}.md")));
+                h.all.retain(|s| s.id != sid);
+                h.confirm = None;
+            }
+        }
+        Msg::Win(kit::Win::Escape) if a.hist.is_some() => {
+            a.hist = None;
+            return iced::widget::operation::focus(COMPOSER);
+        }
         Msg::Win(w) => return kit::win_task(w),
         Msg::Side => a.side_open = !a.side_open,
         Msg::PickOpen => {
@@ -938,6 +1089,7 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
             }
             pop.loading = false;
         }
+        Msg::PickPref(pref) => picker::apply(pref),
         Msg::PickQuery(q) => {
             if let Some(pop) = a.pop.as_mut() {
                 pop.query = q;
@@ -1028,6 +1180,7 @@ fn subscription(a: &Ask) -> Subscription<Msg> {
             match key.as_ref() {
                 keyboard::Key::Character("t") => Some(Msg::New),
                 keyboard::Key::Character("w") => Some(Msg::CloseActive),
+                keyboard::Key::Character("h") => Some(Msg::HistOpen),
                 keyboard::Key::Named(keyboard::key::Named::Tab) => Some(Msg::Next),
                 _ => None,
             }
@@ -1084,7 +1237,24 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() });
-    let Some(pop) = &a.pop else { return base.into() };
+    let base: El<'_, Msg> = match &a.hist {
+        Some(h) => {
+            let side = if kit::compact() { 12.0 } else { 32.0 };
+            stack![
+                base,
+                mouse_area(Space::new().width(Length::Fill).height(Length::Fill)).on_press(Msg::HistClose),
+                container(opaque(history(a, h, p)))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::End)
+                    .align_y(Alignment::Start)
+                    .padding(Padding { top: 76.0, right: side, bottom: 12.0, left: side }),
+            ]
+            .into()
+        }
+        None => base.into(),
+    };
+    let Some(pop) = &a.pop else { return base };
     // The list sits above the composer's model key; a click anywhere else closes it.
     let side = if kit::compact() { 12.0 } else { 32.0 };
     stack![
@@ -1179,7 +1349,7 @@ fn popover<'a>(pop: &'a Pop, p: &'static Palette) -> El<'a, Msg> {
             .filter(|(u, _)| *u == pop.sources[pop.tab - 1].url)
             .map(|(_, m)| m.as_str())
             .unwrap_or("");
-        picker::list(&pop.models, &pop.query, current, 300.0, Msg::PickQuery, Msg::PickUse, p)
+        picker::list(&pop.models, &pop.query, current, 300.0, Msg::PickQuery, Msg::PickUse, Msg::PickPref, p)
     };
     let mut c = column![head, tabs, body].spacing(12);
     if pop.sources.is_empty() && pop.tab == 0 {
@@ -1195,6 +1365,98 @@ fn popover<'a>(pop: &'a Pop, p: &'static Palette) -> El<'a, Msg> {
         c = c.push(text(pop.note.to_uppercase()).font(LABEL).size(crate::theme::T_LABEL).color(p.signal));
     }
     container(kit::floating(c.padding(14), p)).max_width(580).into()
+}
+
+/// The past chats: a search box, then newest first with a delete key on each.
+fn history<'a>(a: &'a Ask, h: &'a Hist, p: &'static Palette) -> El<'a, Msg> {
+    let head = row![
+        kit::icon(kit::Icon::History, 15.0, p.muted),
+        container(kit::label("History", p)).width(Length::Fill),
+        kit::ikey(kit::Icon::Close, "Close", Key::Ghost, Some(Msg::HistClose), p),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    let input = text_input("search past chats", &h.query)
+        .id(HIST_SEARCH)
+        .on_input(Msg::HistQuery)
+        .font(LABEL)
+        .size(12)
+        .padding(Padding::from([11, 12]))
+        .style(move |_, _| text_input::Style {
+            background: Background::Color(p.inset),
+            border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
+            icon: p.muted,
+            placeholder: p.dim,
+            value: p.text,
+            selection: Color { a: 0.35, ..p.signal },
+        });
+    let search = row![kit::icon(kit::Icon::Search, 16.0, p.muted), container(input).width(Length::Fill)]
+        .spacing(10)
+        .align_y(Alignment::Center);
+    let q = h.query.trim().to_lowercase();
+    let now = session::now_secs();
+    let mut rows = column![].width(Length::Fill);
+    let mut shown = 0;
+    for s in h.all.iter().filter(|s| q.is_empty() || s.title.to_lowercase().contains(&q)) {
+        shown += 1;
+        let open = a.tabs.iter().any(|t| t.session.as_ref().is_some_and(|x| x.id == s.id));
+        let turns = if s.turns == 1 { "1 turn".to_string() } else { format!("{} turns", s.turns) };
+        let title = if s.title.trim().is_empty() { "Untitled chat" } else { s.title.trim() };
+        let info = column![
+            text(kit::ellipsize(title, 56)).font(UI).size(crate::theme::T_BODY).color(p.text),
+            text(
+                format!("{} · {}{}", session::when(s.started, now), turns, if open { " · open" } else { "" })
+                    .to_uppercase()
+            )
+            .font(LABEL)
+            .size(crate::theme::T_LABEL)
+            .color(p.muted),
+        ]
+        .spacing(3)
+        .width(Length::Fill);
+        let face = button(info)
+            .width(Length::Fill)
+            .padding(Padding::from([9, 12]))
+            .style(move |_, st| button::Style {
+                background: matches!(st, button::Status::Hovered).then_some(Background::Color(p.raised)),
+                text_color: p.text,
+                ..Default::default()
+            })
+            .on_press(Msg::HistPick(s.id.clone()));
+        let end: El<'a, Msg> = if h.confirm.as_deref() == Some(s.id.as_str()) {
+            row![
+                kit::key("Delete", Key::Signal, Some(Msg::HistDelete(s.id.clone())), p),
+                kit::key("Keep", Key::Ghost, Some(Msg::HistCancel), p),
+            ]
+            .spacing(8)
+            .into()
+        } else if open {
+            kit::tip(
+                kit::icon_button(kit::Icon::Trash, "Delete", None, p),
+                "Close the tab first to delete this chat",
+                p,
+            )
+        } else {
+            kit::icon_button(kit::Icon::Trash, "Delete chat", Some(Msg::HistAsk(s.id.clone())), p)
+        };
+        rows = rows
+            .push(
+                row![face, container(end).padding(Padding { right: 8.0, ..Padding::ZERO })].align_y(Alignment::Center),
+            )
+            .push(kit::rule(p.line));
+    }
+    let empty = if h.loading {
+        Some("LOADING...")
+    } else if shown == 0 {
+        Some(if h.all.is_empty() { "NO PAST CHATS YET." } else { "NO CHAT MATCHES." })
+    } else {
+        None
+    };
+    if let Some(t) = empty {
+        rows = rows.push(container(kit::mono(t, crate::theme::T_LABEL, p.muted)).padding(14));
+    }
+    let c = column![head, search, container(scrollable(rows)).height(Length::Fixed(360.0))].spacing(12);
+    container(kit::floating(c.padding(14), p)).max_width(560).into()
 }
 
 fn tab_bar<'a>(a: &'a Ask, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
@@ -1274,7 +1536,22 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
             .center_y(Length::Fill)
             .into()
     };
-    container(row![tabs, end].height(40))
+    let hc = if a.hist.is_some() { p.signal } else { p.text };
+    let mut hrow = row![kit::icon(kit::Icon::History, 15.0, hc)].spacing(8).align_y(Alignment::Center);
+    if !narrow && !kit::compact() {
+        hrow = hrow.push(text("HISTORY").font(LABEL).size(crate::theme::T_LABEL).color(hc));
+    }
+    let hist = button(container(hrow).center_y(Length::Fill))
+        .width(Length::Shrink)
+        .height(Length::Fill)
+        .padding(Padding::from([0, 12]))
+        .style(move |_, s| button::Style {
+            background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
+            ..Default::default()
+        })
+        .on_press(Msg::HistOpen);
+    let hist = kit::tip(hist, "History: past chats (Ctrl H)", p);
+    container(row![tabs, kit::vrule(p.line_strong), hist, end].height(40))
         .height(40)
         .style(move |_| container::Style { background: Some(Background::Color(p.inset)), ..Default::default() })
         .into()
@@ -1553,7 +1830,7 @@ fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
         .height(Length::Fill)
         .style(move |_, s| button::Style { background: hover(s), ..Default::default() })
         .on_press(Msg::PickOpen);
-    let model = kit::tip(model, format!("Model: {label}. Click to switch"), p);
+    let model = kit::tip(model, format!("Model: {label} · {}. Click to switch", trip::model::tier_label()), p);
     let mic = button(container(kit::icon(kit::Icon::Mic, 16.0, p.text)).center(Length::Fill))
         .width(52)
         .height(Length::Fill)
@@ -1714,9 +1991,21 @@ mod tests {
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
             side_open: false,
+            hist: None,
+            remember: false,
+            remembered: String::new(),
         };
         a.close(0);
         assert_eq!(a.tabs.len(), 1);
         assert_ne!(a.tabs[0].id, 1);
+    }
+
+    #[test]
+    fn open_tabs_round_trip_and_bad_files_mean_none() {
+        let t = OpenTabs { open: vec!["a".into(), "b".into()], active: Some("b".into()) };
+        let json = serde_json::to_string(&t).unwrap();
+        assert!(OpenTabs::parse(&json) == t);
+        assert!(OpenTabs::parse("garbage").open.is_empty());
+        assert!(OpenTabs::parse("{}").active.is_none());
     }
 }

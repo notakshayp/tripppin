@@ -346,6 +346,9 @@ pub struct Saved {
     pub key: String,
     /// The chosen model's context in tokens; 0 when unknown.
     pub context: usize,
+    pub max_output: usize,
+    pub tools: Option<bool>,
+    pub reasoning: Option<bool>,
 }
 
 fn saved_file() -> std::path::PathBuf {
@@ -358,7 +361,18 @@ pub fn parse_saved(text: &str) -> Vec<Saved> {
             let mut f = l.split('\t');
             let (url, model, key) = (f.next()?, f.next()?, f.next()?);
             let context = f.next().and_then(|c| c.trim().parse().ok()).unwrap_or(0);
-            (!url.is_empty()).then(|| Saved { url: url.into(), model: model.into(), key: key.into(), context })
+            let max_output = f.next().and_then(|c| c.trim().parse().ok()).unwrap_or(0);
+            let tools = f.next().and_then(|c| crate::model::tri(c.trim()));
+            let reasoning = f.next().and_then(|c| crate::model::tri(c.trim()));
+            (!url.is_empty()).then(|| Saved {
+                url: url.into(),
+                model: model.into(),
+                key: key.into(),
+                context,
+                max_output,
+                tools,
+                reasoning,
+            })
         })
         .collect()
 }
@@ -375,12 +389,26 @@ pub fn saved_for(url: &str) -> Option<Saved> {
 pub fn save(e: &Endpoint) -> std::io::Result<()> {
     use std::io::Write;
     let mut all: Vec<Saved> = saved().into_iter().filter(|s| s.url != e.url).collect();
-    all.push(Saved { url: e.url.clone(), model: e.model.clone(), key: e.key.clone(), context: e.context });
+    all.push(Saved {
+        url: e.url.clone(),
+        model: e.model.clone(),
+        key: e.key.clone(),
+        context: e.context,
+        max_output: e.max_output,
+        tools: e.tools,
+        reasoning: e.reasoning,
+    });
     let file = saved_file();
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let text: String = all.iter().map(|s| format!("{}\t{}\t{}\t{}\n", s.url, s.model, s.key, s.context)).collect();
+    let text: String = all
+        .iter()
+        .map(|s| {
+            let (t, r) = (crate::model::tri_word(s.tools), crate::model::tri_word(s.reasoning));
+            format!("{}\t{}\t{}\t{}\t{}\t{t}\t{r}\n", s.url, s.model, s.key, s.context, s.max_output)
+        })
+        .collect();
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
@@ -411,9 +439,53 @@ pub struct RemoteModel {
     /// US dollars per million tokens read and written, when the provider says.
     pub price_in: Option<f64>,
     pub price_out: Option<f64>,
+    /// The most it may write in one reply, when the provider says (0 when not).
+    pub max_output: usize,
+    /// Whether the provider says it calls tools / reasons (`None`: it didn't say).
+    pub tools: Option<bool>,
+    pub reasoning: Option<bool>,
 }
 
 impl RemoteModel {
+    /// "OUT 16K" style badges for the picker: context, output, tools, reasoning, price.
+    pub fn badges(&self) -> Vec<String> {
+        let mut b = Vec::new();
+        if self.context > 0 {
+            b.push(format!("CTX {}", self.context_label()));
+        }
+        if self.max_output > 0 {
+            b.push(format!("OUT {}", context_label(self.max_output)));
+        }
+        if self.tools == Some(true) {
+            b.push("TOOLS".into());
+        }
+        if self.reasoning == Some(true) {
+            b.push("REASONING".into());
+        }
+        match (self.price_in, self.price_out) {
+            (Some(i), Some(o)) if i == 0.0 && o == 0.0 => b.push("FREE".into()),
+            (Some(i), _) => b.push(format!(
+                "${}/M",
+                if i >= 10.0 || i.fract() == 0.0 { format!("{i:.0}") } else { format!("{i:.2}") }
+            )),
+            _ => {}
+        }
+        b
+    }
+
+    /// Makes `e` use this model, with what the provider said it can do.
+    pub fn apply(&self, e: &mut Endpoint) {
+        e.model = self.id.clone();
+        e.context = self.context;
+        e.max_output = self.max_output;
+        e.tools = self.tools;
+        e.reasoning = self.reasoning;
+    }
+
+    pub fn is_free(&self) -> bool {
+        self.price_in == Some(0.0) && self.price_out.unwrap_or(0.0) == 0.0
+    }
+
     pub fn new(id: &str, name: &str) -> Self {
         RemoteModel { id: id.into(), name: name.into(), ..Default::default() }
     }
@@ -443,9 +515,11 @@ pub fn context_label(tokens: usize) -> String {
     }
 }
 
-/// What a model's context is taken to be when its provider doesn't say: what the provider's
-/// models are known to have, then 128K for the big clouds, else 32K (your own server, which
-/// may be running something small).
+/// LAST RESORT, a guess: what a model's context is taken to be when its provider's list doesn't
+/// say (OpenAI's has no limits at all). Anything the provider reports wins over this, and a
+/// model whose context came from here is marked `Source::Assumed`. Known providers get what
+/// their models usually have, the big clouds 128K, and your own server 32K (it may be running
+/// something small).
 pub fn fallback_context(url: &str) -> usize {
     match for_url(url).id {
         "anthropic" => 200_000,
@@ -469,7 +543,10 @@ fn cache_json(models: &[RemoteModel], at: u64) -> String {
     let list: Vec<_> = models
         .iter()
         .map(|m| {
-            serde_json::json!({ "id": m.id, "name": m.name, "context": m.context, "in": m.price_in, "out": m.price_out })
+            serde_json::json!({
+                "id": m.id, "name": m.name, "context": m.context, "in": m.price_in, "out": m.price_out,
+                "max_output": m.max_output, "tools": m.tools, "reasoning": m.reasoning
+            })
         })
         .collect();
     serde_json::json!({ "at": at, "models": list }).to_string()
@@ -492,6 +569,9 @@ fn cache_parse(text: &str, now: u64, max_age: u64) -> Option<Vec<RemoteModel>> {
                 context: m.get("context").and_then(|c| c.as_u64()).unwrap_or(0) as usize,
                 price_in: m.get("in").and_then(|c| c.as_f64()),
                 price_out: m.get("out").and_then(|c| c.as_f64()),
+                max_output: m.get("max_output").and_then(|c| c.as_u64()).unwrap_or(0) as usize,
+                tools: m.get("tools").and_then(|c| c.as_bool()),
+                reasoning: m.get("reasoning").and_then(|c| c.as_bool()),
             })
         })
         .collect();
@@ -530,13 +610,9 @@ pub fn list_models(e: &Endpoint) -> Result<Vec<RemoteModel>> {
     if p.id != "own" && e.key.trim().is_empty() {
         bail!("Paste the key from {} first.", p.name);
     }
-    let fallback = fallback_context(&e.url);
-    let fill = |mut m: Vec<RemoteModel>| {
-        for x in &mut m {
-            if x.context == 0 {
-                x.context = fallback;
-            }
-        }
+    // A context the provider didn't give stays 0 (unknown): the harness then falls back to
+    // `fallback_context` and treats it as assumed, rather than showing a guess as a fact.
+    let fill = |m: Vec<RemoteModel>| {
         cache_write(p, &m);
         m
     };
@@ -554,7 +630,7 @@ pub fn list_models(e: &Endpoint) -> Result<Vec<RemoteModel>> {
         Listing::Fixed(ids) => {
             let check = Endpoint { model: ids.first().copied().unwrap_or(p.model).to_string(), ..e.clone() };
             crate::model::test_endpoint(&check).map_err(|err| friendly_test_error(&err.to_string(), &e.key))?;
-            Ok(ids.iter().map(|id| RemoteModel { context: fallback, ..RemoteModel::new(id, id) }).collect())
+            Ok(ids.iter().map(|id| RemoteModel::new(id, id)).collect())
         }
     }
 }
@@ -733,7 +809,21 @@ pub fn parse_models(json: &str) -> Vec<RemoteModel> {
             };
             let price_in = price_in.map(|v| (v * 1e4).round() / 1e4).filter(|v| *v >= 0.0);
             let price_out = price_out.map(|v| (v * 1e4).round() / 1e4).filter(|v| *v >= 0.0);
-            Some(RemoteModel { id, name, context, price_in, price_out })
+            let max_output = ["max_completion_tokens", "outputTokenLimit", "max_output_tokens", "max_tokens"]
+                .iter()
+                .find_map(|k| m.get(k).and_then(|c| c.as_u64()))
+                .or_else(|| m.pointer("/top_provider/max_completion_tokens").and_then(|c| c.as_u64()))
+                .unwrap_or(0) as usize;
+            // What the model can do, where the list says: OpenRouter's `supported_parameters`,
+            // Mistral's `capabilities`, Gemini's and Anthropic's thinking flags.
+            let params = m.get("supported_parameters").and_then(|s| s.as_array());
+            let has = |names: &[&str]| params.map(|s| s.iter().any(|p| names.contains(&p.as_str().unwrap_or(""))));
+            let tools =
+                has(&["tools"]).or_else(|| m.pointer("/capabilities/function_calling").and_then(|b| b.as_bool()));
+            let reasoning = has(&["reasoning", "include_reasoning", "reasoning_effort"])
+                .or_else(|| m.get("thinking").and_then(|b| b.as_bool()))
+                .or_else(|| m.pointer("/capabilities/thinking/supported").and_then(|b| b.as_bool()));
+            Some(RemoteModel { id, name, context, price_in, price_out, max_output, tools, reasoning })
         })
         .filter(|m| !skip.iter().any(|s| m.id.to_lowercase().contains(s)))
         .collect();
@@ -746,8 +836,16 @@ pub fn parse_models(json: &str) -> Vec<RemoteModel> {
 /// its context so the memory budget follows it. Applies to the next message.
 pub fn use_model(url: &str, m: &RemoteModel) -> Result<Endpoint> {
     let saved = saved_for(url).ok_or_else(|| anyhow!("There's no saved key for that provider yet."))?;
-    let context = if m.context > 0 { m.context } else { fallback_context(url) };
-    let e = Endpoint { url: saved.url, model: m.id.clone(), key: saved.key, context };
+    // An unknown context stays 0 so the harness knows it is guessing (`Endpoint::caps`).
+    let e = Endpoint {
+        url: saved.url,
+        model: m.id.clone(),
+        key: saved.key,
+        context: m.context,
+        max_output: m.max_output,
+        tools: m.tools,
+        reasoning: m.reasoning,
+    };
     crate::model::set_endpoint(Some(&e))?;
     save(&e)?;
     Ok(e)
@@ -885,9 +983,36 @@ mod tests {
                 url: "https://api.x.ai/v1".into(),
                 model: "grok-4.7".into(),
                 key: "xai-abc".into(),
-                context: 0
+                context: 0,
+                max_output: 0,
+                tools: None,
+                reasoning: None,
             }]
         );
+        let s = parse_saved("https://x/v1\tm\tk\t200000\t16384\tyes\tno\n");
+        assert_eq!((s[0].max_output, s[0].tools, s[0].reasoning), (16384, Some(true), Some(false)));
+    }
+
+    #[test]
+    fn reads_what_each_list_says_a_model_can_do() {
+        let openrouter = r#"{"data":[{"id":"a/think","context_length":200000,"top_provider":{"context_length":200000,"max_completion_tokens":16384},"supported_parameters":["tools","reasoning","include_reasoning"],"pricing":{"prompt":"0.0000003","completion":"0.000001"}},{"id":"a/plain","context_length":32768,"supported_parameters":["tools","temperature"]}]}"#;
+        let m = parse_models(openrouter);
+        let t = m.iter().find(|m| m.id == "a/think").unwrap();
+        assert_eq!((t.max_output, t.tools, t.reasoning), (16_384, Some(true), Some(true)));
+        assert_eq!(t.badges(), ["CTX 200K", "OUT 16K", "TOOLS", "REASONING", "$0.30/M"]);
+        let p = m.iter().find(|m| m.id == "a/plain").unwrap();
+        assert_eq!((p.max_output, p.tools, p.reasoning), (0, Some(true), Some(false)));
+        let gemini = r#"{"models":[{"name":"models/gemini-3.8-pro","inputTokenLimit":1048576,"outputTokenLimit":65536,"thinking":true}]}"#;
+        let g = &parse_models(gemini)[0];
+        assert_eq!((g.context, g.max_output, g.tools, g.reasoning), (1_048_576, 65_536, None, Some(true)));
+        let mistral =
+            r#"{"data":[{"id":"mistral-big","max_context_length":131072,"capabilities":{"function_calling":true}}]}"#;
+        assert_eq!(parse_models(mistral)[0].tools, Some(true));
+        // OpenAI's list says nothing: everything stays unknown rather than guessed.
+        let openai = &parse_models(r#"{"data":[{"id":"gpt-6-luna"}]}"#)[0];
+        assert_eq!((openai.context, openai.max_output, openai.tools, openai.reasoning), (0, 0, None, None));
+        let free = RemoteModel { price_in: Some(0.0), price_out: Some(0.0), ..RemoteModel::new("f", "f") };
+        assert!(free.is_free() && free.badges() == ["FREE"]);
     }
 
     #[test]
@@ -923,7 +1048,14 @@ mod tests {
 
     #[test]
     fn the_model_list_cache_expires() {
-        let m = vec![RemoteModel { context: 200_000, price_in: Some(3.0), ..RemoteModel::new("a/b", "A B") }];
+        let m = vec![RemoteModel {
+            context: 200_000,
+            price_in: Some(3.0),
+            max_output: 8_192,
+            tools: Some(true),
+            reasoning: Some(false),
+            ..RemoteModel::new("a/b", "A B")
+        }];
         let text = cache_json(&m, 1000);
         assert_eq!(cache_parse(&text, 1000 + CACHE_SECS, CACHE_SECS), Some(m));
         assert_eq!(cache_parse(&text, 1001 + CACHE_SECS, CACHE_SECS), None);

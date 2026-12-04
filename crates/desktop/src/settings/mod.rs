@@ -6,6 +6,7 @@ mod battery;
 mod bluetooth;
 mod display;
 mod input;
+mod persist;
 mod privacy;
 mod sound;
 mod ui;
@@ -152,6 +153,18 @@ impl Settings {
             about: Default::default(),
         }
     }
+}
+
+/// At session start: the generated Hyprland file exists and matches what was saved.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn ensure_conf() {
+    persist::ensure();
+}
+
+/// Whether the dock is switched on (Desktop and windows).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn dock_enabled() -> bool {
+    windows::Cfg::load().dock
 }
 
 /// Reads what a page shows, off the UI thread, when it is opened.

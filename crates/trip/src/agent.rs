@@ -10,6 +10,7 @@
 //! JSON, or missing or mistyped fields isn't run; the model gets the exact problem back and
 //! another try, up to `MAX_RETRIES` times in a row.
 
+use crate::caps::{Capabilities, Tier};
 use crate::jobs;
 use crate::model::{self, ContextFull, Message, ToolCall};
 use crate::session::{Dropped, Session};
@@ -28,8 +29,10 @@ const DEFAULT_WAIT_SECS: u64 = 60;
 /// How long job_wait waits by default.
 const DEFAULT_JOB_WAIT_SECS: u64 = 120;
 const MAX_WAIT_SECS: u64 = 1800;
-/// How much of a file goes back to the model. The rest is cut from the middle.
+/// How much of a tool's result goes back to a small model. The rest is cut from the middle.
 const MAX_RESULT_CHARS: usize = 4000;
+/// …and to a large one, which can read more and keep track of it.
+const LARGE_RESULT_CHARS: usize = 24_000;
 const MAX_READ_BYTES: u64 = 1 << 20;
 /// The same exec command more often than this in one task is refused, so the model can't loop.
 const MAX_REPEATS: usize = 2;
@@ -39,10 +42,6 @@ const MAX_SAME_CALL: usize = 3;
 const MAX_PLAN_TOTAL: usize = 150;
 /// Characters per token before the server has counted a prompt: deliberately low.
 const START_CHARS_PER_TOKEN: f64 = 3.0;
-/// Compaction starts when the prompt fills this share of the room left after the reply…
-const COMPACT_AT_PERCENT: usize = 85;
-/// …and goes down to this share, so it runs rarely and the server's cache stays useful.
-const COMPACT_TO_PERCENT: usize = 55;
 /// Steps without the plan moving before the model is reminded; twice this and it must stop.
 const STALL_STEPS: usize = 8;
 /// The newest output is cut to this many characters when nothing else frees enough room.
@@ -598,8 +597,60 @@ impl Profile {
 /// Steps a research helper may take before it has to answer.
 const RESEARCH_STEPS: usize = 10;
 
-/// Times one turn's reply may be refused because the plan isn't finished.
-const GATES: usize = 2;
+/// What the harness does differently for a small model and a large one: the same loop with
+/// these few settings changed. A small model gets every reminder and tight limits; a large one
+/// is trusted to keep track of the task and read more.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Params {
+    tier: Tier,
+    /// Times one turn's reply may be refused because the plan isn't finished.
+    gates: usize,
+    /// Characters of one tool result the model is shown.
+    result_chars: usize,
+    /// Compaction starts when the prompt fills this share of the room left after the reply…
+    compact_at: usize,
+    /// …and goes down to this share, so it runs rarely and the server's cache stays useful.
+    compact_to: usize,
+    /// The notebook rides on every turn (small models lose track otherwise); a large model
+    /// sees it once there's a plan or after old messages were dropped.
+    notebook_always: bool,
+    /// Reminders for the model beyond "stop, answer" and "everything is failing".
+    nudges: bool,
+    /// Prose is a valid reply (`tool_choice: auto`) rather than forcing a tool call each turn.
+    auto_choice: bool,
+}
+
+impl Params {
+    fn new(tier: Tier, caps: &Capabilities) -> Self {
+        match tier {
+            Tier::Small => Params {
+                tier,
+                gates: 2,
+                result_chars: MAX_RESULT_CHARS,
+                compact_at: 85,
+                compact_to: 55,
+                notebook_always: true,
+                nudges: true,
+                auto_choice: false,
+            },
+            Tier::Large => Params {
+                tier,
+                gates: 1,
+                result_chars: LARGE_RESULT_CHARS,
+                compact_at: 92,
+                compact_to: 70,
+                notebook_always: false,
+                nudges: false,
+                // Only for a model that is reported to handle tools well.
+                auto_choice: caps.tools,
+            },
+        }
+    }
+
+    fn tool_choice(&self) -> &'static str {
+        if self.auto_choice { "auto" } else { "required" }
+    }
+}
 
 /// A sub-agent: the same loop in a fresh session of its own, with web tools only. Its pages
 /// never enter the main conversation; only its short answer does.
@@ -643,9 +694,12 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &P
         tools.as_array().into_iter().flatten().filter(|t| t["function"]["name"] == "reply").cloned().collect(),
     );
     let tools_chars = tools.to_string().len();
-    let mut budget = Budget::new(model::server_info().context);
+    let info = model::server_info();
+    let params = Params::new(info.tier(), &info.caps);
+    let mut budget = Budget::new(&info.caps, &params);
     let mut watch = Watch::default();
     let mut runs: HashMap<String, usize> = HashMap::new();
+    let mut grew = false;
     let mut retries = 0;
     let mut gates = 0;
     if !session.plan.is_empty() {
@@ -659,27 +713,28 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &P
             watch.told_to_stop = true;
             ui.note("the model seems stuck; asking it to say where it got to");
         }
-        let hints = watch.hints(session);
+        let hints = watch.hints(session, &params);
         // Near the limit, or stuck: the only move left is to tell the person where it got to.
         let offered = Some(if answer_now { &reply_only } else { tools });
-        let fixed = prompt_chars(&prompt(session, &hints)) - prompt_chars(&session.history)
+        let choice = if answer_now { "required" } else { params.tool_choice() };
+        let fixed = prompt_chars(&prompt(session, &hints, &params)) - prompt_chars(&session.history)
             + offered.map_or(0, |_| tools_chars);
         let estimate = budget.tokens(prompt_chars(&session.history) + fixed);
         if estimate > budget.compact_at() {
             shrink(session, ui, &budget, budget.compact_to(), fixed);
         }
-        let reply = match ask(session, &hints, offered, cancel, ui, &mut budget) {
+        let reply = match ask(session, &hints, &params, (offered, choice), cancel, ui, &mut budget) {
             Err(e) if e.downcast_ref::<ContextFull>().is_some() => {
                 // The estimate was off; keep only the newest steps and try once more.
                 ui.note("the conversation got too long for the model's memory; dropping older steps");
                 shrink(session, ui, &budget, 0, fixed);
-                ask(session, &hints, offered, cancel, ui, &mut budget).map_err(|e| {
-                    match e.downcast_ref::<ContextFull>() {
-                        Some(_) => {
-                            anyhow::anyhow!("this task got too long for the model's memory. try a smaller step.")
-                        }
-                        None => e,
+                ask(session, &hints, &params, (offered, choice), cancel, ui, &mut budget).map_err(|e| match e
+                    .downcast_ref::<ContextFull>(
+                ) {
+                    Some(_) => {
+                        anyhow::anyhow!("this task got too long for the model's memory. try a smaller step.")
                     }
+                    None => e,
                 })?
             }
             other => other?,
@@ -692,8 +747,21 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &P
             bail!("stopped");
         }
         if reply.cut_off {
-            // A runaway reply; its half-written tool calls can't be trusted.
-            bail!("the model's reply ran on too long, so it was cut off. try asking again, more specifically.");
+            // Its half-written tool calls can't be trusted, so the reply is dropped. A long
+            // tool call (a whole widget, a file) or a model that thinks first can need more
+            // room than usual: try once more with double, then give up.
+            let more = (budget.reply * 2).min(budget.context / 2);
+            if !grew && more > budget.reply {
+                grew = true;
+                ui.note(&format!("the reply needed more than {} tokens; asking again with more room", budget.reply));
+                budget.reply = more;
+                continue;
+            }
+            bail!(
+                "the model's reply was longer than {} tokens even with more room, so it was cut off. \
+try asking for something smaller, or a model that writes more at once.",
+                budget.reply
+            );
         }
         let reply_stats = reply.stats();
         let history = &mut session.history;
@@ -769,16 +837,24 @@ with {n}.",
                 }
                 Ok(Action::Reply { message }) => match session.current_step() {
                     // The plan is the task's state: it can't be reported finished while a step
-                    // is still to do. The model is told which one; after GATES refusals it may
-                    // reply anyway (it's then told to say what's left), so it can never loop.
-                    Some((n, s)) if gates < GATES && !answer_now => {
+                    // is still to do. The model is told which one; after `params.gates`
+                    // refusals it may reply anyway (it's then told to say what's left), so it
+                    // can never loop.
+                    Some((n, s)) if gates < params.gates && !answer_now => {
                         gates += 1;
                         ui.note(&format!("step {n} isn't done yet; carrying on"));
-                        format!(
-                            "Not sent: step {n} of your plan ({}) isn't done. Do it now, then call done with {n}; \
+                        match params.tier {
+                            Tier::Small => format!(
+                                "Not sent: step {n} of your plan ({}) isn't done. Do it now, then call done with {n}; \
 or call blocked with {n} and the reason if it can't be done.",
-                            s.text
-                        )
+                                s.text
+                            ),
+                            Tier::Large => format!(
+                                "Not sent yet: your plan still has step {n} open ({}). Finish it and mark it done, \
+mark it blocked with the reason, or update the plan if it no longer applies; then reply.",
+                                s.text
+                            ),
+                        }
                     }
                     _ => {
                         answer = Some(message.clone());
@@ -827,7 +903,7 @@ or call blocked with {n} and the reason if it can't be done.",
                     session.save();
                     let result = match approval(&action, &label, &detail, ui) {
                         Some(no) => no,
-                        None => perform(&action, cancel, ui),
+                        None => clip(&perform(&action, cancel, ui), params.result_chars),
                     };
                     ui.result(&result);
                     let ok = outcome(&result);
@@ -894,31 +970,43 @@ fn signature(call: &ToolCall) -> String {
 struct Budget {
     /// The server's context size.
     context: usize,
+    /// The most one reply may run to (doubled once when a reply needed more).
+    reply: usize,
     /// Characters (of the JSON we send) per token, learnt from the server's counts.
     chars_per_token: f64,
     /// The last prompt's size as the server counted it.
     last_prompt: usize,
+    /// Shares of `room` where compaction starts and where it stops.
+    compact_at_percent: usize,
+    compact_to_percent: usize,
 }
 
 impl Budget {
-    fn new(context: usize) -> Self {
-        Budget { context, chars_per_token: START_CHARS_PER_TOKEN, last_prompt: 0 }
+    fn new(caps: &Capabilities, params: &Params) -> Self {
+        Budget {
+            context: caps.context,
+            reply: caps.reply_tokens(),
+            chars_per_token: START_CHARS_PER_TOKEN,
+            last_prompt: 0,
+            compact_at_percent: params.compact_at,
+            compact_to_percent: params.compact_to,
+        }
     }
 
     /// Room for the prompt, after keeping enough free for the longest reply.
     fn room(&self) -> usize {
-        self.context.saturating_sub(model::REPLY_TOKENS + 256).max(2000)
+        self.context.saturating_sub(self.reply + 256).max(2000)
     }
 
     /// Compaction starts above this many tokens…
     fn compact_at(&self) -> usize {
-        self.room() * COMPACT_AT_PERCENT / 100
+        self.room() * self.compact_at_percent / 100
     }
 
     /// …and goes down to this many, so it doesn't run again (and throw away the server's
     /// cache) on the very next step.
     fn compact_to(&self) -> usize {
-        self.room() * COMPACT_TO_PERCENT / 100
+        self.room() * self.compact_to_percent / 100
     }
 
     fn tokens(&self, chars: usize) -> usize {
@@ -970,7 +1058,7 @@ impl Watch {
     }
 
     /// Reminders for the notebook, from what's happened so far.
-    fn hints(&self, session: &Session) -> Vec<String> {
+    fn hints(&self, session: &Session, params: &Params) -> Vec<String> {
         let mut out = Vec::new();
         if self.must_answer() {
             out.push(
@@ -980,14 +1068,14 @@ blocking you, and ask how to go on."
             );
             return out;
         }
-        if session.plan.is_empty() && self.steps >= 3 {
+        if session.plan.is_empty() && self.steps >= 3 && params.nudges {
             out.push(
                 "This task is taking several steps. Write a short plan with the plan tool, then work through it one \
 step at a time."
                     .to_string(),
             );
         }
-        if let Some((n, s)) = session.current_step().filter(|_| self.since_progress >= STALL_STEPS) {
+        if let Some((n, s)) = session.current_step().filter(|_| params.nudges && self.since_progress >= STALL_STEPS) {
             out.push(format!(
                 "You've taken {} steps since the plan last moved, and step {n} ({}) isn't done. If it is done, call \
 done with how you checked. If it's stuck, rewrite the plan with plan, or stop and tell the person what's blocking \
@@ -1054,12 +1142,17 @@ fn prompt_chars(messages: &[Message]) -> usize {
 /// the conversation before it is the same from one step to the next and the server reads only
 /// what's new (with a hybrid model like Qwen3.5 it can only go back to where a message
 /// starts). Right after a request, the notebook joins that message so roles still alternate.
-fn prompt(session: &Session, hints: &[String]) -> Vec<Message> {
+fn prompt(session: &Session, hints: &[String], params: &Params) -> Vec<Message> {
     let mut messages = session.history.clone();
-    let has_work = session.turns.last().is_some_and(|t| !t.steps.is_empty())
-        || !session.notes.is_empty()
-        || !session.plan.is_empty()
-        || !hints.is_empty();
+    // A small model gets the notebook whenever there's anything in it. A large one keeps track
+    // by itself: it gets the notebook once it has a plan, or once old messages were dropped.
+    let has_work = if params.notebook_always {
+        session.turns.last().is_some_and(|t| !t.steps.is_empty())
+            || !session.notes.is_empty()
+            || !session.plan.is_empty()
+    } else {
+        !session.plan.is_empty() || !session.dropped.is_empty()
+    } || !hints.is_empty();
     if !has_work {
         return messages;
     }
@@ -1079,13 +1172,14 @@ fn prompt(session: &Session, hints: &[String]) -> Vec<Message> {
 fn ask(
     session: &Session,
     hints: &[String],
-    tools: Option<&Value>,
+    params: &Params,
+    (tools, tool_choice): (Option<&Value>, &str),
     cancel: &AtomicBool,
     ui: &mut dyn Ui,
     budget: &mut Budget,
 ) -> Result<model::Reply> {
     ui.thinking();
-    let messages = prompt(session, hints);
+    let messages = prompt(session, hints, params);
     let chars = prompt_chars(&messages) + tools.map_or(0, |t| t.to_string().len());
     if model::server_info().loading {
         ui.waiting("loading the model");
@@ -1094,7 +1188,7 @@ fn ask(
         let new = budget.tokens(chars).saturating_sub(budget.last_prompt).max(1);
         ui.waiting(&format!("reading {} tokens", thousands(new)));
     }
-    let reply = model::stream(&messages, tools, cancel, |event| match event {
+    let reply = model::stream(&messages, tools, tool_choice, budget.reply, cancel, |event| match event {
         model::Event::Reading { total, cached, done } => {
             let todo = total.saturating_sub(cached).max(1);
             let read = done.saturating_sub(cached).min(todo);
@@ -1470,7 +1564,7 @@ fn read_file(path: &str) -> String {
         Ok(_) => {}
     }
     match std::fs::read(&p) {
-        Ok(bytes) => clip(&String::from_utf8_lossy(&bytes)),
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(e) => format!("Error: can't read {path}: {e}"),
     }
 }
@@ -1489,13 +1583,13 @@ fn write_file(path: &str, content: &str) -> String {
 }
 
 /// Cuts long text from the middle, keeping the start and the end (where errors usually are).
-fn clip(text: &str) -> String {
+fn clip(text: &str, limit: usize) -> String {
     let count = text.chars().count();
-    if count <= MAX_RESULT_CHARS {
+    if count <= limit {
         return text.to_string();
     }
-    let head_n = MAX_RESULT_CHARS / 3;
-    let tail_n = MAX_RESULT_CHARS - head_n;
+    let head_n = limit / 3;
+    let tail_n = limit - head_n;
     let head: String = text.chars().take(head_n).collect();
     let tail: String = text.chars().skip(count - tail_n).collect();
     format!("{head}\n… ({} characters cut) …\n{tail}", count - head_n - tail_n)
@@ -1518,6 +1612,59 @@ mod tests {
 
     fn call(name: &str, args: &str) -> ToolCall {
         ToolCall { id: "c".into(), name: name.into(), arguments: args.into() }
+    }
+
+    fn small() -> Params {
+        Params::new(Tier::Small, &Capabilities::assumed(32768))
+    }
+
+    fn large_caps() -> Capabilities {
+        Capabilities {
+            context: 200_000,
+            max_output: 16_384,
+            tools: true,
+            reasoning: false,
+            source: crate::caps::Source::Reported,
+        }
+    }
+
+    #[test]
+    fn small_and_large_models_get_different_help() {
+        let (s, l) = (small(), Params::new(Tier::Large, &large_caps()));
+        assert_eq!((s.tool_choice(), l.tool_choice()), ("required", "auto"));
+        assert!(s.gates > l.gates && s.result_chars < l.result_chars && s.compact_at < l.compact_at);
+        // A large model whose provider didn't say it handles tools is still made to call them.
+        let unsure = Params::new(Tier::Large, &Capabilities { tools: false, ..large_caps() });
+        assert_eq!(unsure.tool_choice(), "required");
+        // The notebook: always for a small model; a large one only with a plan or after a drop.
+        let mut sess = Session::new("test");
+        sess.ask("look around");
+        sess.notes.push("a fact".into());
+        assert_eq!(prompt(&sess, &[], &s).len(), 2);
+        assert!(prompt(&sess, &[], &s)[1].0["content"].as_str().unwrap().contains("TASK NOTEBOOK"));
+        assert!(!prompt(&sess, &[], &l)[1].0["content"].as_str().unwrap().contains("TASK NOTEBOOK"));
+        sess.set_plan(&["a".into()]);
+        assert!(prompt(&sess, &[], &l)[1].0["content"].as_str().unwrap().contains("TASK NOTEBOOK"));
+        // No nudge to write a plan for a large model.
+        let mut w = Watch::default();
+        for _ in 0..4 {
+            w.step(Some(true));
+        }
+        sess.plan.clear();
+        assert!(w.hints(&sess, &l).is_empty() && !w.hints(&sess, &s).is_empty());
+        // A long result is cut to the tier's limit.
+        let long = "x".repeat(10_000);
+        assert!(clip(&long, s.result_chars).len() < 5_000 && clip(&long, l.result_chars).len() == 10_000);
+    }
+
+    #[test]
+    fn a_large_model_gets_a_later_compaction_and_its_own_reply_room() {
+        let caps = large_caps();
+        let b = Budget::new(&caps, &Params::new(Tier::Large, &caps));
+        assert_eq!(b.reply, 16_384);
+        assert_eq!(b.compact_at(), b.room() * 92 / 100);
+        let s = Budget::new(&Capabilities::assumed(200_000), &small());
+        assert!(b.compact_at() > s.compact_at() && b.compact_to() > s.compact_to());
     }
 
     #[test]
@@ -1669,14 +1816,14 @@ mod tests {
     fn the_notebook_follows_the_conversation_so_the_cache_holds() {
         let mut s = Session::new("test");
         s.ask("make the desktop dark");
-        assert_eq!(prompt(&s, &[]).len(), 2, "no work yet: just the conversation");
+        assert_eq!(prompt(&s, &[], &small()).len(), 2, "no work yet: just the conversation");
         s.set_plan(&["find the setting".into()]);
-        let p = prompt(&s, &[]);
+        let p = prompt(&s, &[], &small());
         assert_eq!(p.len(), 2, "right after the request the notebook joins it");
         assert!(p[1].0["content"].as_str().unwrap().contains("TASK NOTEBOOK"));
         s.history.push(Message::assistant_calls("", &[call("exec", r#"{"command":"ls"}"#)]));
         s.history.push(Message::tool("c", "ok"));
-        let p = prompt(&s, &[]);
+        let p = prompt(&s, &[], &small());
         assert_eq!(p.len(), 5);
         assert_eq!(p[3].0, s.history[3].0, "the conversation is sent unchanged");
         assert_eq!(p[4].0["role"], "user");
@@ -1684,8 +1831,8 @@ mod tests {
 
     #[test]
     fn budgets_with_the_servers_token_counts() {
-        let mut b = Budget::new(32768);
-        assert_eq!(b.room(), 32768 - model::REPLY_TOKENS - 256);
+        let mut b = Budget::new(&Capabilities::assumed(32768), &small());
+        assert_eq!(b.room(), 32768 - b.reply - 256);
         assert!(b.compact_to() < b.compact_at() && b.compact_at() < b.room());
         assert_eq!(b.tokens(3000), 1000);
         b.learn(40_000, 10_000);
@@ -1693,19 +1840,22 @@ mod tests {
         assert_eq!(b.last_prompt, 10_000);
         b.learn(100, 10);
         assert_eq!(b.chars_per_token, 4.0, "too small a sample to learn from");
-        assert_eq!(Budget::new(1000).room(), 2000);
+        assert_eq!(Budget::new(&Capabilities::assumed(1000), &small()).room(), 2000);
     }
 
     #[test]
     fn the_budget_follows_the_chosen_models_context() {
         let mut e =
             model::Endpoint { url: "https://openrouter.ai/api/v1".into(), model: "a/b".into(), ..Default::default() };
-        let usual = Budget::new(model::remote_info(&e).context);
+        let usual = Budget::new(&model::remote_info(&e).caps, &small());
         e.context = 200_000;
-        let big = Budget::new(model::remote_info(&e).context);
+        let big = Budget::new(&model::remote_info(&e).caps, &small());
         assert_eq!(big.context, 200_000);
-        assert_eq!(big.room(), 200_000 - model::REPLY_TOKENS - 256);
-        assert!(big.compact_at() > usual.compact_at() && usual.compact_at() > Budget::new(32768).compact_at());
+        assert_eq!(big.room(), 200_000 - big.reply - 256);
+        assert!(
+            big.compact_at() > usual.compact_at()
+                && usual.compact_at() > Budget::new(&Capabilities::assumed(32768), &small()).compact_at()
+        );
     }
 
     #[test]
@@ -1716,24 +1866,24 @@ mod tests {
         for _ in 0..3 {
             w.step(Some(true));
         }
-        assert!(w.hints(&s)[0].contains("Write a short plan"));
+        assert!(w.hints(&s, &small())[0].contains("Write a short plan"));
         s.set_plan(&["a".into(), "b".into()]);
         w.progress();
-        assert!(w.hints(&s).is_empty());
+        assert!(w.hints(&s, &small()).is_empty());
         for _ in 0..STALL_STEPS {
             w.step(Some(true));
         }
-        assert!(w.hints(&s)[0].contains("step 1 (a) isn't done"));
+        assert!(w.hints(&s, &small())[0].contains("step 1 (a) isn't done"));
         for _ in 0..3 {
             w.step(Some(false));
         }
-        assert!(w.hints(&s).iter().any(|h| h.contains("The last 3 steps failed")));
+        assert!(w.hints(&s, &small()).iter().any(|h| h.contains("The last 3 steps failed")));
         assert!(!w.must_answer());
         for _ in 0..2 {
             w.step(Some(false));
         }
         assert!(w.must_answer());
-        assert!(w.hints(&s)[0].starts_with("Stop here; no more tools"));
+        assert!(w.hints(&s, &small())[0].starts_with("Stop here; no more tools"));
     }
 
     #[test]
@@ -1778,10 +1928,10 @@ mod tests {
     #[test]
     fn clips_long_output_from_the_middle() {
         let long = format!("start{}end", "x".repeat(MAX_RESULT_CHARS * 2));
-        let clipped = clip(&long);
+        let clipped = clip(&long, MAX_RESULT_CHARS);
         assert!(clipped.starts_with("start") && clipped.ends_with("end"));
         assert!(clipped.contains("characters cut"));
-        assert_eq!(clip("short"), "short");
+        assert_eq!(clip("short", MAX_RESULT_CHARS), "short");
     }
 
     #[test]

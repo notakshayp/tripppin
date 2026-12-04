@@ -1,5 +1,6 @@
 //! 03 Display: brightness and screen scale.
 
+use super::persist::{self, Screens};
 use super::ui::{self, work};
 use super::windows::Cfg;
 use crate::kit::{self, El};
@@ -96,9 +97,24 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             let mut cfg = Cfg::load();
             cfg.scale = v;
             cfg.save();
-            work(move || match ui::hypr("monitor", &format!(",preferred,auto,{v}")) {
-                Ok(()) => "scale applied".to_string(),
-                Err(e) => e,
+            // Saved per output, so it is the same after a restart.
+            let names: Vec<String> = s.data.monitors.iter().map(|m| m.name.clone()).collect();
+            let mut screens = Screens::load();
+            screens.set_scale(names.iter().map(String::as_str), f64::from(v));
+            screens.save();
+            persist::write();
+            work(move || {
+                if names.is_empty() {
+                    return "saved; it applies when the Tripppin desktop session runs".to_string();
+                }
+                let mut out = "scale saved and applied".to_string();
+                for n in &names {
+                    let mode = screens.monitors.get(n).and_then(|m| m.mode.clone()).unwrap_or("preferred".into());
+                    if let Err(e) = ui::hypr("monitor", &format!("{n},{mode},auto,{v}")) {
+                        out = e;
+                    }
+                }
+                out
             })
             .map(Msg::Done)
         }

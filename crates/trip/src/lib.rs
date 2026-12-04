@@ -5,6 +5,7 @@
 pub mod agent;
 pub mod apk;
 pub mod apps;
+pub mod caps;
 pub mod dictate;
 pub mod install;
 pub mod jobs;

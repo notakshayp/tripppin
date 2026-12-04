@@ -195,6 +195,7 @@ struct Shell {
 
 impl Shell {
     fn new() -> (Self, Task<Msg>) {
+        crate::settings::ensure_conf();
         let mut clock = Clock::new();
         let now = clock.now();
         let mut tail = notify::Tail::default();
@@ -247,18 +248,22 @@ impl Shell {
             fader_x: [0.0; 2],
         };
         s.rebuild_keys();
-        let dock = Task::done(Msg::NewLayerShell {
-            settings: NewLayerShellSettings {
-                size: Some(DOCK_SURFACE),
-                layer: Layer::Top,
-                anchor: Anchor::Bottom,
-                exclusive_zone: Some(DOCK_SURFACE.1 as i32),
-                keyboard_interactivity: KeyboardInteractivity::None,
-                namespace: Some("tripppin-dock".into()),
-                ..Default::default()
-            },
-            id: dock_id,
-        });
+        let dock = if !crate::settings::dock_enabled() {
+            Task::none()
+        } else {
+            Task::done(Msg::NewLayerShell {
+                settings: NewLayerShellSettings {
+                    size: Some(DOCK_SURFACE),
+                    layer: Layer::Top,
+                    anchor: Anchor::Bottom,
+                    exclusive_zone: Some(DOCK_SURFACE.1 as i32),
+                    keyboard_interactivity: KeyboardInteractivity::None,
+                    namespace: Some("tripppin-dock".into()),
+                    ..Default::default()
+                },
+                id: dock_id,
+            })
+        };
         let widgets = Task::done(Msg::NewLayerShell {
             settings: NewLayerShellSettings {
                 size: Some((0, 0)),

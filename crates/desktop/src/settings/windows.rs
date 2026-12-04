@@ -15,7 +15,7 @@ pub struct Cfg {
     pub auto_tile: bool,
     #[serde(default = "gap")]
     pub gaps: u32,
-    #[serde(default)]
+    #[serde(default = "yes")]
     pub focus_follows_mouse: bool,
     #[serde(default = "yes")]
     pub dock: bool,
@@ -36,7 +36,7 @@ fn one() -> f32 {
 
 impl Default for Cfg {
     fn default() -> Self {
-        Cfg { auto_tile: true, gaps: 8, focus_follows_mouse: false, dock: true, scale: 1.0 }
+        Cfg { auto_tile: true, gaps: 8, focus_follows_mouse: true, dock: true, scale: 1.0 }
     }
 }
 
@@ -78,7 +78,18 @@ pub enum Msg {
 pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
     let mut apply: Option<(&'static str, String)> = None;
     match m {
-        Msg::AutoTile => s.cfg.auto_tile = !s.cfg.auto_tile,
+        Msg::AutoTile => {
+            s.cfg.auto_tile = !s.cfg.auto_tile;
+            s.cfg.save();
+            super::persist::write();
+            s.msg = "saved".into();
+            // Window rules are only re-read by reloading the config.
+            return work(|| match ui::reload() {
+                Ok(()) => "saved and applied".to_string(),
+                Err(e) => e,
+            })
+            .map(Msg::Applied);
+        }
         Msg::Gaps(i) => {
             s.cfg.gaps = GAPS[i];
             apply = Some(("general:gaps_in", (GAPS[i] / 2).to_string()));
@@ -94,6 +105,7 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
         }
     }
     s.cfg.save();
+    super::persist::write();
     s.msg = "saved".into();
     let gaps_out = s.cfg.gaps;
     match apply {
@@ -126,7 +138,7 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             ui::spec("Auto-tile", on(c.auto_tile, "new windows share the screen", Msg::AutoTile), p),
             ui::spec("Gaps", gaps, p),
             ui::spec("Focus", on(c.focus_follows_mouse, "focus follows the pointer", Msg::Focus), p),
-            ui::spec("Dock", on(c.dock, "shown at the bottom", Msg::Dock), p),
+            ui::spec("Dock", on(c.dock, "shown at the bottom · from the next sign-in", Msg::Dock), p),
         ],
         p,
     )
@@ -140,6 +152,6 @@ mod tests {
     fn missing_fields_take_defaults() {
         let c: Cfg = serde_json::from_str(r#"{"gaps":4}"#).unwrap();
         assert_eq!(c, Cfg { gaps: 4, ..Cfg::default() });
-        assert!(c.auto_tile && c.dock && !c.focus_follows_mouse);
+        assert!(c.auto_tile && c.dock && c.focus_follows_mouse);
     }
 }

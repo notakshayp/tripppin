@@ -64,9 +64,162 @@ pub fn load(url: String, fresh: bool) -> Result<Vec<RemoteModel>, String> {
         url: url.clone(),
         model: saved.as_ref().map(|s| s.model.clone()).unwrap_or_default(),
         key: saved.map(|s| s.key).unwrap_or_default(),
-        context: 0,
+        ..Default::default()
     };
     providers::list_models_cached(&e, fresh).map(|(m, _)| m).map_err(|e| format!("{e:#}"))
+}
+
+/// How the list is ordered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sort {
+    #[default]
+    Name,
+    /// Cheapest first; models without a price last.
+    Price,
+    /// Longest first; models without a context last.
+    Context,
+}
+
+impl Sort {
+    const ALL: [Sort; 3] = [Sort::Name, Sort::Price, Sort::Context];
+
+    fn word(self) -> &'static str {
+        match self {
+            Sort::Name => "name",
+            Sort::Price => "price",
+            Sort::Context => "context",
+        }
+    }
+}
+
+/// The sort and filters, remembered between openings and between the two places the list
+/// appears (Ask's popover and Settings, Cloud).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Prefs {
+    pub sort: Sort,
+    pub free: bool,
+    pub tools: bool,
+    pub reasoning: bool,
+    /// Shortest context shown, in tokens; 0 shows all.
+    pub min_context: usize,
+}
+
+/// One key pressed in the filter bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pref {
+    Sort(Sort),
+    Free,
+    Tools,
+    Reasoning,
+    /// Pressing the one already on turns it off.
+    MinContext(usize),
+}
+
+const MIN_CONTEXTS: [(usize, &str); 3] = [(32_768, "32K+"), (131_072, "128K+"), (1_000_000, "1M+")];
+
+fn prefs_file() -> std::path::PathBuf {
+    trip::paths::config_dir().join("picker")
+}
+
+fn parse_prefs(text: &str) -> Prefs {
+    let mut p = Prefs::default();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let on = v.trim() == "yes";
+        match k.trim() {
+            "sort" => p.sort = Sort::ALL.into_iter().find(|s| s.word() == v.trim()).unwrap_or_default(),
+            "free" => p.free = on,
+            "tools" => p.tools = on,
+            "reasoning" => p.reasoning = on,
+            "min_context" => p.min_context = v.trim().parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    p
+}
+
+fn prefs_text(p: &Prefs) -> String {
+    let yes = |b: bool| if b { "yes" } else { "no" };
+    format!(
+        "sort={}\nfree={}\ntools={}\nreasoning={}\nmin_context={}\n",
+        p.sort.word(),
+        yes(p.free),
+        yes(p.tools),
+        yes(p.reasoning),
+        p.min_context
+    )
+}
+
+static PREFS: std::sync::Mutex<Option<Prefs>> = std::sync::Mutex::new(None);
+
+/// The remembered sort and filters.
+pub fn prefs() -> Prefs {
+    let mut g = PREFS.lock().unwrap_or_else(|e| e.into_inner());
+    *g.get_or_insert_with(|| std::fs::read_to_string(prefs_file()).map(|t| parse_prefs(&t)).unwrap_or_default())
+}
+
+/// Applies a key press to the remembered prefs and saves them.
+pub fn apply(pref: Pref) {
+    let mut p = prefs();
+    match pref {
+        Pref::Sort(s) => p.sort = s,
+        Pref::Free => p.free = !p.free,
+        Pref::Tools => p.tools = !p.tools,
+        Pref::Reasoning => p.reasoning = !p.reasoning,
+        Pref::MinContext(n) => p.min_context = if p.min_context == n { 0 } else { n },
+    }
+    *PREFS.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
+    let file = prefs_file();
+    if let Some(d) = file.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(file, prefs_text(&p));
+}
+
+/// The models matching the search words and filters, in the chosen order. `TOOLS` and
+/// `REASONING` keep only models the provider says have them; a minimum context drops models
+/// whose context is unknown.
+pub fn visible<'a>(models: &'a [RemoteModel], query: &str, p: &Prefs) -> Vec<&'a RemoteModel> {
+    let mut found: Vec<&RemoteModel> = providers::search(models, query)
+        .into_iter()
+        .filter(|m| !p.free || m.is_free())
+        .filter(|m| !p.tools || m.tools == Some(true))
+        .filter(|m| !p.reasoning || m.reasoning == Some(true))
+        .filter(|m| m.context >= p.min_context)
+        .collect();
+    let name = |m: &RemoteModel| if m.name.is_empty() { m.id.to_lowercase() } else { m.name.to_lowercase() };
+    match p.sort {
+        Sort::Name => found.sort_by_key(|m| name(m)),
+        Sort::Price => found.sort_by(|a, b| {
+            // Unknown prices last.
+            let key = |m: &RemoteModel| m.price_in.map_or((1, 0.0), |v| (0, v + m.price_out.unwrap_or(v) * 1e-6));
+            let (ka, kb) = (key(a), key(b));
+            ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1)).then_with(|| name(a).cmp(&name(b)))
+        }),
+        Sort::Context => found.sort_by(|a, b| {
+            let (ka, kb) = (a.context, b.context);
+            // Unknown (0) last, then longest first.
+            (ka == 0).cmp(&(kb == 0)).then(kb.cmp(&ka)).then_with(|| name(a).cmp(&name(b)))
+        }),
+    }
+    found
+}
+
+/// The sort keys and filter toggles under the search field.
+fn filter_bar<'a, M: Clone + 'a>(p: &Prefs, on_pref: &impl Fn(Pref) -> M, pal: &'static Palette) -> El<'a, M> {
+    let kind = |on: bool| if on { Key::Solid } else { Key::Ghost };
+    let mut keys = row![kit::mono("SORT", theme::T_LABEL, pal.muted)].spacing(6).align_y(Alignment::Center);
+    for s in Sort::ALL {
+        keys = keys.push(kit::key(s.word(), kind(p.sort == s), Some(on_pref(Pref::Sort(s))), pal));
+    }
+    keys = keys.push(kit::mono("SHOW", theme::T_LABEL, pal.muted));
+    keys = keys.push(kit::key("Free only", kind(p.free), Some(on_pref(Pref::Free)), pal));
+    keys = keys.push(kit::key("Tools", kind(p.tools), Some(on_pref(Pref::Tools)), pal));
+    keys = keys.push(kit::key("Reasoning", kind(p.reasoning), Some(on_pref(Pref::Reasoning)), pal));
+    for (n, label) in MIN_CONTEXTS {
+        keys = keys.push(kit::key(label, kind(p.min_context == n), Some(on_pref(Pref::MinContext(n))), pal));
+    }
+    keys.wrap().into()
 }
 
 fn search_field<'a, M: Clone + 'a>(query: &str, on_query: impl Fn(String) -> M + 'a, p: &'static Palette) -> El<'a, M> {
@@ -92,6 +245,7 @@ fn search_field<'a, M: Clone + 'a>(query: &str, on_query: impl Fn(String) -> M +
 
 /// A search field and the matching models, `height` tall, `current` marked in use. `on_use`
 /// gets the model's id.
+#[allow(clippy::too_many_arguments)]
 pub fn list<'a, M: Clone + 'a>(
     models: &'a [RemoteModel],
     query: &str,
@@ -99,21 +253,17 @@ pub fn list<'a, M: Clone + 'a>(
     height: f32,
     on_query: impl Fn(String) -> M + 'a,
     on_use: impl Fn(String) -> M + 'a,
+    on_pref: impl Fn(Pref) -> M + 'a,
     p: &'static Palette,
 ) -> El<'a, M> {
-    let found = providers::search(models, query);
+    let prefs = prefs();
+    let found = visible(models, query, &prefs);
     let total = found.len();
     let mut rows = column![].width(Length::Fill);
     for m in found.iter().take(SHOWN) {
         let on = m.id == current;
         let title = if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() };
-        let mut facts: Vec<String> = Vec::new();
-        if m.context > 0 {
-            facts.push(format!("{} context", m.context_label()));
-        }
-        if let Some(price) = m.price_label() {
-            facts.push(price);
-        }
+        let facts = m.badges();
         let sub = if title == m.id { facts.join(" · ") } else { format!("{} · {}", m.id, facts.join(" · ")) };
         let key: El<'a, M> = if on {
             row![kit::led(p.spark, 8.0), kit::mono("IN USE", theme::T_LABEL, p.text)]
@@ -125,7 +275,7 @@ pub fn list<'a, M: Clone + 'a>(
         };
         let name = column![
             text(kit::ellipsize(title, 60)).font(theme::UI).size(theme::T_BODY).color(p.text),
-            text(kit::ellipsize(sub.trim_end_matches(" · "), 90))
+            text(kit::ellipsize(sub.trim_end_matches(" · "), 120))
                 .font(theme::LABEL)
                 .size(theme::T_LABEL)
                 .color(p.muted)
@@ -144,7 +294,13 @@ pub fn list<'a, M: Clone + 'a>(
         rows = rows.push(kit::rule(p.line));
     }
     let body: El<'a, M> = if total == 0 {
-        let why = if models.is_empty() { "no models listed" } else { "nothing matches" };
+        let why = if models.is_empty() {
+            "no models listed"
+        } else if prefs != Prefs::default() && !visible(models, query, &Prefs::default()).is_empty() {
+            "nothing matches these filters"
+        } else {
+            "nothing matches"
+        };
         container(kit::mono(why.to_uppercase(), theme::T_LABEL, p.muted)).padding(14).into()
     } else {
         let mut c = column![rows].width(Length::Fill);
@@ -162,6 +318,7 @@ pub fn list<'a, M: Clone + 'a>(
     };
     column![
         search_field(query, on_query, p),
+        filter_bar(&prefs, &on_pref, p),
         container(scrollable(body)).height(height).width(Length::Fill).style(move |_| container::Style {
             background: Some(Background::Color(p.inset)),
             border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
@@ -170,4 +327,56 @@ pub fn list<'a, M: Clone + 'a>(
     ]
     .spacing(10)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(id: &str, context: usize, price: Option<f64>, tools: Option<bool>, reasoning: Option<bool>) -> RemoteModel {
+        RemoteModel { context, price_in: price, price_out: price, tools, reasoning, ..RemoteModel::new(id, id) }
+    }
+
+    fn ids(v: Vec<&RemoteModel>) -> Vec<&str> {
+        v.into_iter().map(|m| m.id.as_str()).collect()
+    }
+
+    fn list() -> Vec<RemoteModel> {
+        vec![
+            m("b-free", 32_768, Some(0.0), Some(true), None),
+            m("a-big", 1_000_000, Some(3.0), Some(true), Some(true)),
+            m("c-cheap", 131_072, Some(0.3), None, Some(true)),
+            m("d-unknown", 0, None, None, None),
+        ]
+    }
+
+    #[test]
+    fn sorts_by_name_price_or_context() {
+        let l = list();
+        let by = |sort| ids(visible(&l, "", &Prefs { sort, ..Default::default() }));
+        assert_eq!(by(Sort::Name), ["a-big", "b-free", "c-cheap", "d-unknown"]);
+        assert_eq!(by(Sort::Price), ["b-free", "c-cheap", "a-big", "d-unknown"]);
+        assert_eq!(by(Sort::Context), ["a-big", "c-cheap", "b-free", "d-unknown"]);
+    }
+
+    #[test]
+    fn filters_by_what_the_provider_reports() {
+        let l = list();
+        let with = |p: Prefs| ids(visible(&l, "", &p));
+        assert_eq!(with(Prefs { free: true, ..Default::default() }), ["b-free"]);
+        assert_eq!(with(Prefs { tools: true, ..Default::default() }), ["a-big", "b-free"]);
+        assert_eq!(with(Prefs { reasoning: true, ..Default::default() }), ["a-big", "c-cheap"]);
+        assert_eq!(with(Prefs { min_context: 131_072, ..Default::default() }), ["a-big", "c-cheap"]);
+        assert_eq!(with(Prefs { min_context: 1_000_000, tools: true, ..Default::default() }), ["a-big"]);
+        // Search words narrow it too.
+        assert_eq!(ids(visible(&l, "cheap", &Prefs::default())), ["c-cheap"]);
+    }
+
+    #[test]
+    fn remembers_sort_and_filters() {
+        let p = Prefs { sort: Sort::Price, free: true, tools: false, reasoning: true, min_context: 131_072 };
+        assert_eq!(parse_prefs(&prefs_text(&p)), p);
+        assert_eq!(parse_prefs("nonsense"), Prefs::default());
+        assert_eq!(parse_prefs("sort=sideways").sort, Sort::Name);
+    }
 }

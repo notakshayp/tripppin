@@ -18,17 +18,16 @@ const LAYOUTS: [(&str, &str); 8] = [
     ("jp", "Japanese"),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Pointer {
+    /// `None`: the system default (on).
     #[serde(default)]
-    natural_scroll: bool,
-    /// 0 to 100; 50 is the system default.
-    #[serde(default = "mid")]
-    speed: u8,
-}
-
-fn mid() -> u8 {
-    50
+    natural_scroll: Option<bool>,
+    /// 0 to 100; `None` is the system default (50).
+    #[serde(default)]
+    speed: Option<u8>,
+    #[serde(default)]
+    variant: Option<String>,
 }
 
 impl Pointer {
@@ -36,10 +35,7 @@ impl Pointer {
         trip::paths::config_dir().join("input.json")
     }
     fn load() -> Self {
-        std::fs::read_to_string(Self::path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(Pointer { natural_scroll: false, speed: 50 })
+        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
     fn save(&self) {
         let _ = std::fs::create_dir_all(trip::paths::config_dir());
@@ -54,6 +50,21 @@ pub fn sensitivity(speed: u8) -> f32 {
     (f32::from(speed.min(100)) / 50.0 - 1.0).clamp(-1.0, 1.0)
 }
 
+/// The saved keyboard and pointer choices, for settings.conf.
+pub fn saved() -> super::persist::Keys {
+    let p = Pointer::load();
+    super::persist::Keys {
+        layout: std::fs::read_to_string(layout_file()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        variant: p.variant,
+        natural_scroll: p.natural_scroll,
+        speed: p.speed,
+    }
+}
+
+fn layout_file() -> std::path::PathBuf {
+    trip::paths::config_dir().join("keyboard-layout")
+}
+
 pub struct State {
     layout: String,
     ptr: Pointer,
@@ -62,7 +73,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        let layout = std::fs::read_to_string(trip::paths::config_dir().join("keyboard-layout"))
+        let layout = std::fs::read_to_string(layout_file())
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -92,18 +103,25 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             let code = LAYOUTS[i].0;
             s.layout = code.into();
             let _ = std::fs::create_dir_all(trip::paths::config_dir());
-            let _ = std::fs::write(trip::paths::config_dir().join("keyboard-layout"), code);
-            work(move || applied(ui::hypr("input:kb_layout", code))).map(Msg::Done)
+            let _ = std::fs::write(layout_file(), code);
+            s.ptr.variant = None;
+            s.ptr.save();
+            super::persist::write();
+            work(move || applied(ui::hypr("input:kb_layout", code).and_then(|()| ui::hypr("input:kb_variant", ""))))
+                .map(Msg::Done)
         }
         Msg::Natural => {
-            s.ptr.natural_scroll = !s.ptr.natural_scroll;
+            let now = !s.ptr.natural_scroll.unwrap_or(true);
+            s.ptr.natural_scroll = Some(now);
             s.ptr.save();
-            let v = if s.ptr.natural_scroll { "true" } else { "false" };
+            super::persist::write();
+            let v = if now { "true" } else { "false" };
             work(move || applied(ui::hypr("input:touchpad:natural_scroll", v))).map(Msg::Done)
         }
         Msg::Speed(pct) => {
-            s.ptr.speed = pct;
+            s.ptr.speed = Some(pct);
             s.ptr.save();
+            super::persist::write();
             let v = format!("{:.2}", sensitivity(pct));
             work(move || applied(ui::hypr("input:sensitivity", &v))).map(Msg::Done)
         }
@@ -125,9 +143,10 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             kit::key("Use", if on { Key::Solid } else { Key::Ghost }, (!on).then_some(Msg::Layout(i)), p),
         ]));
     }
+    let nat = s.ptr.natural_scroll.unwrap_or(true);
     let natural = row![
-        kit::toggle(s.ptr.natural_scroll, Msg::Natural, p),
-        ui::value(if s.ptr.natural_scroll { "content follows your fingers" } else { "classic scrolling" }, p)
+        kit::toggle(nat, Msg::Natural, p),
+        ui::value(if nat { "content follows your fingers" } else { "classic scrolling" }, p)
     ]
     .spacing(14)
     .align_y(Alignment::Center);
@@ -136,7 +155,7 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         vec![
             ui::spec("Layout", ui::table(lines, p), p),
             ui::spec("Natural scroll", natural, p),
-            ui::spec("Pointer speed", ui::fader(s.ptr.speed, Msg::Speed, p.signal, p), p),
+            ui::spec("Pointer speed", ui::fader(s.ptr.speed.unwrap_or(50), Msg::Speed, p.signal, p), p),
         ],
         p,
     )
