@@ -39,13 +39,6 @@ pub const PAGES: [&str; 14] = [
 ];
 
 const MOTION: [&str; 3] = ["Fluid", "Quick", "Off"];
-const SIGNALS: [(&str, u32); 5] = [
-    ("Signal orange", 0xff5a1f),
-    ("Spark green", 0x3ddc84),
-    ("Cobalt", 0x3b5bdb),
-    ("Sodium", 0xfcc419),
-    ("Bone", 0xe8e4dc),
-];
 
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -167,6 +160,28 @@ pub fn dock_enabled() -> bool {
     windows::Cfg::load().dock
 }
 
+/// Restores saved hardware state (brightness, audio, Bluetooth) at session start.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn restore_runtime() {
+    persist::restore_runtime();
+}
+
+/// Persists Quick Settings hardware adjustments so they survive reboots.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn save_brightness(pct: u8) {
+    persist::save_brightness(pct);
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn save_volume(vol: Option<u8>, muted: Option<bool>) {
+    persist::save_volume(vol, muted, None);
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn save_bluetooth(on: bool) {
+    persist::save_bluetooth(on);
+}
+
 /// Reads what a page shows, off the UI thread, when it is opened.
 fn open(page: usize) -> Task<Msg> {
     match page {
@@ -204,7 +219,7 @@ pub fn run(page: Option<&str>) -> anyhow::Result<()> {
     )
     .subscription(subscription)
     .title("Settings")
-    .theme(|s: &Settings| theme::iced_theme(s.look.mode))
+    .theme(|s: &Settings| theme::iced_theme_for(s.look.mode, s.look.signal))
     .font(theme::INTER)
     .font(theme::MONO)
     .default_font(theme::UI)
@@ -220,7 +235,10 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
             return open(i);
         }
         Msg::Tick => {}
-        Msg::Look(m) => s.look.mode = m,
+        Msg::Look(m) => {
+            s.look.mode = m;
+            s.look.signal = theme::load_signal();
+        }
         Msg::Find(t) => s.find = t,
         Msg::Theme(mode) => {
             s.look.auto = mode.is_none();
@@ -228,18 +246,33 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
                 s.look.mode = mode;
             }
             s.look.save();
+            crate::shell::signal_look();
         }
         Msg::Signal(i) => {
-            s.look.signal = i;
+            s.look.signal = i.min(theme::SIGNALS.len() - 1);
             s.look.save();
+            persist::write();
+            let rgb = theme::SIGNALS[s.look.signal].1;
+            crate::shell::signal_look();
+            return ui::work(move || {
+                ui::hypr("general:col.active_border", &format!("rgb({rgb:06x})")).err().unwrap_or_default()
+            })
+            .map(|_| Msg::Tick);
         }
         Msg::Motion(i) => {
             s.look.motion = i;
             s.look.save();
+            persist::write();
+            let enabled = if i == 2 { "false" } else { "true" };
+            return ui::work(move || {
+                let _ = ui::hypr("animations:enabled", enabled);
+            })
+            .map(|()| Msg::Tick);
         }
         Msg::Grid => {
             s.look.grid = !s.look.grid;
             s.look.save();
+            crate::shell::signal_look();
         }
         Msg::Win(w) => return kit::win_task(w),
         Msg::Ev(kit::WinEvent::Focus(f)) => s.focused = f,
@@ -267,7 +300,7 @@ const RAIL_AT: f32 = 760.0;
 const RAIL: f32 = 52.0;
 
 fn view(s: &Settings) -> El<'_, Msg> {
-    let p = s.look.mode.palette();
+    let p = s.look.mode.palette_for(s.look.signal);
     iced::widget::responsive(move |size| {
         if kit::is_tiny(size) { kit::tiny(kit::Icon::Settings, "Settings", Msg::Win, p) } else { full_view(s) }
     })
@@ -275,7 +308,7 @@ fn view(s: &Settings) -> El<'_, Msg> {
 }
 
 fn full_view(s: &Settings) -> El<'_, Msg> {
-    let p = s.look.mode.palette();
+    let p = s.look.mode.palette_for(s.look.signal);
     let body = iced::widget::responsive(move |size| {
         let rail = size.width <= RAIL_AT;
         let content = size.width - if rail { RAIL } else { 280.0 };
@@ -472,7 +505,7 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
             .wrap();
 
     let mut swatches = row![].spacing(10).align_y(Alignment::Center);
-    for (i, (_, rgb)) in SIGNALS.iter().enumerate() {
+    for (i, (_, rgb)) in theme::SIGNALS.iter().enumerate() {
         let c = Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, *rgb as u8);
         let chosen = i == look.signal;
         swatches = swatches.push(
@@ -492,7 +525,8 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
             .on_press(Msg::Signal(i)),
         );
     }
-    let swatches = column![swatches, kit::label(SIGNALS[look.signal].0, p)].spacing(8);
+    let swatches =
+        column![swatches, kit::label(theme::SIGNALS[look.signal.min(theme::SIGNALS.len() - 1)].0, p)].spacing(8);
 
     let motion = row![
         kit::segmented(&MOTION, look.motion, Msg::Motion, p),
@@ -504,7 +538,7 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
 
     let grid = row![
         kit::toggle(look.grid, Msg::Grid, p),
-        kit::mono("ON · 40 PX · WIDGETS SNAP TO IT", crate::theme::T_LABEL, p.text)
+        kit::mono(if look.grid { "ON · 40 PX · WIDGETS SNAP TO IT" } else { "OFF" }, crate::theme::T_LABEL, p.text)
     ]
     .spacing(14)
     .align_y(Alignment::Center);

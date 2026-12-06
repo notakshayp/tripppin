@@ -37,6 +37,17 @@ impl Cells {
             && self.y < o.y + o.h as i32
             && o.y < self.y + self.h as i32
     }
+
+    /// Clamps a widget's position and size so it never sits over the bar, below the work area, or off-screen.
+    pub fn clamp_in(self, cols: i32, top: i32, bottom: i32) -> Cells {
+        let cols = cols.max(MIN_W as i32);
+        let bottom = bottom.max(top + MIN_H as i32);
+        let w = (self.w as i32).clamp(MIN_W as i32, (LIMIT_W as i32).min(cols)) as u32;
+        let h = (self.h as i32).clamp(MIN_H as i32, (LIMIT_H as i32).min(bottom - top)) as u32;
+        let x = self.x.clamp(0, (cols - w as i32).max(0));
+        let y = self.y.clamp(top, (bottom - h as i32).max(top));
+        Cells { x, y, w, h }
+    }
 }
 
 /// The topmost rectangle (the last) under the pixel, and which part of it.
@@ -60,26 +71,37 @@ pub fn hit(rects: &[Cells], px: f64, py: f64) -> Option<(usize, Zone)> {
 }
 
 /// Where a widget grabbed at `start` lands when the pointer has moved by (dx, dy) pixels.
-/// Kept on screen (`cols` x `rows` cells) and off the bar.
-pub fn moved(start: Cells, dx: f64, dy: f64, cols: i32, rows: i32) -> Cells {
+/// Kept on screen (`cols` wide, rows `top..bottom`).
+pub fn moved_in(start: Cells, dx: f64, dy: f64, cols: i32, top: i32, bottom: i32) -> Cells {
     let c = CELL as f64;
     let x = (start.x as f64 + dx / c).round() as i32;
     let y = (start.y as f64 + dy / c).round() as i32;
     Cells {
         x: x.clamp(0, (cols - start.w as i32).max(0)),
-        y: y.clamp(TOP_CELL, (rows - start.h as i32).max(TOP_CELL)),
+        y: y.clamp(top, (bottom - start.h as i32).max(top)),
         ..start
     }
 }
 
-/// The size when the corner has moved by (dx, dy) pixels, within the limits and the screen.
-pub fn resized(start: Cells, dx: f64, dy: f64, cols: i32, rows: i32) -> Cells {
+/// Where a widget grabbed at `start` lands when the pointer has moved by (dx, dy) pixels.
+/// Kept on screen (`cols` x `rows` cells) and off the bar.
+pub fn moved(start: Cells, dx: f64, dy: f64, cols: i32, rows: i32) -> Cells {
+    moved_in(start, dx, dy, cols, TOP_CELL, rows)
+}
+
+/// The size when the corner has moved by (dx, dy) pixels, within the limits and work area.
+pub fn resized_in(start: Cells, dx: f64, dy: f64, cols: i32, bottom: i32) -> Cells {
     let c = CELL as f64;
     let w = (start.w as f64 + dx / c).round() as i32;
     let h = (start.h as f64 + dy / c).round() as i32;
     let max_w = (LIMIT_W as i32).min((cols - start.x).max(MIN_W as i32));
-    let max_h = (LIMIT_H as i32).min((rows - start.y).max(MIN_H as i32));
+    let max_h = (LIMIT_H as i32).min((bottom - start.y).max(MIN_H as i32));
     Cells { w: w.clamp(MIN_W as i32, max_w) as u32, h: h.clamp(MIN_H as i32, max_h) as u32, ..start }
+}
+
+/// The size when the corner has moved by (dx, dy) pixels, within the limits and the screen.
+pub fn resized(start: Cells, dx: f64, dy: f64, cols: i32, rows: i32) -> Cells {
+    resized_in(start, dx, dy, cols, rows)
 }
 
 #[cfg(test)]
@@ -123,5 +145,11 @@ mod tests {
     fn overlap_is_by_cells() {
         assert!(c(0, 0, 4, 4).overlaps(c(3, 3, 4, 4)));
         assert!(!c(0, 0, 4, 4).overlaps(c(4, 0, 4, 4)));
+    }
+
+    #[test]
+    fn clamp_keeps_widget_inside_work_area() {
+        assert_eq!(c(40, 20, 8, 6).clamp_in(32, 1, 15), c(24, 9, 8, 6));
+        assert_eq!(c(-4, 0, 40, 20).clamp_in(32, 1, 15), c(0, 1, 32, 14));
     }
 }

@@ -4,14 +4,18 @@
 //! It blocks briefly (a few small commands), so callers run it off the UI thread.
 
 use super::hypr;
-use crate::theme::Mode;
+use crate::theme::{self, Mode};
 use std::path::{Path, PathBuf};
 use trip::quiet::{self, Limited};
 
-/// Makes the system match `mode`.
+/// Makes the system match `mode` and the saved signal colour.
 pub fn apply(mode: Mode) {
-    hyprland(mode);
-    kitty(mode);
+    apply_with_signal(mode, theme::load_signal());
+}
+
+pub fn apply_with_signal(mode: Mode, signal: usize) {
+    hyprland(mode, signal);
+    kitty(mode, signal);
     toolkits(mode);
 }
 
@@ -21,13 +25,14 @@ fn rgb(c: iced::Color) -> String {
 }
 
 /// Hyprland's window borders, the ground behind the windows and the window shadow.
-fn hyprland(mode: Mode) {
-    let p = mode.palette();
+fn hyprland(mode: Mode, signal: usize) {
+    let p = mode.palette_for(signal);
     for cmd in
         hyprland_cmds(&rgb(p.line_strong), &rgb(p.ground), if mode == Mode::Dark { "00000080" } else { "8f8a8060" })
     {
         let _ = hypr::request(&cmd);
     }
+    let _ = hypr::request(&format!("keyword general:col.active_border rgb({})", rgb(p.signal)));
 }
 
 pub fn hyprland_cmds(border: &str, ground: &str, shadow: &str) -> Vec<String> {
@@ -110,6 +115,14 @@ pub fn kitty_theme(mode: Mode) -> &'static str {
     if mode == Mode::Dark { KITTY_DARK } else { KITTY_LIGHT }
 }
 
+fn kitty_theme_with_signal(mode: Mode, signal: usize) -> String {
+    let base = kitty_theme(mode);
+    let sig_rgb = theme::SIGNALS[signal.min(theme::SIGNALS.len() - 1)].1;
+    let hex = format!("#{sig_rgb:06x}");
+    base.replace("selection_background #ff5a1f", &format!("selection_background {hex}"))
+        .replace("active_border_color #ff5a1f", &format!("active_border_color {hex}"))
+}
+
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
@@ -128,12 +141,12 @@ pub fn with_theme_include(config: Option<&str>, theme: &Path, system: &str) -> O
     }
 }
 
-fn kitty(mode: Mode) {
+fn kitty(mode: Mode, signal: usize) {
     let Some(home) = home() else { return };
     let dir = home.join(".config/kitty");
     let _ = std::fs::create_dir_all(&dir);
     let theme = dir.join("current-theme.conf");
-    let _ = std::fs::write(&theme, kitty_theme(mode));
+    let _ = std::fs::write(&theme, kitty_theme_with_signal(mode, signal));
     let conf = dir.join("kitty.conf");
     let cur = std::fs::read_to_string(&conf).ok();
     if let Some(new) = with_theme_include(cur.as_deref(), &theme, "/etc/xdg/kitty/kitty.conf") {

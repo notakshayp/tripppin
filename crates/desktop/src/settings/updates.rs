@@ -139,7 +139,7 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             Task::none()
         }
         Msg::Restart => work(|| {
-            let ok = quiet::root("reboot").out().is_ok_and(|o| o.status.success());
+            let ok = quiet::root("/sbin/reboot").out().is_ok_and(|o| o.status.success());
             if ok { String::new() } else { "couldn't restart; restart from the power menu".into() }
         })
         .map(Msg::Restarted),

@@ -63,7 +63,7 @@ pub fn run() -> anyhow::Result<()> {
     super::notify::serve();
     daemon(Shell::new, || "tripppin-bar".to_string(), update, view)
         .subscription(subscription)
-        .theme(|s: &Shell, _| Some(theme::iced_theme(s.mode)))
+        .theme(|s: &Shell, _| Some(theme::iced_theme_for(s.mode, s.signal)))
         .style(|s: &Shell, _| iced::theme::Style { background_color: Color::TRANSPARENT, text_color: s.p().text })
         .settings(Settings {
             layer_settings: LayerShellSettings {
@@ -134,6 +134,7 @@ struct Open {
 
 struct Shell {
     mode: Mode,
+    signal: usize,
     look_mtime: Option<SystemTime>,
     clock: Clock,
     now: Local,
@@ -166,6 +167,8 @@ struct Shell {
     ov: Option<(Id, overview::Overview)>,
     /// The app launcher, while it is open.
     apps: Option<(Id, Launcher)>,
+    /// The dock surface when visible (`None` when hidden in Settings -> Desktop).
+    dock_id: Option<Id>,
     /// The dock key whose menu is open.
     dock_menu: Option<usize>,
     /// Window controls, drag, focus mode and the tile limit.
@@ -179,8 +182,8 @@ struct Shell {
     /// Which apps have a launcher, and when the launcher folders last changed.
     installed: dock::Installed,
     apps_stamp: u64,
-    /// The last mode the rest of the system was told about.
-    applied: Mode,
+    /// The last mode and signal colour the rest of the system was told about.
+    applied: (Mode, usize),
     /// Desktop names, shared with the overview.
     ws_names: Vec<String>,
     /// The desktop key whose menu is open, and the name being typed when it is RENAME.
@@ -202,10 +205,17 @@ impl Shell {
         let mut notes = tail.poll();
         notes.reverse();
         notes.truncate(notify::KEEP);
-        let dock_id = Id::unique();
+        let dock_enabled = crate::settings::dock_enabled();
+        let dock_id = dock_enabled.then(Id::unique);
         let desk_id = Id::unique();
+        let mut surfaces = HashMap::from([(desk_id, Kind::Desk)]);
+        if let Some(id) = dock_id {
+            surfaces.insert(id, Kind::Dock);
+        }
+        let signal = theme::load_signal();
         let mut s = Shell {
             mode: Mode::load(),
+            signal,
             look_mtime: look_mtime(),
             clock,
             now,
@@ -224,13 +234,14 @@ impl Shell {
             notified: 0,
             notes,
             tail,
-            surfaces: HashMap::from([(dock_id, Kind::Dock), (desk_id, Kind::Desk)]),
+            surfaces,
             open: None,
             power: false,
             dict: Dictation::default(),
             dict_id: None,
             ov: None,
             apps: None,
+            dock_id,
             dock_menu: None,
             wm: wm::Wm::new(),
             ctl: None,
@@ -239,7 +250,7 @@ impl Shell {
             tray: None,
             installed: dock::Installed::scan(),
             apps_stamp: dock::apps_stamp(),
-            applied: Mode::load(),
+            applied: (Mode::load(), signal),
             ws_names: overview::load_names(),
             ws_menu: None,
             ws_rename: None,
@@ -248,21 +259,9 @@ impl Shell {
             fader_x: [0.0; 2],
         };
         s.rebuild_keys();
-        let dock = if !crate::settings::dock_enabled() {
-            Task::none()
-        } else {
-            Task::done(Msg::NewLayerShell {
-                settings: NewLayerShellSettings {
-                    size: Some(DOCK_SURFACE),
-                    layer: Layer::Top,
-                    anchor: Anchor::Bottom,
-                    exclusive_zone: Some(DOCK_SURFACE.1 as i32),
-                    keyboard_interactivity: KeyboardInteractivity::None,
-                    namespace: Some("tripppin-dock".into()),
-                    ..Default::default()
-                },
-                id: dock_id,
-            })
+        let dock = match dock_id {
+            None => Task::none(),
+            Some(id) => Task::done(Msg::NewLayerShell { settings: dock_settings(), id }),
         };
         let widgets = Task::done(Msg::NewLayerShell {
             settings: NewLayerShellSettings {
@@ -279,14 +278,15 @@ impl Shell {
         let snapshot = Task::perform(async { hypr::snapshot() }, Msg::Hypr);
         let windows = Task::perform(async { wm::fetch() }, |f| Msg::Wm(WmEv::Fetched(f.map(Box::new))));
         let st = Task::perform(async { status::read(&status::Status::default(), true) }, Msg::Status);
-        // The rest of the system takes the saved mode at start.
+        // Restore saved brightness/volume/Bluetooth and apply theme/signal at session start.
         let mode = s.mode;
         let theme = Task::perform(async move { systheme::apply(mode) }, |()| Msg::Noop);
-        (s, Task::batch([dock, widgets, snapshot, windows, st, theme]))
+        let restore = Task::perform(async { crate::settings::restore_runtime() }, |()| Msg::Noop);
+        (s, Task::batch([dock, widgets, snapshot, windows, st, theme, restore]))
     }
 
     fn p(&self) -> &'static Palette {
-        self.mode.palette()
+        self.mode.palette_for(self.signal)
     }
 
     /// The dock's keys from the pins and the open windows, with icons for any new class.
@@ -489,7 +489,23 @@ enum Msg {
     /// A right-click on a dock key.
     DockMenu(usize),
     DockAct(DockAct),
+    /// Show or hide the dock live (from Settings -> Desktop and windows).
+    DockSet(bool),
+    /// Re-read theme mode and signal colour immediately.
+    RefreshLook,
     Wm(WmEv),
+}
+
+fn dock_settings() -> NewLayerShellSettings {
+    NewLayerShellSettings {
+        size: Some(DOCK_SURFACE),
+        layer: Layer::Top,
+        anchor: Anchor::Bottom,
+        exclusive_zone: Some(DOCK_SURFACE.1 as i32),
+        keyboard_interactivity: KeyboardInteractivity::None,
+        namespace: Some("tripppin-dock".into()),
+        ..Default::default()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -534,6 +550,29 @@ fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
         Msg::DockAct(a) => {
             let t = dock_act(s, a);
             return Task::batch([t, s.close_panel()]);
+        }
+        Msg::DockSet(on) => {
+            if on && s.dock_id.is_none() {
+                let id = Id::unique();
+                s.surfaces.insert(id, Kind::Dock);
+                s.dock_id = Some(id);
+                return Task::done(Msg::NewLayerShell { settings: dock_settings(), id });
+            } else if !on && let Some(id) = s.dock_id.take() {
+                s.dock_menu = None;
+                return window::close(id);
+            }
+            return Task::none();
+        }
+        Msg::RefreshLook => {
+            s.look_mtime = look_mtime();
+            s.mode = Mode::load();
+            s.signal = theme::load_signal();
+            if (s.mode, s.signal) != s.applied {
+                s.applied = (s.mode, s.signal);
+                let mode = s.mode;
+                return Task::perform(async move { systheme::apply(mode) }, |()| Msg::Noop);
+            }
+            return Task::none();
         }
         Msg::Ov(ev) => {
             let Some((id, o)) = &mut s.ov else { return Task::none() };
@@ -828,6 +867,9 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             if s.dict_id == Some(id) {
                 s.dict_id = None;
             }
+            if s.dock_id == Some(id) {
+                s.dock_id = None;
+            }
         }
         Msg::OpenQuick | Msg::OpenMenu => {
             // The catcher swallows the click that would have toggled it, so a click on an
@@ -956,6 +998,7 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
         Msg::Toggle(sw) => return toggle(s, sw),
         Msg::Bright(p) => {
             s.st.bright = Some(p);
+            crate::settings::save_brightness(p);
             return Task::perform(
                 async move { (!trip::sysx::set_brightness(p)).then(|| "BRIGHTNESS: brightnessctl FAILED".to_string()) },
                 Msg::QuickDone,
@@ -975,6 +1018,7 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
         Msg::FaderRelease => s.fader_drag = None,
         Msg::Volume(p) => {
             s.st.vol = Some((p, false));
+            crate::settings::save_volume(Some(p), Some(false));
             return Task::perform(
                 async move {
                     trip::sysx::set_mute(false);
@@ -1031,11 +1075,11 @@ fn tick(s: &mut Shell) -> Task<Msg> {
     if m != s.look_mtime {
         s.look_mtime = m;
         s.mode = Mode::load();
+        s.signal = theme::load_signal();
     }
-    // Light or dark, whoever changed it (the DARK key, Settings, or the file by hand): the rest
-    // of the system follows.
-    if s.mode != s.applied {
-        s.applied = s.mode;
+    // Light, dark, or signal colour, whoever changed it: the rest of the system follows.
+    if (s.mode, s.signal) != s.applied {
+        s.applied = (s.mode, s.signal);
         let mode = s.mode;
         tasks.push(Task::perform(async move { systheme::apply(mode) }, |()| Msg::Noop));
     }
@@ -1074,7 +1118,7 @@ fn toggle(s: &mut Shell, sw: Switch) -> Task<Msg> {
         Switch::Dark => {
             s.mode = if s.mode == Mode::Dark { Mode::Light } else { Mode::Dark };
             let mode = s.mode;
-            s.applied = mode;
+            s.applied = (mode, s.signal);
             return Task::perform(
                 async move {
                     status::set_mode(mode);
@@ -1112,7 +1156,13 @@ fn toggle(s: &mut Shell, sw: Switch) -> Task<Msg> {
         async move {
             let ok = match sw {
                 Switch::Wifi => status::set_wifi(want.wifi_on),
-                Switch::Bluetooth => status::set_bluetooth(want.bt_on),
+                Switch::Bluetooth => {
+                    let ok = status::set_bluetooth(want.bt_on);
+                    if ok {
+                        crate::settings::save_bluetooth(want.bt_on);
+                    }
+                    ok
+                }
                 Switch::Mic => status::set_mic_mute(want.mic_muted),
                 Switch::Saver => status::set_saver(want.saver),
                 Switch::Dark => true,
@@ -1136,6 +1186,9 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
             iced::futures::StreamExt::map(overview::requests("tripppin-shell"), |line| match line.as_str() {
                 "apps" => Msg::AppsToggle,
                 "focus" => Msg::Wm(WmEv::FocusToggle),
+                "dock-on" => Msg::DockSet(true),
+                "dock-off" => Msg::DockSet(false),
+                "look" => Msg::RefreshLook,
                 _ => Msg::OvToggle,
             })
         }),

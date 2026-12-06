@@ -3,9 +3,14 @@
 //! (before the person's own `hyprland.conf`). The JSON files the pages read stay the source;
 //! this file is rebuilt from them after every change.
 
+use super::sound;
 use super::windows::Cfg;
+use crate::theme::SIGNALS;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use trip::quiet::{self, Limited};
+use trip::sysx;
 
 /// One screen's saved choice.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -42,6 +47,15 @@ impl Screens {
             self.monitors.entry(n.to_string()).and_modify(|m| m.scale = scale).or_insert(Screen { scale, mode: None });
         }
     }
+
+    pub fn set_mode<'a>(&mut self, names: impl IntoIterator<Item = &'a str>, mode: &str, fallback_scale: f64) {
+        for n in names {
+            self.monitors
+                .entry(n.to_string())
+                .and_modify(|m| m.mode = Some(mode.to_string()))
+                .or_insert(Screen { scale: fallback_scale, mode: Some(mode.to_string()) });
+        }
+    }
 }
 
 /// Keyboard and pointer, as saved. `None` leaves the system default alone.
@@ -60,6 +74,8 @@ pub struct Conf {
     pub screens: Screens,
     pub keys: Keys,
     pub desk: Cfg,
+    pub signal: usize,
+    pub motion: usize,
 }
 
 /// A value that can't break the config line.
@@ -80,7 +96,18 @@ pub fn render(c: &Conf) -> String {
         o.push_str(&format!("monitor = {name}, {mode}, auto, {}\n", m.scale));
     }
     let gaps = c.desk.gaps;
-    o.push_str(&format!("\ngeneral {{\n    gaps_in = {}\n    gaps_out = {gaps}\n}}\n", gaps / 2));
+    let sig = SIGNALS[c.signal.min(SIGNALS.len() - 1)].1;
+    o.push_str(&format!(
+        "\ngeneral {{\n    gaps_in = {}\n    gaps_out = {gaps}\n    col.active_border = rgb({sig:06x})\n}}\n",
+        gaps / 2
+    ));
+    if c.motion == 2 {
+        o.push_str("\nanimations {\n    enabled = false\n}\n");
+    } else if c.motion == 1 {
+        o.push_str(
+            "\nanimations {\n    enabled = true\n    animation = windowsIn, 1, 1.6, settle, popin 94%\n    animation = windowsOut, 1, 1.4, out, popin 96%\n    animation = windowsMove, 1, 1.6, settle\n    animation = border, 1, 1.6, settle\n    animation = layersIn, 1, 1.6, settle, slide\n    animation = layersOut, 1, 1.4, out, slide\n    animation = workspaces, 1, 1.8, settle, slide\n}\n",
+        );
+    }
     o.push_str("\ninput {\n");
     if let Some(l) = c.keys.layout.as_deref().filter(|l| clean(l)) {
         o.push_str(&format!("    kb_layout = {l}\n"));
@@ -106,7 +133,14 @@ pub fn path() -> PathBuf {
 }
 
 fn current() -> Conf {
-    Conf { screens: Screens::load(), keys: super::input::saved(), desk: Cfg::load() }
+    let look = super::Appearance::load();
+    Conf {
+        screens: Screens::load(),
+        keys: super::input::saved(),
+        desk: Cfg::load(),
+        signal: look.signal,
+        motion: look.motion,
+    }
 }
 
 /// Rebuilds settings.conf from the saved settings (atomically).
@@ -123,11 +157,111 @@ pub fn write() {
     }
 }
 
-/// At session start: make sure the file exists, built from whatever was saved before.
+/// At session start: ensure settings.conf matches whatever was saved before.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn ensure() {
-    if !std::fs::read_to_string(path()).is_ok_and(|s| !s.trim().is_empty()) {
-        write();
+    write();
+}
+
+/// Saved hardware choices not managed by `settings.conf` (brightness, audio, Bluetooth power).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeState {
+    #[serde(default)]
+    pub brightness: Option<u8>,
+    #[serde(default)]
+    pub volume: Option<u8>,
+    #[serde(default)]
+    pub muted: Option<bool>,
+    #[serde(default)]
+    pub default_sink: Option<String>,
+    #[serde(default)]
+    pub bluetooth: Option<bool>,
+}
+
+impl RuntimeState {
+    fn path() -> PathBuf {
+        trip::paths::config_dir().join("state.json")
+    }
+
+    pub fn load() -> Self {
+        std::fs::read_to_string(Self::path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let p = Self::path();
+        let _ = std::fs::create_dir_all(trip::paths::config_dir());
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
+        }
+    }
+}
+
+pub fn save_brightness(pct: u8) {
+    let mut s = RuntimeState::load();
+    s.brightness = Some(pct.clamp(1, 100));
+    s.save();
+}
+
+pub fn save_volume(vol: Option<u8>, muted: Option<bool>, default_sink: Option<String>) {
+    let mut s = RuntimeState::load();
+    if let Some(v) = vol {
+        s.volume = Some(v.min(100));
+    }
+    if let Some(m) = muted {
+        s.muted = Some(m);
+    }
+    if let Some(sink) = default_sink {
+        s.default_sink = Some(sink);
+    }
+    s.save();
+}
+
+pub fn save_bluetooth(on: bool) {
+    let mut s = RuntimeState::load();
+    s.bluetooth = Some(on);
+    s.save();
+}
+
+fn apply_audio(s: &RuntimeState) -> bool {
+    if s.default_sink.is_none() && s.volume.is_none() && s.muted.is_none() {
+        return true;
+    }
+    if sysx::volume().is_none() {
+        return false;
+    }
+    if let Some(name) = &s.default_sink
+        && let Ok(o) = quiet::command("wpctl").arg("status").out()
+    {
+        let sinks = sound::parse_sinks(&String::from_utf8_lossy(&o.stdout));
+        if let Some(sink) = sinks.iter().find(|k| &k.name == name) {
+            let _ = quiet::command("wpctl").args(["set-default", &sink.id.to_string()]).out();
+        }
+    }
+    if let Some(v) = s.volume {
+        let _ = sysx::set_volume(v);
+    }
+    if let Some(m) = s.muted {
+        let _ = sysx::set_mute(m);
+    }
+    true
+}
+
+/// Restores saved hardware state at session start (run off the UI thread).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn restore_runtime() {
+    let s = RuntimeState::load();
+    if let Some(b) = s.brightness {
+        let _ = sysx::set_brightness(b);
+    }
+    if let Some(on) = s.bluetooth {
+        let _ = quiet::command("bluetoothctl").args(["power", if on { "on" } else { "off" }]).out();
+    }
+    if !apply_audio(&s) {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let _ = apply_audio(&s);
     }
 }
 
@@ -136,7 +270,7 @@ mod tests {
     use super::*;
 
     fn conf() -> Conf {
-        Conf { screens: Screens::default(), keys: Keys::default(), desk: Cfg::default() }
+        Conf { screens: Screens::default(), keys: Keys::default(), desk: Cfg::default(), signal: 0, motion: 0 }
     }
 
     #[test]
@@ -191,5 +325,15 @@ mod tests {
         c.keys.layout = Some("us\nexec = x".into());
         let t = render(&c);
         assert!(!t.contains("bad") && !t.contains("exec"));
+    }
+
+    #[test]
+    fn appearance_signal_and_motion_render_into_conf() {
+        let mut c = conf();
+        c.signal = 1;
+        c.motion = 2;
+        let t = render(&c);
+        assert!(t.contains("col.active_border = rgb(3ddc84)"), "{t}");
+        assert!(t.contains("enabled = false"), "{t}");
     }
 }

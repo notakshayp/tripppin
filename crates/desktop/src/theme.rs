@@ -25,6 +25,14 @@ pub const T_H1: f32 = 28.0;
 /// Line height for body copy.
 pub const LINE: f32 = 1.45;
 
+pub const SIGNALS: [(&str, u32); 5] = [
+    ("Signal orange", 0xff5a1f),
+    ("Spark green", 0x3ddc84),
+    ("Cobalt", 0x3b5bdb),
+    ("Sodium", 0xfcc419),
+    ("Bone", 0xe8e4dc),
+];
+
 // --- spacing scale (px) ---
 pub const GAP_S: f32 = 10.0;
 pub const GAP_M: f32 = 14.0;
@@ -107,11 +115,40 @@ pub const LIGHT: Palette = Palette {
     shadow: hex(0x8f8a80),
 };
 
+const fn with_signal(mut base: Palette, rgb: u32) -> Palette {
+    base.signal = hex(rgb);
+    // Dark cobalt needs light ink on top; the other signals take dark ink.
+    base.on_signal = if rgb == 0x3b5bdb { hex(0xe8e4dc) } else { hex(0x0c0c0c) };
+    base
+}
+
+const DARK_SIGNALS: [Palette; 5] = [
+    with_signal(DARK, SIGNALS[0].1),
+    with_signal(DARK, SIGNALS[1].1),
+    with_signal(DARK, SIGNALS[2].1),
+    with_signal(DARK, SIGNALS[3].1),
+    with_signal(DARK, SIGNALS[4].1),
+];
+
+const LIGHT_SIGNALS: [Palette; 5] = [
+    with_signal(LIGHT, SIGNALS[0].1),
+    with_signal(LIGHT, SIGNALS[1].1),
+    with_signal(LIGHT, SIGNALS[2].1),
+    with_signal(LIGHT, SIGNALS[3].1),
+    // On bone light backgrounds, keep the 5th swatch readable against panel bone.
+    with_signal(LIGHT, 0x121212),
+];
+
 impl Mode {
     pub fn palette(self) -> &'static Palette {
+        self.palette_for(0)
+    }
+
+    pub fn palette_for(self, signal: usize) -> &'static Palette {
+        let i = if signal < SIGNALS.len() { signal } else { 0 };
         match self {
-            Mode::Dark => &DARK,
-            Mode::Light => &LIGHT,
+            Mode::Dark => &DARK_SIGNALS[i],
+            Mode::Light => &LIGHT_SIGNALS[i],
         }
     }
 
@@ -124,6 +161,18 @@ impl Mode {
             .and_then(|v| serde_json::from_value(v["mode"].clone()).ok())
             .unwrap_or_default()
     }
+}
+
+/// The saved signal colour index (0 = Signal orange).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn load_signal() -> usize {
+    let path = trip::paths::config_dir().join("appearance.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v["signal"].as_u64())
+        .map(|i| (i as usize).min(SIGNALS.len() - 1))
+        .unwrap_or(0)
 }
 
 /// Tells an app when the system light/dark choice changes: a thread looks at the saved file's
@@ -159,7 +208,11 @@ pub fn watch() -> iced::Subscription<Mode> {
 
 /// An iced theme carrying the palette, for the widgets that read it.
 pub fn iced_theme(mode: Mode) -> iced::Theme {
-    let p = mode.palette();
+    iced_theme_for(mode, 0)
+}
+
+pub fn iced_theme_for(mode: Mode, signal: usize) -> iced::Theme {
+    let p = mode.palette_for(signal);
     iced::Theme::custom(
         match mode {
             Mode::Dark => "Tripppin dark",

@@ -98,7 +98,10 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             s.cfg.focus_follows_mouse = !s.cfg.focus_follows_mouse;
             apply = Some(("input:follow_mouse", if s.cfg.focus_follows_mouse { "1" } else { "0" }.into()));
         }
-        Msg::Dock => s.cfg.dock = !s.cfg.dock,
+        Msg::Dock => {
+            s.cfg.dock = !s.cfg.dock;
+            crate::shell::signal_dock(s.cfg.dock);
+        }
         Msg::Applied(t) => {
             s.msg = t;
             return Task::none();
@@ -138,7 +141,7 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             ui::spec("Auto-tile", on(c.auto_tile, "new windows share the screen", Msg::AutoTile), p),
             ui::spec("Gaps", gaps, p),
             ui::spec("Focus", on(c.focus_follows_mouse, "focus follows the pointer", Msg::Focus), p),
-            ui::spec("Dock", on(c.dock, "shown at the bottom · from the next sign-in", Msg::Dock), p),
+            ui::spec("Dock", on(c.dock, "shown at the bottom", Msg::Dock), p),
         ],
         p,
     )

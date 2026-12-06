@@ -22,8 +22,20 @@ mod wmui;
 
 use trip::timex::{Local, WEEKDAYS};
 
-/// Starts or ends widget arranging: the shell hears the submap event this makes.
-pub const ARRANGE_CMD: &str = "hyprctl dispatch submap arrange && hyprctl dispatch submap reset";
+/// Starts or ends widget arranging via the widget host control socket.
+pub const ARRANGE_CMD: &str = "tripppin-widgets --arrange";
+
+/// Tells the running shell to show or hide the dock immediately.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn signal_dock(on: bool) {
+    overview::signal("tripppin-shell", if on { "dock-on" } else { "dock-off" });
+}
+
+/// Tells the running shell to re-read theme/signal colour immediately.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn signal_look() {
+    overview::signal("tripppin-shell", "look");
+}
 
 #[cfg(target_os = "linux")]
 pub fn run() -> anyhow::Result<()> {

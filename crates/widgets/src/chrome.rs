@@ -36,8 +36,9 @@ pub fn cursor() -> Option<(f64, f64)> {
     Some((v["x"].as_f64()?, v["y"].as_f64()?))
 }
 
-/// The screen's size in cells (the work area widgets may fill).
+/// The screen's work area in cells (`cols, top, bottom`).
 pub fn screen_cells(win: &gtk::Window) -> (i32, i32) {
+    let b = trip::webwidget::desktop_bounds();
     let c = trip::webwidget::CELL as i32;
     let geo = WidgetExt::display(win)
         .monitors()
@@ -45,8 +46,13 @@ pub fn screen_cells(win: &gtk::Window) -> (i32, i32) {
         .and_then(|m| m.downcast::<gtk::gdk::Monitor>().ok())
         .map(|m| m.geometry());
     match geo {
-        Some(g) if g.width() > 0 => (g.width() / c, g.height() / c),
-        _ => (48, 27),
+        Some(g) if g.width() > 0 => {
+            let cols = g.width() / c;
+            let rows = g.height() / c;
+            let reserved_bottom = (b.rows as i32 - b.bottom_cell).max(0);
+            (cols, (rows - reserved_bottom).max(b.top_cell + trip::webwidget::MIN_H as i32))
+        }
+        _ => (b.cols as i32, b.bottom_cell),
     }
 }
 

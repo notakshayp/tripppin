@@ -7,10 +7,14 @@ use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime};
-use trip::webwidget::{self, Permissions, WebWidget};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use trip::webwidget::{self, Bounds, Permissions, WebWidget};
 use webkit6::prelude::*;
 use webkit6::{NavigationPolicyDecision, PolicyDecisionType, UserContentManager, WebContext, WebView, gdk, gio, glib};
 
@@ -32,6 +36,7 @@ pub struct Host {
     pub canvas: RefCell<Option<Rc<arrange::Canvas>>>,
     theme: Cell<&'static str>,
     theme_stamp: Cell<Option<SystemTime>>,
+    bounds: Cell<Bounds>,
 }
 
 const CSS: &str = "
@@ -114,6 +119,7 @@ impl Host {
             canvas: RefCell::new(None),
             theme: Cell::new(current_theme()),
             theme_stamp: Cell::new(appearance_stamp()),
+            bounds: Cell::new(webwidget::desktop_bounds()),
         })
     }
 
@@ -170,7 +176,8 @@ impl Host {
             stamp: RefCell::new(stamp_of(&id)),
             timers: RefCell::new(Vec::new()),
         });
-        apply(&live, cells(&live.meta.borrow()));
+        let b = self.bounds.get();
+        apply(&live, cells(&live.meta.borrow()).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell));
         {
             let l = Rc::downgrade(&live);
             live.view.connect_load_changed(move |_, ev| {
@@ -179,6 +186,29 @@ impl Host {
                 {
                     bridge::start_sources(&l.view, &l.perms.borrow(), l.meta.borrow().refresh_secs, &l.timers);
                 }
+            });
+        }
+        {
+            let wid = id.clone();
+            let restarts = Rc::new(RefCell::new((0u8, Instant::now())));
+            live.view.connect_web_process_terminated(move |view, reason| {
+                eprintln!("tripppin-widgets: web process terminated for {wid}: {reason:?}");
+                let mut state = restarts.borrow_mut();
+                if state.1.elapsed() > Duration::from_secs(60) {
+                    state.0 = 0;
+                }
+                state.1 = Instant::now();
+                if state.0 >= 3 {
+                    eprintln!("tripppin-widgets: too many web process crashes for {wid}; giving up");
+                    return;
+                }
+                state.0 += 1;
+                let v = view.downgrade();
+                glib::timeout_add_local_once(Duration::from_millis(500), move || {
+                    if let Some(v) = v.upgrade() {
+                        v.reload();
+                    }
+                });
             });
         }
         live.view.load_uri(&format!("tripppin://{id}/index.html"));
@@ -195,8 +225,13 @@ impl Host {
         }
     }
 
-    /// Notices added, removed and changed widget folders, and a changed theme.
+    /// Notices added, removed and changed widget folders, and a changed theme or monitor size.
     fn sync(self: &Rc<Self>) {
+        let b = webwidget::desktop_bounds();
+        let bounds_changed = b != self.bounds.get();
+        if bounds_changed {
+            self.bounds.set(b);
+        }
         let want = webwidget::load_placed();
         let gone: Vec<String> =
             self.live.borrow().keys().filter(|id| !want.iter().any(|w| &w.id == *id)).cloned().collect();
@@ -214,6 +249,9 @@ impl Host {
             };
             let st = stamp_of(&w.id);
             if *live.stamp.borrow() == st {
+                if bounds_changed {
+                    apply(&live, cells(&live.meta.borrow()).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell));
+                }
                 continue;
             }
             // Only widget.json changed, or the page too?
@@ -223,7 +261,7 @@ impl Host {
             };
             *live.stamp.borrow_mut() = st;
             let old = live.meta.replace(w.clone());
-            apply(&live, cells(&w));
+            apply(&live, cells(&w).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell));
             if !json_only || old.permissions != w.permissions || old.refresh_secs != w.refresh_secs {
                 *live.perms.borrow_mut() = w.permissions.clone();
                 live.view.reload();
@@ -267,13 +305,21 @@ impl Host {
         }
     }
 
-    /// The widgets' places, in drawing order.
+    pub fn bounds(&self) -> Bounds {
+        self.bounds.get()
+    }
+
+    /// The widgets' places, clamped to the current work area, in drawing order.
     pub fn placed(&self) -> Vec<(String, String, Cells)> {
+        let b = self.bounds.get();
         let mut all: Vec<(String, String, Cells)> = self
             .live
             .borrow()
             .values()
-            .map(|l| (l.meta.borrow().id.clone(), l.meta.borrow().title.clone(), cells(&l.meta.borrow())))
+            .map(|l| {
+                let m = l.meta.borrow();
+                (m.id.clone(), m.title.clone(), cells(&m).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell))
+            })
             .collect();
         all.sort_by_key(|a| (a.2.y, a.2.x));
         all
@@ -293,8 +339,39 @@ pub fn apply(live: &Live, c: Cells) {
     live.view.set_size_request(w, h);
 }
 
-/// Lines from Hyprland's event socket; the arrange submap is how the shell and Settings ask for
-/// arranging.
+fn sock_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|r| Path::new(&r).join("tripppin-widgets.sock"))
+}
+
+/// Asks a running widget host to toggle arrange mode over `$XDG_RUNTIME_DIR/tripppin-widgets.sock`.
+pub fn signal_arrange() -> bool {
+    let Some(path) = sock_path() else { return false };
+    for _ in 0..4 {
+        if let Ok(mut s) = UnixStream::connect(&path) {
+            return s.write_all(b"arrange\n").is_ok();
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    false
+}
+
+/// Control socket requests (arrange toggle from Settings, Super+W, or scripts).
+fn sock_events(tx: async_channel::Sender<()>) {
+    std::thread::spawn(move || {
+        let Some(path) = sock_path() else { return };
+        let _ = std::fs::remove_file(&path);
+        let Ok(listener) = UnixListener::bind(&path) else { return };
+        for stream in listener.incoming().flatten() {
+            let mut line = String::new();
+            let mut r = BufReader::new(stream);
+            if r.read_line(&mut line).is_ok() && line.trim() == "arrange" {
+                let _ = tx.send_blocking(());
+            }
+        }
+    });
+}
+
+/// Lines from Hyprland's event socket; the arrange submap is kept as a fallback trigger.
 fn hypr_events(tx: async_channel::Sender<()>) {
     std::thread::spawn(move || {
         use std::io::BufRead;
@@ -330,13 +407,29 @@ pub fn run() -> ExitCode {
         gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         builtins::ensure();
         let host = Host::new();
+        let heartbeat = Arc::new(Mutex::new(Instant::now()));
+        let hb_ui = heartbeat.clone();
         host.sync();
         let h = host.clone();
         glib::timeout_add_local(Duration::from_millis(1500), move || {
+            if let Ok(mut t) = hb_ui.lock() {
+                *t = Instant::now();
+            }
             h.sync();
             glib::ControlFlow::Continue
         });
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(3));
+                let stalled = heartbeat.lock().is_ok_and(|t| t.elapsed() > Duration::from_secs(12));
+                if stalled {
+                    eprintln!("tripppin-widgets: main loop stalled >12s; exiting for supervisor restart");
+                    std::process::exit(1);
+                }
+            }
+        });
         let (tx, rx) = async_channel::unbounded();
+        sock_events(tx.clone());
         hypr_events(tx);
         let h = host.clone();
         glib::spawn_future_local(async move {
