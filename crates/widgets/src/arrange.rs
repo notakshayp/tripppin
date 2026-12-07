@@ -19,6 +19,7 @@ struct Frame {
 }
 
 pub struct Canvas {
+    backdrop: gtk::Window,
     win: gtk::Window,
     fixed: gtk::Fixed,
     frames: RefCell<Vec<Frame>>,
@@ -80,6 +81,29 @@ fn size_in_cells(win: &gtk::Window, host: &Host) -> (i32, i32, i32) {
 
 pub fn enter(host: &Rc<Host>) {
     diag::log("widgets", "ARRANGE", "enter", "");
+    // Cover open app windows with a clean backdrop and raise live widgets above it so Win+W
+    // opens an uncluttered widgets view instead of floating outlines over app windows.
+    let backdrop = gtk::Window::new();
+    backdrop.set_decorated(false);
+    backdrop.add_css_class("tw");
+    backdrop.add_css_class("tw-stage");
+    backdrop.init_layer_shell();
+    backdrop.set_layer(Layer::Top);
+    backdrop.set_namespace(Some("tripppin-widgets-stage"));
+    for e in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+        backdrop.set_anchor(e, true);
+    }
+    backdrop.set_exclusive_zone(-1);
+    backdrop.set_keyboard_mode(KeyboardMode::None);
+    backdrop.present();
+    if let Some(d) = gtk::gdk::Display::default() {
+        d.sync();
+    }
+
+    // Widgets enter Layer::Top after backdrop so they sit above app windows and the stage,
+    // while the arrange canvas remains in Layer::Overlay above every widget.
+    host.set_layer(Layer::Top);
+
     let win = gtk::Window::new();
     win.set_decorated(false);
     win.add_css_class("tw");
@@ -94,7 +118,7 @@ pub fn enter(host: &Rc<Host>) {
     win.set_keyboard_mode(KeyboardMode::Exclusive);
 
     let fixed = gtk::Fixed::new();
-    let canvas = Rc::new(Canvas { win: win.clone(), fixed: fixed.clone(), frames: RefCell::new(Vec::new()) });
+    let canvas = Rc::new(Canvas { backdrop, win: win.clone(), fixed: fixed.clone(), frames: RefCell::new(Vec::new()) });
     for (id, title, c) in host.placed() {
         let ov = frame_for(&title, c);
         let (x, y, _, _) = c.px();
@@ -220,5 +244,7 @@ pub fn leave(host: &Rc<Host>) {
     if let Some(c) = host.canvas.borrow_mut().take() {
         diag::log("widgets", "ARRANGE", "leave", "");
         c.win.destroy();
+        c.backdrop.destroy();
+        host.set_layer(Layer::Bottom);
     }
 }

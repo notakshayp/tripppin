@@ -35,32 +35,44 @@ pub struct Host {
     ctx: WebContext,
     pub live: RefCell<HashMap<String, Rc<Live>>>,
     pub canvas: RefCell<Option<Rc<arrange::Canvas>>>,
+    css: gtk::CssProvider,
     theme: Cell<&'static str>,
-    theme_stamp: Cell<Option<SystemTime>>,
+    signal: Cell<usize>,
     bounds: Cell<Bounds>,
 }
 
-const CSS: &str = "
-window.tw { background: transparent; }
-window.tw-canvas { background: rgba(0, 0, 0, 0.04); }
-.tw-strip { background: rgba(255, 90, 31, 0.92); }
-.tw-striptext { color: #0c0c0c; font: 700 10px monospace; padding: 0 8px; }
-.tw-strip .tw-x { color: #0c0c0c; font: 700 14px monospace; }
-.tw-handle { background: #ff5a1f; border: 1px solid #0c0c0c; }
-.tw-frame { border: 2px solid #ff5a1f; background: rgba(255, 90, 31, 0.08); }
-.tw-tag { background: #ff5a1f; color: #0c0c0c; font: 600 10px monospace; padding: 2px 6px; }
-.tw-x { background: #ff5a1f; color: #0c0c0c; font: 700 16px monospace; padding: 0 8px; margin: 2px; }
-.tw-grip { background: #ff5a1f; min-width: 16px; min-height: 16px; margin: 2px; }
-.tw-banner { background: #151515; border: 1px solid #3a3a3a; padding: 8px 14px; color: #e8e4dc; font: 600 11px monospace; }
-.tw-banner button { background: #ff5a1f; color: #0c0c0c; border: 0; border-radius: 0; padding: 4px 12px; font: 700 11px monospace; }
-";
-
-fn appearance_stamp() -> Option<SystemTime> {
-    std::fs::metadata(trip::paths::config_dir().join("appearance.json")).and_then(|m| m.modified()).ok()
+fn theme_css(theme: &str, signal: usize) -> String {
+    let (sig, on_sig) = policy::signal_colors(theme, signal);
+    let light = theme == "light";
+    let stage = if light { "rgba(230, 227, 220, 0.92)" } else { "rgba(16, 16, 16, 0.92)" };
+    let banner_bg = if light { "#f4f2ed" } else { "#151515" };
+    let banner_bd = if light { "#b3aea4" } else { "#3a3a3a" };
+    let banner_fg = if light { "#121212" } else { "#e8e4dc" };
+    format!(
+        "window.tw {{ background: transparent; }}\n\
+         window.tw-stage {{ background: {stage}; }}\n\
+         window.tw-canvas {{ background: transparent; }}\n\
+         .tw-strip {{ background: {sig}; }}\n\
+         .tw-striptext {{ color: {on_sig}; font: 700 10px monospace; padding: 0 8px; }}\n\
+         .tw-strip .tw-x {{ color: {on_sig}; font: 700 14px monospace; }}\n\
+         .tw-handle {{ background: {sig}; border: 1px solid {on_sig}; }}\n\
+         .tw-frame {{ border: 2px solid {sig}; background: alpha({sig}, 0.08); }}\n\
+         .tw-tag {{ background: {sig}; color: {on_sig}; font: 600 10px monospace; padding: 2px 6px; }}\n\
+         .tw-x {{ background: {sig}; color: {on_sig}; font: 700 16px monospace; padding: 0 8px; margin: 2px; }}\n\
+         .tw-grip {{ background: {sig}; min-width: 16px; min-height: 16px; margin: 2px; }}\n\
+         .tw-banner {{ background: {banner_bg}; border: 1px solid {banner_bd}; padding: 8px 14px; color: {banner_fg}; font: 600 11px monospace; }}\n\
+         .tw-banner button {{ background: {sig}; color: {on_sig}; border: 0; border-radius: 0; padding: 4px 12px; font: 700 11px monospace; }}\n"
+    )
 }
 
-fn current_theme() -> &'static str {
-    policy::theme_of(&std::fs::read_to_string(trip::paths::config_dir().join("appearance.json")).unwrap_or_default())
+fn current_look() -> (&'static str, usize) {
+    let raw = std::fs::read_to_string(trip::paths::config_dir().join("appearance.json")).unwrap_or_default();
+    policy::look_of(&raw)
+}
+
+fn theme_js(theme: &str, signal: usize) -> String {
+    let (sig, on_sig) = policy::signal_colors(theme, signal);
+    format!("window.tripppin&&tripppin._theme('{theme}','{sig}','{on_sig}')")
 }
 
 fn stamp_of(id: &str) -> Stamp {
@@ -77,7 +89,7 @@ fn stamp_of(id: &str) -> Stamp {
 }
 
 /// What the `tripppin://<id>/<path>` scheme answers with.
-fn serve(uri: &str, theme: &str) -> Option<(Vec<u8>, &'static str)> {
+fn serve(uri: &str, theme: &str, signal: usize) -> Option<(Vec<u8>, &'static str)> {
     let rest = uri.strip_prefix("tripppin://")?;
     let (id, path) = rest.split_once('/').unwrap_or((rest, ""));
     if !webwidget::valid_id(id) {
@@ -90,14 +102,15 @@ fn serve(uri: &str, theme: &str) -> Option<(Vec<u8>, &'static str)> {
     let bytes = std::fs::read(webwidget::dir_of(id).join(&rel)).ok()?;
     if rel == "index.html" {
         let w = webwidget::read(id)?;
-        let html = policy::inject(&String::from_utf8_lossy(&bytes), &policy::head(&w.permissions.net, theme));
+        let html = policy::inject(&String::from_utf8_lossy(&bytes), &policy::head(&w.permissions.net, theme, signal));
         return Some((html.into_bytes(), policy::content_type(&rel)));
     }
     Some((bytes, policy::content_type(&rel)))
 }
 
 impl Host {
-    fn new() -> Rc<Host> {
+    fn new(css: gtk::CssProvider) -> Rc<Host> {
+        let (t0, s0) = current_look();
         let ctx = WebContext::new();
         if let Some(sm) = ctx.security_manager() {
             sm.register_uri_scheme_as_secure("tripppin");
@@ -105,7 +118,8 @@ impl Host {
         }
         ctx.register_uri_scheme("tripppin", |req| {
             let uri = req.uri().map(|s| s.to_string()).unwrap_or_default();
-            match serve(&uri, current_theme()) {
+            let (t, s) = current_look();
+            match serve(&uri, t, s) {
                 Some((bytes, ct)) => {
                     let len = bytes.len() as i64;
                     let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_owned(bytes));
@@ -114,12 +128,17 @@ impl Host {
                 None => req.finish_error(&mut glib::Error::new(gio::IOErrorEnum::NotFound, "no such widget file")),
             }
         });
+        css.load_from_string(&theme_css(t0, s0));
+        if let Some(gs) = gtk::Settings::default() {
+            gs.set_gtk_application_prefer_dark_theme(t0 == "dark");
+        }
         Rc::new(Host {
             ctx,
             live: RefCell::new(HashMap::new()),
             canvas: RefCell::new(None),
-            theme: Cell::new(current_theme()),
-            theme_stamp: Cell::new(appearance_stamp()),
+            css,
+            theme: Cell::new(t0),
+            signal: Cell::new(s0),
             bounds: Cell::new(webwidget::desktop_bounds()),
         })
     }
@@ -161,7 +180,7 @@ impl Host {
         win.set_decorated(false);
         win.add_css_class("tw");
         win.init_layer_shell();
-        win.set_layer(Layer::Bottom);
+        win.set_layer(if self.canvas.borrow().is_some() { Layer::Top } else { Layer::Bottom });
         win.set_namespace(Some("tripppin-widget"));
         win.set_anchor(Edge::Top, true);
         win.set_anchor(Edge::Left, true);
@@ -180,11 +199,14 @@ impl Host {
         let b = self.bounds.get();
         apply(&live, cells(&live.meta.borrow()).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell));
         {
-            let l = Rc::downgrade(&live);
+            let (l, host_w) = (Rc::downgrade(&live), Rc::downgrade(self));
             live.view.connect_load_changed(move |_, ev| {
                 if ev == webkit6::LoadEvent::Finished
                     && let Some(l) = l.upgrade()
                 {
+                    if let Some(h) = host_w.upgrade() {
+                        bridge::js(&l.view, &theme_js(h.theme.get(), h.signal.get()));
+                    }
                     bridge::start_sources(&l.view, &l.perms.borrow(), l.meta.borrow().refresh_secs, &l.timers);
                 }
             });
@@ -264,17 +286,25 @@ impl Host {
                 live.view.reload();
             }
         }
-        let theme_stamp = appearance_stamp();
-        if theme_stamp != self.theme_stamp.get() {
-            self.theme_stamp.set(theme_stamp);
-            let t = current_theme();
-            if t != self.theme.get() {
-                self.theme.set(t);
-                diag::log("widgets", "THEME", "apply", t);
-                for l in self.live.borrow().values() {
-                    bridge::js(&l.view, &format!("window.tripppin&&tripppin._theme('{t}')"));
-                }
-            }
+        self.apply_look(false);
+    }
+
+    /// Re-reads `appearance.json` and updates GTK CSS, the arrange stage, and all live widgets.
+    pub fn apply_look(&self, force: bool) {
+        let (t, s) = current_look();
+        if !force && t == self.theme.get() && s == self.signal.get() {
+            return;
+        }
+        self.theme.set(t);
+        self.signal.set(s);
+        diag::log("widgets", "THEME", "apply", &format!("{t} sig={s}"));
+        self.css.load_from_string(&theme_css(t, s));
+        if let Some(gs) = gtk::Settings::default() {
+            gs.set_gtk_application_prefer_dark_theme(t == "dark");
+        }
+        let code = theme_js(t, s);
+        for l in self.live.borrow().values() {
+            bridge::js(&l.view, &code);
         }
     }
 
@@ -305,6 +335,13 @@ impl Host {
 
     pub fn bounds(&self) -> Bounds {
         self.bounds.get()
+    }
+
+    /// Moves every live widget surface to `layer` (raised while arranging, bottom normally).
+    pub fn set_layer(&self, layer: Layer) {
+        for live in self.live.borrow().values() {
+            live.win.set_layer(layer);
+        }
     }
 
     /// Updates cached monitor bounds from a background event and reclamps live widgets if needed.
@@ -372,10 +409,11 @@ pub fn signal_arrange() -> bool {
 
 enum HostEvent {
     Arrange,
+    Look,
     Bounds(Bounds),
 }
 
-/// Control socket requests (arrange toggle from Settings, Super+W, or scripts).
+/// Control socket requests (arrange toggle or live look reload from Settings / Shell).
 fn sock_events(tx: async_channel::Sender<HostEvent>) {
     std::thread::spawn(move || {
         let Some(path) = sock_path() else { return };
@@ -384,8 +422,16 @@ fn sock_events(tx: async_channel::Sender<HostEvent>) {
         for stream in listener.incoming().flatten() {
             let mut line = String::new();
             let mut r = BufReader::new(stream);
-            if r.read_line(&mut line).is_ok() && line.trim() == "arrange" {
-                let _ = tx.send_blocking(HostEvent::Arrange);
+            if r.read_line(&mut line).is_ok() {
+                match line.trim() {
+                    "arrange" => {
+                        let _ = tx.send_blocking(HostEvent::Arrange);
+                    }
+                    "look" => {
+                        let _ = tx.send_blocking(HostEvent::Look);
+                    }
+                    _ => {}
+                }
             }
         }
     });
@@ -432,10 +478,9 @@ pub fn run() -> ExitCode {
             s.set_gtk_xft_dpi(96 * 1024);
         }
         let css = gtk::CssProvider::new();
-        css.load_from_string(CSS);
         gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         builtins::ensure();
-        let host = Host::new();
+        let host = Host::new(css);
         let heartbeat = Arc::new(Mutex::new((Instant::now(), "init")));
         let hb_ui = heartbeat.clone();
         host.sync();
@@ -479,6 +524,7 @@ pub fn run() -> ExitCode {
             while let Ok(ev) = rx.recv().await {
                 match ev {
                     HostEvent::Arrange => h.toggle_arrange(),
+                    HostEvent::Look => h.apply_look(true),
                     HostEvent::Bounds(b) => h.update_bounds(b),
                 }
             }

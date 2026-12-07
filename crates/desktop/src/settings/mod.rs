@@ -250,6 +250,7 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
                 s.look.mode = mode;
             }
             s.look.save();
+            persist::write();
             crate::shell::signal_look();
         }
         Msg::Signal(i) => {

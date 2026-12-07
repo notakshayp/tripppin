@@ -31,10 +31,11 @@ pub fn signal_dock(on: bool) {
     overview::signal("tripppin-shell", if on { "dock-on" } else { "dock-off" });
 }
 
-/// Tells the running shell to re-read theme/signal colour immediately.
+/// Tells the running shell and widget host to re-read theme/signal colour immediately.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn signal_look() {
     overview::signal("tripppin-shell", "look");
+    overview::signal("tripppin-widgets", "look");
 }
 
 #[cfg(target_os = "linux")]

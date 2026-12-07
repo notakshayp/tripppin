@@ -1049,6 +1049,7 @@ fn toggle(s: &mut Shell, sw: Switch) -> Task<Msg> {
             return Task::perform(
                 async move {
                     status::set_mode(mode);
+                    super::overview::signal("tripppin-widgets", "look");
                     systheme::apply(mode);
                 },
                 |()| Msg::Noop,
