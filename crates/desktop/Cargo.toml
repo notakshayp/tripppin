@@ -21,7 +21,7 @@ trip = { path = "../trip" }
 hwdetect.workspace = true
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
-iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "wayland", "crisp", "thread-pool", "svg", "image", "tokio", "advanced", "canvas", "fira-sans"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "wayland", "crisp", "thread-pool", "svg", "image", "tokio", "advanced", "canvas", "fira-sans", "markdown"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # winit and softbuffer need a display backend picked on Linux.
