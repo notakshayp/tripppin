@@ -15,6 +15,7 @@ use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
+use trip::diag;
 use webkit6::{WebView, glib};
 
 /// The strip's height and the corner's size, in pixels.
@@ -36,8 +37,9 @@ pub fn cursor() -> Option<(f64, f64)> {
     Some((v["x"].as_f64()?, v["y"].as_f64()?))
 }
 
-/// The screen's size in cells (the work area widgets may fill).
-pub fn screen_cells(win: &gtk::Window) -> (i32, i32) {
+/// The screen's work area in cells (`cols, bottom`) from cached bounds (zero subprocess spawns).
+pub fn screen_cells(host: &Host, win: &gtk::Window) -> (i32, i32) {
+    let b = host.bounds();
     let c = trip::webwidget::CELL as i32;
     let geo = WidgetExt::display(win)
         .monitors()
@@ -45,8 +47,13 @@ pub fn screen_cells(win: &gtk::Window) -> (i32, i32) {
         .and_then(|m| m.downcast::<gtk::gdk::Monitor>().ok())
         .map(|m| m.geometry());
     match geo {
-        Some(g) if g.width() > 0 => (g.width() / c, g.height() / c),
-        _ => (48, 27),
+        Some(g) if g.width() > 0 => {
+            let cols = g.width() / c;
+            let rows = g.height() / c;
+            let reserved_bottom = (b.rows as i32 - b.bottom_cell).max(0);
+            (cols, (rows - reserved_bottom).max(b.top_cell + trip::webwidget::MIN_H as i32))
+        }
+        _ => (b.cols as i32, b.bottom_cell),
     }
 }
 
@@ -193,13 +200,14 @@ pub fn wrap(host: &Rc<Host>, id: &str, title: &str, win: &gtk::Window, view: &We
 
 /// One frame of a drag: where the pointer is now, and the snapped place or size it means.
 fn follow(host: &Weak<Host>, state: &Rc<RefCell<Option<Drag>>>, id: &str, win: &gtk::Window) {
+    let _span = diag::Span::start("widgets", "chrome_follow", id, 10);
     let Some(h) = host.upgrade() else { return };
     let (zone, start, from) = match state.borrow().as_ref() {
         Some(d) => (d.zone, d.start, d.from),
         None => return,
     };
     let Some((x, y)) = cursor() else { return };
-    let (cols, rows) = screen_cells(win);
+    let (cols, rows) = screen_cells(&h, win);
     let (dx, dy) = (x - from.0, y - from.1);
     let target = match zone {
         Zone::Body => grid::moved(start, dx, dy, cols, rows),

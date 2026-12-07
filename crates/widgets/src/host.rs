@@ -7,10 +7,15 @@ use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::time::{Duration, SystemTime};
-use trip::webwidget::{self, Permissions, WebWidget};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+use trip::diag;
+use trip::webwidget::{self, Bounds, Permissions, WebWidget};
 use webkit6::prelude::*;
 use webkit6::{NavigationPolicyDecision, PolicyDecisionType, UserContentManager, WebContext, WebView, gdk, gio, glib};
 
@@ -32,11 +37,12 @@ pub struct Host {
     pub canvas: RefCell<Option<Rc<arrange::Canvas>>>,
     theme: Cell<&'static str>,
     theme_stamp: Cell<Option<SystemTime>>,
+    bounds: Cell<Bounds>,
 }
 
 const CSS: &str = "
 window.tw { background: transparent; }
-window.tw-canvas { background: rgba(0, 0, 0, 0.0); }
+window.tw-canvas { background: rgba(0, 0, 0, 0.04); }
 .tw-strip { background: rgba(255, 90, 31, 0.92); }
 .tw-striptext { color: #0c0c0c; font: 700 10px monospace; padding: 0 8px; }
 .tw-strip .tw-x { color: #0c0c0c; font: 700 14px monospace; }
@@ -114,6 +120,7 @@ impl Host {
             canvas: RefCell::new(None),
             theme: Cell::new(current_theme()),
             theme_stamp: Cell::new(appearance_stamp()),
+            bounds: Cell::new(webwidget::desktop_bounds()),
         })
     }
 
@@ -170,7 +177,8 @@ impl Host {
             stamp: RefCell::new(stamp_of(&id)),
             timers: RefCell::new(Vec::new()),
         });
-        apply(&live, cells(&live.meta.borrow()));
+        let b = self.bounds.get();
+        apply(&live, cells(&live.meta.borrow()).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell));
         {
             let l = Rc::downgrade(&live);
             live.view.connect_load_changed(move |_, ev| {
@@ -179,6 +187,30 @@ impl Host {
                 {
                     bridge::start_sources(&l.view, &l.perms.borrow(), l.meta.borrow().refresh_secs, &l.timers);
                 }
+            });
+        }
+        {
+            let wid = id.clone();
+            let restarts = Rc::new(RefCell::new((0u8, Instant::now())));
+            live.view.connect_web_process_terminated(move |view, reason| {
+                eprintln!("tripppin-widgets: web process terminated for {wid}: {reason:?}");
+                diag::log("widgets", "WEB", "process_terminated", &format!("id={wid} reason={reason:?}"));
+                let mut state = restarts.borrow_mut();
+                if state.1.elapsed() > Duration::from_secs(60) {
+                    state.0 = 0;
+                }
+                state.1 = Instant::now();
+                if state.0 >= 3 {
+                    eprintln!("tripppin-widgets: too many web process crashes for {wid}; giving up");
+                    return;
+                }
+                state.0 += 1;
+                let v = view.downgrade();
+                glib::timeout_add_local_once(Duration::from_millis(500), move || {
+                    if let Some(v) = v.upgrade() {
+                        v.reload();
+                    }
+                });
             });
         }
         live.view.load_uri(&format!("tripppin://{id}/index.html"));
@@ -195,9 +227,12 @@ impl Host {
         }
     }
 
-    /// Notices added, removed and changed widget folders, and a changed theme.
+    /// Notices added, removed and changed widget folders and theme updates without blocking on
+    /// compositor subprocesses.
     fn sync(self: &Rc<Self>) {
-        let want = webwidget::load_placed();
+        let _span = diag::Span::start("widgets", "sync", "", 20);
+        let b = self.bounds.get();
+        let want = webwidget::load_placed_in(b);
         let gone: Vec<String> =
             self.live.borrow().keys().filter(|id| !want.iter().any(|w| &w.id == *id)).cloned().collect();
         for id in gone {
@@ -223,7 +258,7 @@ impl Host {
             };
             *live.stamp.borrow_mut() = st;
             let old = live.meta.replace(w.clone());
-            apply(&live, cells(&w));
+            apply(&live, cells(&w).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell));
             if !json_only || old.permissions != w.permissions || old.refresh_secs != w.refresh_secs {
                 *live.perms.borrow_mut() = w.permissions.clone();
                 live.view.reload();
@@ -235,6 +270,7 @@ impl Host {
             let t = current_theme();
             if t != self.theme.get() {
                 self.theme.set(t);
+                diag::log("widgets", "THEME", "apply", t);
                 for l in self.live.borrow().values() {
                     bridge::js(&l.view, &format!("window.tripppin&&tripppin._theme('{t}')"));
                 }
@@ -267,13 +303,38 @@ impl Host {
         }
     }
 
-    /// The widgets' places, in drawing order.
+    pub fn bounds(&self) -> Bounds {
+        self.bounds.get()
+    }
+
+    /// Updates cached monitor bounds from a background event and reclamps live widgets if needed.
+    fn update_bounds(&self, b: Bounds) {
+        if b == self.bounds.get() {
+            return;
+        }
+        self.bounds.set(b);
+        diag::log(
+            "widgets",
+            "BOUNDS",
+            "update",
+            &format!("cols={} rows={} top={} bottom={}", b.cols, b.rows, b.top_cell, b.bottom_cell),
+        );
+        for live in self.live.borrow().values() {
+            apply(live, cells(&live.meta.borrow()).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell));
+        }
+    }
+
+    /// The widgets' places, clamped to the current work area, in drawing order.
     pub fn placed(&self) -> Vec<(String, String, Cells)> {
+        let b = self.bounds.get();
         let mut all: Vec<(String, String, Cells)> = self
             .live
             .borrow()
             .values()
-            .map(|l| (l.meta.borrow().id.clone(), l.meta.borrow().title.clone(), cells(&l.meta.borrow())))
+            .map(|l| {
+                let m = l.meta.borrow();
+                (m.id.clone(), m.title.clone(), cells(&m).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell))
+            })
             .collect();
         all.sort_by_key(|a| (a.2.y, a.2.x));
         all
@@ -293,9 +354,46 @@ pub fn apply(live: &Live, c: Cells) {
     live.view.set_size_request(w, h);
 }
 
-/// Lines from Hyprland's event socket; the arrange submap is how the shell and Settings ask for
-/// arranging.
-fn hypr_events(tx: async_channel::Sender<()>) {
+fn sock_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|r| Path::new(&r).join("tripppin-widgets.sock"))
+}
+
+/// Asks a running widget host to toggle arrange mode over `$XDG_RUNTIME_DIR/tripppin-widgets.sock`.
+pub fn signal_arrange() -> bool {
+    let Some(path) = sock_path() else { return false };
+    for _ in 0..4 {
+        if let Ok(mut s) = UnixStream::connect(&path) {
+            return s.write_all(b"arrange\n").is_ok();
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    false
+}
+
+enum HostEvent {
+    Arrange,
+    Bounds(Bounds),
+}
+
+/// Control socket requests (arrange toggle from Settings, Super+W, or scripts).
+fn sock_events(tx: async_channel::Sender<HostEvent>) {
+    std::thread::spawn(move || {
+        let Some(path) = sock_path() else { return };
+        let _ = std::fs::remove_file(&path);
+        let Ok(listener) = UnixListener::bind(&path) else { return };
+        for stream in listener.incoming().flatten() {
+            let mut line = String::new();
+            let mut r = BufReader::new(stream);
+            if r.read_line(&mut line).is_ok() && line.trim() == "arrange" {
+                let _ = tx.send_blocking(HostEvent::Arrange);
+            }
+        }
+    });
+}
+
+/// Lines from Hyprland's event socket: triggers arrange mode and refreshes monitor bounds off the
+/// GTK main thread whenever monitors or config change.
+fn hypr_events(tx: async_channel::Sender<HostEvent>) {
     std::thread::spawn(move || {
         use std::io::BufRead;
         loop {
@@ -306,8 +404,16 @@ fn hypr_events(tx: async_channel::Sender<()>) {
                 && let Ok(s) = std::os::unix::net::UnixStream::connect(path)
             {
                 for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
-                    if line.trim() == "submap>>arrange" && tx.send_blocking(()).is_err() {
-                        return;
+                    let t = line.trim();
+                    if t == "submap>>arrange" {
+                        if tx.send_blocking(HostEvent::Arrange).is_err() {
+                            return;
+                        }
+                    } else if t.starts_with("monitor") || t == "configreloaded>>" {
+                        let b = webwidget::desktop_bounds();
+                        if tx.send_blocking(HostEvent::Bounds(b)).is_err() {
+                            return;
+                        }
                     }
                 }
             }
@@ -330,26 +436,55 @@ pub fn run() -> ExitCode {
         gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         builtins::ensure();
         let host = Host::new();
+        let heartbeat = Arc::new(Mutex::new((Instant::now(), "init")));
+        let hb_ui = heartbeat.clone();
         host.sync();
         let h = host.clone();
         glib::timeout_add_local(Duration::from_millis(1500), move || {
+            if let Ok(mut state) = hb_ui.lock() {
+                *state = (Instant::now(), "sync");
+            }
             h.sync();
+            if let Ok(mut state) = hb_ui.lock() {
+                *state = (Instant::now(), "idle");
+            }
             glib::ControlFlow::Continue
         });
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(5));
+                let stall = heartbeat.lock().ok().and_then(|s| {
+                    let e = s.0.elapsed();
+                    (e > Duration::from_secs(30)).then_some((e, s.1))
+                });
+                if let Some((elapsed, phase)) = stall {
+                    diag::log(
+                        "widgets",
+                        "STALL",
+                        "main_loop_stalled",
+                        &format!("elapsed={:.1}s last_phase={phase}", elapsed.as_secs_f64()),
+                    );
+                    eprintln!(
+                        "tripppin-widgets: main loop stalled >30s (last_phase={phase}); exiting for supervisor restart"
+                    );
+                    std::process::exit(1);
+                }
+            }
+        });
         let (tx, rx) = async_channel::unbounded();
+        sock_events(tx.clone());
         hypr_events(tx);
         let h = host.clone();
         glib::spawn_future_local(async move {
-            while rx.recv().await.is_ok() {
-                h.toggle_arrange();
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    HostEvent::Arrange => h.toggle_arrange(),
+                    HostEvent::Bounds(b) => h.update_bounds(b),
+                }
             }
         });
-        // SIGUSR1 toggles arrange mode too (for scripts and tests; Hyprland's submap is the usual way).
-        let h = host.clone();
-        glib::unix_signal_add_local(10, move || {
-            h.toggle_arrange();
-            glib::ControlFlow::Continue
-        });
+        // Note: do NOT install a GLib SIGUSR1 handler here; JavaScriptCore uses SIGUSR1
+        // internally to suspend threads during GC and overwriting it deadlocks JSC.
         // Keep the host alive with no windows (every widget may have been removed).
         std::mem::forget(app.hold());
         std::mem::forget(host);

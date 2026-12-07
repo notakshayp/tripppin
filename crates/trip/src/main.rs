@@ -5,7 +5,7 @@ use serde::Serialize;
 
 mod storecmd;
 
-use trip::{agent, logo, model};
+use trip::{agent, diag, logo, model};
 
 #[derive(Parser)]
 #[command(name = "trip", version, about = "Tripppin: tell your computer what you want.")]
@@ -16,6 +16,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Toggle OS-level debug logging and loop profiling.
+    #[command(subcommand)]
+    Debug(DebugCommand),
     /// Show this machine's hardware and the model it should run.
     Hw {
         /// Print JSON instead of text.
@@ -105,6 +108,27 @@ enum ModelCommand {
     Serve,
 }
 
+#[derive(Subcommand)]
+enum DebugCommand {
+    /// Turn on OS-level debug and profiler logging across the session.
+    On {
+        /// Log every tick/event instead of only slow operations and state transitions.
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// Turn off persistent debug logging.
+    Off,
+    /// Show whether debug mode is on and where the log lives.
+    Status,
+    /// Print recent lines from os-loop.log.
+    Tail {
+        #[arg(short = 'n', long, default_value_t = 80)]
+        lines: usize,
+    },
+    /// Clear existing debug logs.
+    Clear,
+}
+
 #[derive(Serialize)]
 struct HwReport<'a> {
     hardware: &'a Hardware,
@@ -113,6 +137,7 @@ struct HwReport<'a> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Debug(cmd) => debug(cmd),
         Command::Hw { json } => hw(json),
         Command::Ask { words } => model::ask(&words.join(" ")),
         Command::Do { words } => agent::once(&words.join(" ")),
@@ -158,6 +183,40 @@ fn summary() -> Vec<String> {
         }
     }
     lines
+}
+
+fn debug(cmd: DebugCommand) -> Result<()> {
+    match cmd {
+        DebugCommand::On { verbose } => {
+            diag::set_enabled(true, verbose)?;
+            println!("debug    on{} ({})", if verbose { " (verbose)" } else { "" }, diag::log_path().display());
+        }
+        DebugCommand::Off => {
+            diag::set_enabled(false, false)?;
+            println!("debug    off");
+        }
+        DebugCommand::Status => {
+            let lvl = diag::refresh();
+            let state = match lvl {
+                0 => "off",
+                1 => "on",
+                _ => "verbose",
+            };
+            println!("debug    {state}");
+            println!("log      {}", diag::log_path().display());
+        }
+        DebugCommand::Tail { lines } => {
+            let out = diag::tail(lines);
+            if !out.is_empty() {
+                println!("{out}");
+            }
+        }
+        DebugCommand::Clear => {
+            diag::clear_logs()?;
+            println!("cleared  {}", diag::log_path().display());
+        }
+    }
+    Ok(())
 }
 
 fn hw(json: bool) -> Result<()> {

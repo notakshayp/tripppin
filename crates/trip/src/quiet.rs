@@ -49,6 +49,14 @@ pub fn root(bin: &str) -> Command {
 /// Runs `cmd` (built with [`command`], or with its streams set), waits at most `timeout`, and
 /// returns what it printed. A program that overruns is killed and reported as timed out.
 pub fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
+    let started = Instant::now();
+    let label = if crate::diag::enabled() {
+        let prog = cmd.get_program().to_string_lossy();
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        format!("{prog} {}", args.join(" "))
+    } else {
+        String::new()
+    };
     let mut child = cmd.spawn()?;
     let drain = |s: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
@@ -68,11 +76,20 @@ pub fn run(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
             None if start.elapsed() >= timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if !label.is_empty() {
+                    crate::diag::log("cmd", "TIMEOUT", &label, &format!("limit={}ms", timeout.as_millis()));
+                }
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "it took too long"));
             }
             None => std::thread::sleep(Duration::from_millis(15)),
         }
     };
+    if !label.is_empty() {
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        if ms >= 20.0 || crate::diag::verbose() {
+            crate::diag::log("cmd", "PROF", &label, &format!("dur={ms:.2}ms status={}", status));
+        }
+    }
     Ok(Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
 }
 

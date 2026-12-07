@@ -19,6 +19,7 @@ pub const LIMIT_H: u32 = 45;
 pub const MAX_H: u32 = 12;
 /// How wide the desktop is assumed to be, in cells, when placing a new widget.
 pub const DESK_COLS: u32 = 32;
+pub const DESK_ROWS: u32 = 18;
 pub const MAX_COMMAND: usize = 600;
 pub const MAX_HTML: usize = 40_000;
 pub const MAX_JS: usize = 40_000;
@@ -26,6 +27,57 @@ pub const MAX_CSS: usize = 20_000;
 pub const MIN_EVERY_SECS: u64 = 5;
 const MAX_HOSTS: usize = 8;
 const MAX_COMMANDS: usize = 8;
+
+/// Visible widget work area on the desktop, in grid cells (`top_cell..bottom_cell`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    pub cols: u32,
+    pub rows: u32,
+    pub top_cell: i32,
+    pub bottom_cell: i32,
+}
+
+impl Default for Bounds {
+    fn default() -> Self {
+        Self { cols: DESK_COLS, rows: DESK_ROWS, top_cell: 1, bottom_cell: (DESK_ROWS as i32) - 2 }
+    }
+}
+
+/// Parses `hyprctl monitors -j` into cell bounds, leaving room for the top bar and bottom dock.
+pub fn parse_bounds(json: &str) -> Option<Bounds> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let all = v.as_array()?;
+    let m = all.iter().find(|m| m["focused"].as_bool().unwrap_or(false)).or_else(|| all.first())?;
+    let scale = m["scale"].as_f64().unwrap_or(1.0).max(0.1);
+    let lw = m["width"].as_f64()? / scale;
+    let lh = m["height"].as_f64()? / scale;
+    if lw <= 0.0 || lh <= 0.0 {
+        return None;
+    }
+    let cell = CELL as f64;
+    let cols = (lw / cell).floor().max(8.0) as u32;
+    let rows = (lh / cell).floor().max(6.0) as u32;
+    let res_top = m["reserved"].get(1).and_then(Value::as_f64).unwrap_or(40.0).max(0.0);
+    let res_bottom = m["reserved"].get(3).and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+    let top_cell = ((res_top / cell).ceil() as i32).max(1);
+    let bottom_reserved = (res_bottom / cell).ceil() as i32;
+    let bottom_cell = (rows as i32 - bottom_reserved).clamp(top_cell + MIN_H as i32, rows as i32);
+    Some(Bounds { cols, rows, top_cell, bottom_cell })
+}
+
+/// Live desktop work area from Hyprland, or sensible defaults off-compositor.
+pub fn desktop_bounds() -> Bounds {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::quiet::{self, Limited};
+        if let Ok(o) = quiet::command("hyprctl").args(["monitors", "-j"]).out()
+            && let Some(b) = parse_bounds(&String::from_utf8_lossy(&o.stdout))
+        {
+            return b;
+        }
+    }
+    Bounds::default()
+}
 
 /// A command a widget may run by name through `tripppin.run(name)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,32 +203,44 @@ pub fn save(w: &WebWidget) -> Result<(), String> {
     std::fs::rename(&tmp, d.join("widget.json")).map_err(|e| e.to_string())
 }
 
-/// The first free spot for a `w`x`h` widget among `others`, scanning rows from the top.
-/// The top two rows are left to the bar.
-pub fn place(others: &[WebWidget], w: u32, h: u32, cols: u32) -> (i32, i32) {
-    let max_x = cols.saturating_sub(w).max(1) as i32;
-    for y in 2..60 {
-        for x in 1..=max_x {
+/// The first free spot for a `w`x`h` widget among `others`, scanning rows within `b`.
+pub fn place_in(others: &[WebWidget], w: u32, h: u32, b: Bounds) -> (i32, i32) {
+    let min_x = if b.cols.saturating_sub(w) >= 1 { 1 } else { 0 };
+    let max_x = b.cols.saturating_sub(w).max(min_x) as i32;
+    let max_y = (b.bottom_cell - h as i32).max(b.top_cell);
+    for y in b.top_cell..=max_y {
+        for x in min_x as i32..=max_x {
             if !others.iter().any(|o| o.overlaps(x, y, w, h)) {
                 return (x, y);
             }
         }
     }
-    (1, 2)
+    (min_x as i32, b.top_cell)
 }
 
-/// Every widget, with those that have no position placed (and saved).
-pub fn load_placed() -> Vec<WebWidget> {
+/// The first free spot for a `w`x`h` widget among `others`, scanning rows from the top.
+/// The top two rows are left to the bar.
+pub fn place(others: &[WebWidget], w: u32, h: u32, cols: u32) -> (i32, i32) {
+    place_in(others, w, h, Bounds { cols, rows: 60, top_cell: 2, bottom_cell: 60 })
+}
+
+/// Every widget, with unplaced ones positioned using caller-supplied `Bounds`.
+pub fn load_placed_in(b: Bounds) -> Vec<WebWidget> {
     let mut all = list();
     for i in 0..all.len() {
         if all[i].x < 0 || all[i].y < 0 {
-            let (x, y) = place(&all, all[i].w, all[i].h, DESK_COLS);
+            let (x, y) = place_in(&all, all[i].w, all[i].h, b);
             all[i].x = x;
             all[i].y = y;
             let _ = save(&all[i]);
         }
     }
     all
+}
+
+/// Every widget, with those that have no position placed (and saved).
+pub fn load_placed() -> Vec<WebWidget> {
+    load_placed_in(desktop_bounds())
 }
 
 /// Snaps a pixel length to the grid, no lower than `min` cells.
@@ -428,9 +492,10 @@ pub fn create(spec: &Spec) -> Result<WebWidget, String> {
         return Err("\"title\" must be lower-case friendly: letters, numbers, spaces and dashes.".into());
     }
     let all = list();
+    let b = desktop_bounds();
     let (x, y) = match all.iter().find(|o| o.id == id) {
         Some(old) => (old.x, old.y),
-        None => place(&all, spec.w, spec.h, DESK_COLS),
+        None => place_in(&all, spec.w, spec.h, b),
     };
     let widget = WebWidget {
         id: id.clone(),
@@ -541,5 +606,25 @@ mod tests {
         };
         let (x, y) = place(&[a], 8, 4, DESK_COLS);
         assert!(x >= 9 || y >= 6);
+    }
+
+    #[test]
+    fn parse_bounds_and_place_in_respect_reserved_area() {
+        let json = r#"[{"focused":true,"width":1920,"height":1080,"scale":1.5,"reserved":[0,40,0,88]}]"#;
+        let b = parse_bounds(json).unwrap();
+        assert_eq!(b, Bounds { cols: 32, rows: 18, top_cell: 1, bottom_cell: 15 });
+        let full_row = WebWidget {
+            id: "w1".into(),
+            title: "w1".into(),
+            w: 30,
+            h: 11,
+            x: 1,
+            y: 1,
+            refresh_secs: None,
+            permissions: Permissions::default(),
+        };
+        let (x, y) = place_in(&[full_row], 8, 4, b);
+        assert!(x >= 0 && x + 8 <= b.cols as i32);
+        assert!(y >= b.top_cell && y + 4 <= b.bottom_cell);
     }
 }

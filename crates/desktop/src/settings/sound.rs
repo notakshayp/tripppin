@@ -87,6 +87,7 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
         Msg::Volume(pct) => {
             let muted = s.data.volume.is_some_and(|v| v.1);
             s.data.volume = Some((pct, muted));
+            super::persist::save_volume(Some(pct), None, None);
             work(move || if sysx::set_volume(pct) { String::new() } else { "couldn't change the volume".into() })
                 .map(Msg::Done)
         }
@@ -95,13 +96,19 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             if let Some(v) = &mut s.data.volume {
                 v.1 = !now;
             }
+            super::persist::save_volume(None, Some(!now), None);
             work(move || if sysx::set_mute(!now) { String::new() } else { "couldn't change mute".into() })
                 .map(Msg::Done)
         }
         Msg::Use(id) => {
+            let mut sink_name = None;
             for k in &mut s.data.sinks {
                 k.default = k.id == id;
+                if k.default {
+                    sink_name = Some(k.name.clone());
+                }
             }
+            super::persist::save_volume(None, None, sink_name);
             work(move || {
                 let ok = quiet::command("wpctl")
                     .args(["set-default", &id.to_string()])

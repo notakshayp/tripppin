@@ -114,7 +114,10 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
         Msg::Toggle => {
             let on = s.data.powered != Some(true);
             act(s, move || match ctl(&["power", if on { "on" } else { "off" }], 8) {
-                Ok(o) if o.contains("succeeded") => String::new(),
+                Ok(o) if o.contains("succeeded") => {
+                    super::persist::save_bluetooth(on);
+                    String::new()
+                }
                 Ok(o) => ui::one_line(&o),
                 Err(e) => e,
             })

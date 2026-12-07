@@ -20,8 +20,74 @@ mod chrome;
 mod host;
 
 #[cfg(target_os = "linux")]
+fn wayland_alive() -> bool {
+    let Some(run) = std::env::var_os("XDG_RUNTIME_DIR") else { return false };
+    let Some(disp) = std::env::var_os("WAYLAND_DISPLAY") else { return false };
+    std::path::Path::new(&run).join(disp).exists()
+}
+
+#[cfg(target_os = "linux")]
+fn supervise() -> std::process::ExitCode {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let Ok(exe) = std::env::current_exe() else {
+        return host::run();
+    };
+    let mut backoff = Duration::from_millis(500);
+    loop {
+        let started = Instant::now();
+        let mut cmd = Command::new(&exe);
+        cmd.arg("--host");
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            cmd.env("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+        if std::env::var_os("GSK_RENDERER").is_none() {
+            cmd.env("GSK_RENDERER", "cairo");
+        }
+        // WebKit's bmalloc scavenger thread can busy-spin while holding heap locks on musl/suspend;
+        // Malloc=1 routes allocations to system malloc cleanly.
+        if std::env::var_os("Malloc").is_none() {
+            cmd.env("Malloc", "1");
+        }
+        match cmd.status() {
+            Ok(status) => {
+                if !wayland_alive() {
+                    return if status.success() {
+                        std::process::ExitCode::SUCCESS
+                    } else {
+                        std::process::ExitCode::FAILURE
+                    };
+                }
+                eprintln!("tripppin-widgets: host exited ({status}); restarting");
+            }
+            Err(e) => {
+                eprintln!("tripppin-widgets: failed to start host: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+        if started.elapsed() >= Duration::from_secs(15) {
+            backoff = Duration::from_millis(500);
+        } else {
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+        }
+        std::thread::sleep(backoff);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
-    host::run()
+    match std::env::args().nth(1).as_deref() {
+        Some("--arrange") => {
+            if host::signal_arrange() {
+                std::process::ExitCode::SUCCESS
+            } else {
+                std::process::ExitCode::FAILURE
+            }
+        }
+        Some("--host") => host::run(),
+        _ => supervise(),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
