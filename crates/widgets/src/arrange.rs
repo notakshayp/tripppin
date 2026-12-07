@@ -10,6 +10,7 @@ use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::RefCell;
 use std::rc::Rc;
+use trip::diag;
 
 struct Frame {
     id: String,
@@ -78,6 +79,7 @@ fn size_in_cells(win: &gtk::Window, host: &Host) -> (i32, i32, i32) {
 }
 
 pub fn enter(host: &Rc<Host>) {
+    diag::log("widgets", "ARRANGE", "enter", "");
     let win = gtk::Window::new();
     win.set_decorated(false);
     win.add_css_class("tw");
@@ -173,11 +175,8 @@ pub fn enter(host: &Rc<Host>) {
             let (x, y, w, h) = target.px();
             canvas.fixed.move_(&frames[idx].overlay, x as f64, y as f64);
             frames[idx].overlay.set_size_request(w, h);
-            if let Some(h) = host.upgrade()
-                && let Some(live) = h.live.borrow().get(&frames[idx].id)
-            {
-                host::apply(live, target);
-            }
+            frames[idx].overlay.queue_draw();
+            canvas.fixed.queue_draw();
         });
     }
     {
@@ -192,12 +191,23 @@ pub fn enter(host: &Rc<Host>) {
             if zone == Zone::Close {
                 // A click, not a drag that ended up on the x.
                 if dx.abs() < 6.0 && dy.abs() < 6.0 {
+                    diag::log("widgets", "ARRANGE", "remove", &id);
                     canvas.forget(&id);
                     h.remove(&id);
                 }
             } else {
+                if let Some(live) = h.live.borrow().get(&id) {
+                    host::apply(live, cells);
+                }
+                diag::log(
+                    "widgets",
+                    "ARRANGE",
+                    "commit",
+                    &format!("id={id} x={} y={} w={} h={}", cells.x, cells.y, cells.w, cells.h),
+                );
                 h.save_geometry(&id, cells);
             }
+            canvas.fixed.queue_draw();
         });
     }
     fixed.add_controller(drag);
@@ -208,6 +218,7 @@ pub fn enter(host: &Rc<Host>) {
 
 pub fn leave(host: &Rc<Host>) {
     if let Some(c) = host.canvas.borrow_mut().take() {
+        diag::log("widgets", "ARRANGE", "leave", "");
         c.win.destroy();
     }
 }

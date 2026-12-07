@@ -22,6 +22,7 @@ use iced_layershell::to_layer_message;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime};
+use trip::diag;
 use trip::timex::{Clock, Local};
 
 const BAR_H: u32 = 40;
@@ -91,19 +92,14 @@ enum Kind {
     Dock,
     /// The widgets: under the windows, or over them while arranging.
     Desk,
-    /// Fills the screen under an open panel and closes it when clicked.
-    Catcher,
-    Quick,
-    Log,
-    Menu,
+    /// Full-screen overlay holding both the outside-click catcher and whichever panel is open.
+    Panel,
     /// The dictation pill.
     Dictate,
     /// The desktops overview, full screen.
     Overview,
     /// The app launcher, full screen.
     Launcher,
-    /// The menu a right-click on a dock key opens.
-    DockMenu,
     /// The strip of controls on the focused window.
     Ctl,
     /// The orange square a drag shows over the tile it would swap with.
@@ -112,8 +108,6 @@ enum Kind {
     Shelf,
     /// Minimised windows.
     Tray,
-    /// The menu a right-click on a desktop key in the bar opens.
-    WsMenu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -125,11 +119,18 @@ enum Switch {
     Saver,
 }
 
-/// Which panel is open, and its surfaces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PanelKind {
+    QuickLog,
+    Menu,
+    Dock { left: i32 },
+    Ws { left: i32 },
+}
+
+/// Which panel is open, on a single full-screen overlay surface with its outside-click catcher.
 struct Open {
-    ids: Vec<Id>,
-    quick: Id,
-    log: Id,
+    panel: Id,
+    kind: PanelKind,
 }
 
 struct Shell {
@@ -186,6 +187,8 @@ struct Shell {
     applied: (Mode, usize),
     /// Desktop names, shared with the overview.
     ws_names: Vec<String>,
+    /// User-added desktops kept visible in the bar even when empty.
+    pinned_ws: Vec<i64>,
     /// The desktop key whose menu is open, and the name being typed when it is RENAME.
     ws_menu: Option<i64>,
     ws_rename: Option<(i64, String)>,
@@ -252,6 +255,7 @@ impl Shell {
             apps_stamp: dock::apps_stamp(),
             applied: (Mode::load(), signal),
             ws_names: overview::load_names(),
+            pinned_ws: Vec::new(),
             ws_menu: None,
             ws_rename: None,
             qerr: None,
@@ -313,77 +317,43 @@ impl Shell {
         .to_uppercase()
     }
 
-    /// The panel itself (not the full-screen catcher) takes the keyboard, so Esc reaches it while
-    /// the catcher still only catches clicks.
-    fn open_panel(&mut self, menu: bool) -> Task<Msg> {
-        let (catcher, quick, log) = (Id::unique(), Id::unique(), Id::unique());
-        let mut ids = vec![catcher];
-        let new = |settings, id| Task::done(Msg::NewLayerShell { settings, id });
-        let layer = |size, anchor, margin, kb, ns: &str| NewLayerShellSettings {
-            size: Some(size),
+    fn is_panel(k: &Kind) -> bool {
+        matches!(k, Kind::Panel)
+    }
+
+    fn has_panel(&self) -> bool {
+        self.open.is_some() || self.surfaces.values().any(Self::is_panel)
+    }
+
+    /// Opens one full-screen overlay layer surface holding both the outside-click catcher and the
+    /// active popup panel (`QuickLog`, `Menu`, `Dock`, or `Ws`), so Hyprland cannot split pointer
+    /// focus between separate overlay surfaces.
+    fn open_overlay_panel(&mut self, kind: PanelKind) -> Task<Msg> {
+        let pre = if self.has_panel() { self.close_panel() } else { Task::none() };
+        let panel = Id::unique();
+        self.surfaces.insert(panel, Kind::Panel);
+        self.open = Some(Open { panel, kind });
+        diag::log("shell", "PANEL", "open", &format!("id={panel:?} kind={kind:?}"));
+        let settings = NewLayerShellSettings {
+            size: Some((0, 0)),
             layer: Layer::Overlay,
-            anchor,
+            anchor: Anchor::all(),
             exclusive_zone: Some(-1),
-            margin: Some(margin),
-            keyboard_interactivity: kb,
-            namespace: Some(ns.into()),
+            keyboard_interactivity: KeyboardInteractivity::Exclusive,
+            namespace: Some("tripppin-panel".into()),
             ..Default::default()
         };
-        self.surfaces.insert(catcher, Kind::Catcher);
-        let mut tasks = vec![new(
-            layer((0, 0), Anchor::all(), (0, 0, 0, 0), KeyboardInteractivity::None, "tripppin-catcher"),
-            catcher,
-        )];
+        pre.chain(Task::done(Msg::NewLayerShell { settings, id: panel }))
+    }
+
+    fn open_panel(&mut self, menu: bool) -> Task<Msg> {
         if menu {
-            self.surfaces.insert(quick, Kind::Menu);
-            ids.push(quick);
-            let size = (MENU_W + SHADOW, MENU_ROW * MENU_ITEMS as u32 + MENU_ITEMS as u32 + SHADOW);
-            tasks.push(new(
-                layer(
-                    size,
-                    Anchor::Top | Anchor::Left,
-                    (BAR_H as i32, 0, 0, 0),
-                    KeyboardInteractivity::Exclusive,
-                    "tripppin-menu",
-                ),
-                quick,
-            ));
+            self.open_overlay_panel(PanelKind::Menu)
         } else {
             self.power = false;
-            self.surfaces.insert(quick, Kind::Quick);
-            self.surfaces.insert(log, Kind::Log);
-            ids.extend([quick, log]);
-            tasks.push(new(
-                layer(
-                    (PANEL_W as u32 + GAP + SHADOW, PANEL_H + SHADOW),
-                    Anchor::Top | Anchor::Right,
-                    (PANEL_TOP, 0, 0, 0),
-                    KeyboardInteractivity::Exclusive,
-                    "tripppin-quick",
-                ),
-                quick,
-            ));
-            tasks.push(new(
-                layer(
-                    (PANEL_W as u32 + GAP + SHADOW, self.log_height()),
-                    Anchor::Top | Anchor::Right,
-                    (self.log_top(), 0, 0, 0),
-                    KeyboardInteractivity::None,
-                    "tripppin-log",
-                ),
-                log,
-            ));
-        }
-        self.open = Some(Open { ids, quick, log });
-        let mut chain = Task::none();
-        for t in tasks {
-            chain = chain.chain(t);
-        }
-        if menu {
-            chain
-        } else {
+            let open = self.open_overlay_panel(PanelKind::QuickLog);
             let prev = self.st.clone();
-            chain.chain(Task::perform(async move { status::read(&prev, true) }, Msg::Status))
+            Task::batch([open, Task::perform(async move { status::read(&prev, true) }, Msg::Status)])
         }
     }
 
@@ -392,21 +362,21 @@ impl Shell {
         self.ws_menu = None;
         self.ws_rename = None;
         self.qerr = None;
-        let Some(open) = self.open.take() else { return Task::none() };
-        Task::batch(open.ids.into_iter().rev().map(window::close))
+        let mut ids: Vec<Id> = self.open.take().map_or_else(Vec::new, |o| vec![o.panel]);
+        for (&id, k) in &self.surfaces {
+            if Self::is_panel(k) && !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() {
+            return Task::none();
+        }
+        diag::log("shell", "PANEL", "close", &format!("ids={ids:?}"));
+        Task::batch(ids.into_iter().map(window::close))
     }
 
     fn quick_height(&self) -> u32 {
         PANEL_H + if self.power { POWER_ROW } else { 0 }
-    }
-
-    fn log_top(&self) -> i32 {
-        PANEL_TOP + (self.quick_height() + SHADOW) as i32
-    }
-
-    fn log_height(&self) -> u32 {
-        let shown = self.notes.len().clamp(1, LOG_SHOWN);
-        1 + 40 + shown as u32 * NOTE_H as u32 + SHADOW
     }
 }
 
@@ -522,6 +492,7 @@ enum DockAct {
 
 /// The overview's messages are handled here; everything else is `update_main`.
 fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
+    let _span = diag::Span::start("shell", "update", format!("{m:?}").chars().take(64).collect::<String>(), 10);
     match m {
         Msg::Wm(ev) => return wm_update(s, ev),
         Msg::OvToggle => return ov_toggle(s),
@@ -599,9 +570,9 @@ fn apps_toggle(s: &mut Shell) -> Task<Msg> {
     if let Some((id, _)) = s.apps.take() {
         return window::close(id);
     }
-    let mut closing = Task::none();
+    let mut closing = s.close_panel();
     if let Some((id, _)) = s.ov.take() {
-        closing = window::close(id);
+        closing = Task::batch([closing, window::close(id)]);
     }
     let id = Id::unique();
     s.surfaces.insert(id, Kind::Launcher);
@@ -628,92 +599,30 @@ fn key_x(keys: &[dock::Key], i: usize) -> f32 {
         .sum()
 }
 
-fn dock_menu_rows(k: &dock::Key) -> usize {
-    1 + usize::from(k.running)
-}
-
 fn open_dock_menu(s: &mut Shell, i: usize) -> Task<Msg> {
-    if s.open.is_some() {
+    if s.has_panel() {
         return s.close_panel();
     }
-    let Some(k) = s.keys.get(i) else { return Task::none() };
-    let rows = dock_menu_rows(k) as u32;
+    if s.keys.get(i).is_none() {
+        return Task::none();
+    }
     let width = hypr::monitor_width().unwrap_or(1920.0);
     let plate_left = (width - DOCK_SURFACE.0 as f32) / 2.0 + 8.0;
-    let left = (plate_left + key_x(&s.keys, i) + KEY_W / 2.0 - MENU_W as f32 / 2.0).max(4.0);
-    let (catcher, menu) = (Id::unique(), Id::unique());
-    s.surfaces.insert(catcher, Kind::Catcher);
-    s.surfaces.insert(menu, Kind::DockMenu);
+    let left = (plate_left + key_x(&s.keys, i) + KEY_W / 2.0 - MENU_W as f32 / 2.0).max(4.0) as i32;
     s.dock_menu = Some(i);
-    s.open = Some(Open { ids: vec![catcher, menu], quick: menu, log: menu });
-    let new = |settings, id| Task::done(Msg::NewLayerShell { settings, id });
-    new(
-        NewLayerShellSettings {
-            size: Some((0, 0)),
-            layer: Layer::Overlay,
-            anchor: Anchor::all(),
-            exclusive_zone: Some(-1),
-            keyboard_interactivity: KeyboardInteractivity::None,
-            namespace: Some("tripppin-catcher".into()),
-            ..Default::default()
-        },
-        catcher,
-    )
-    .chain(new(
-        NewLayerShellSettings {
-            size: Some((MENU_W + SHADOW, MENU_ROW * rows + rows + SHADOW)),
-            layer: Layer::Overlay,
-            anchor: Anchor::Bottom | Anchor::Left,
-            exclusive_zone: Some(-1),
-            margin: Some((0, 0, DOCK_SURFACE.1 as i32 + 4, left as i32)),
-            keyboard_interactivity: KeyboardInteractivity::Exclusive,
-            namespace: Some("tripppin-menu".into()),
-            ..Default::default()
-        },
-        menu,
-    ))
+    s.open_overlay_panel(PanelKind::Dock { left })
 }
 
 /// The menu of a desktop key: under the bar, where the pointer is.
 fn open_ws_menu(s: &mut Shell, n: i64) -> Task<Msg> {
-    if s.open.is_some() {
+    if s.has_panel() {
         return s.close_panel();
     }
     let x = hypr::request("j/cursorpos").ok().and_then(|c| super::wm::parse_cursor(&c)).map_or(200.0, |c| c.0);
     let left = (x - MENU_W as f32 / 2.0).max(4.0) as i32;
-    let (catcher, menu) = (Id::unique(), Id::unique());
-    s.surfaces.insert(catcher, Kind::Catcher);
-    s.surfaces.insert(menu, Kind::WsMenu);
     s.ws_menu = Some(n);
     s.ws_rename = None;
-    s.open = Some(Open { ids: vec![catcher, menu], quick: menu, log: menu });
-    let rows = 2;
-    let new = |settings, id| Task::done(Msg::NewLayerShell { settings, id });
-    new(
-        NewLayerShellSettings {
-            size: Some((0, 0)),
-            layer: Layer::Overlay,
-            anchor: Anchor::all(),
-            exclusive_zone: Some(-1),
-            keyboard_interactivity: KeyboardInteractivity::None,
-            namespace: Some("tripppin-catcher".into()),
-            ..Default::default()
-        },
-        catcher,
-    )
-    .chain(new(
-        NewLayerShellSettings {
-            size: Some((MENU_W + SHADOW, MENU_ROW * rows + rows + SHADOW)),
-            layer: Layer::Overlay,
-            anchor: Anchor::Top | Anchor::Left,
-            exclusive_zone: Some(-1),
-            margin: Some((BAR_H as i32, 0, 0, left)),
-            keyboard_interactivity: KeyboardInteractivity::Exclusive,
-            namespace: Some("tripppin-menu".into()),
-            ..Default::default()
-        },
-        menu,
-    ))
+    s.open_overlay_panel(PanelKind::Ws { left })
 }
 
 fn ws_menu(s: &Shell) -> El<'_, Msg> {
@@ -725,7 +634,16 @@ fn ws_menu(s: &Shell) -> El<'_, Msg> {
             .height(MENU_ROW)
             .into()
     };
-    let only = s.snap.workspaces.len() <= 1;
+    let mut all_ws = s.snap.workspaces.clone();
+    for &w in &s.pinned_ws {
+        if !all_ws.contains(&w) {
+            all_ws.push(w);
+        }
+    }
+    if !all_ws.contains(&s.snap.workspace) {
+        all_ws.push(s.snap.workspace);
+    }
+    let only = all_ws.len() <= 1;
     let body = if let Some((_, name)) = &s.ws_rename {
         column![
             row_of(format!("NEW NAME  {name}_"), p.text, None),
@@ -791,7 +709,10 @@ fn ov_toggle(s: &mut Shell) -> Task<Msg> {
     if let Some((id, _)) = s.ov.take() {
         return window::close(id);
     }
-    let closing = s.apps.take().map_or_else(Task::none, |(id, _)| window::close(id));
+    let mut closing = s.close_panel();
+    if let Some((id, _)) = s.apps.take() {
+        closing = Task::batch([closing, window::close(id)]);
+    }
     let id = Id::unique();
     s.surfaces.insert(id, Kind::Overview);
     s.ov = Some((id, overview::Overview::new(s.mode)));
@@ -863,6 +784,7 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             }
         }
         Msg::WindowClosed(id) => {
+            diag::trace("shell", "window_closed", &format!("id={id:?}"));
             s.surfaces.remove(&id);
             if s.dict_id == Some(id) {
                 s.dict_id = None;
@@ -870,11 +792,12 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             if s.dock_id == Some(id) {
                 s.dock_id = None;
             }
+            if s.open.as_ref().is_some_and(|o| o.panel == id) {
+                s.open = None;
+            }
         }
         Msg::OpenQuick | Msg::OpenMenu => {
-            // The catcher swallows the click that would have toggled it, so a click on an
-            // already open panel's button lands there instead; this only opens.
-            if s.open.is_none() {
+            if !s.has_panel() {
                 return s.open_panel(matches!(m, Msg::OpenMenu));
             }
             return s.close_panel();
@@ -911,12 +834,32 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             std::thread::spawn(move || hypr::dispatch(&format!("workspace {n}")));
         }
         Msg::WsAdd => {
-            let n = (1..).find(|n| !s.snap.workspaces.contains(n)).unwrap_or(1);
-            std::thread::spawn(move || hypr::dispatch(&format!("workspace {n}")));
+            let cur = s.snap.workspace;
+            let n =
+                (1..).find(|n| !s.snap.workspaces.contains(n) && !s.pinned_ws.contains(n) && *n != cur).unwrap_or(1);
+            diag::log("shell", "WS", "add", &format!("cur={cur} new={n}"));
+            if !s.pinned_ws.contains(&cur) {
+                s.pinned_ws.push(cur);
+            }
+            if !s.pinned_ws.contains(&n) {
+                s.pinned_ws.push(n);
+            }
+            std::thread::spawn(move || {
+                let _ = hypr::request(&format!("keyword workspace {cur},persistent:true"));
+                let _ = hypr::request(&format!("keyword workspace {n},persistent:true"));
+                hypr::dispatch(&format!("workspace {n}"));
+            });
         }
         Msg::WsMenu(n) => return open_ws_menu(s, n),
         Msg::WsAct(WsAct::Close(n)) => {
-            let ids = &s.snap.workspaces;
+            s.pinned_ws.retain(|&w| w != n);
+            let mut ids = s.snap.workspaces.clone();
+            for &w in &s.pinned_ws {
+                if !ids.contains(&w) {
+                    ids.push(w);
+                }
+            }
+            ids.sort_unstable();
             let to = ids.iter().rev().find(|i| **i < n).or_else(|| ids.iter().find(|i| **i > n)).copied().unwrap_or(1);
             let mut cmds: Vec<String> =
                 s.wm.f
@@ -928,17 +871,13 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             if s.snap.workspace == n {
                 cmds.push(format!("workspace {to}"));
             }
+            std::thread::spawn(move || {
+                let _ = hypr::request(&format!("keyword workspace {n},persistent:false"));
+            });
             return Task::batch([wm_run(cmds), s.close_panel()]);
         }
         Msg::WsAct(WsAct::Rename(n)) => {
             s.ws_rename = Some((n, String::new()));
-            // Typing needs the keyboard (an on-demand surface only gets it when clicked).
-            if let Some(o) = &s.open {
-                return Task::done(Msg::KeyboardInteractivityChange {
-                    id: o.ids[0],
-                    keyboard_interactivity: KeyboardInteractivity::Exclusive,
-                });
-            }
         }
         Msg::WsKey(key, text) => {
             use keyboard::key::Named;
@@ -992,6 +931,7 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             );
         }
         Msg::Run(cmd) => {
+            diag::log("shell", "RUN", "spawn", &cmd);
             spawn(&cmd);
             return s.close_panel();
         }
@@ -1030,24 +970,12 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
         }
         Msg::PowerRow => {
             s.power = !s.power;
-            if let Some(o) = &s.open {
-                return Task::done(Msg::SizeChange {
-                    id: o.quick,
-                    size: (PANEL_W as u32 + GAP + SHADOW, s.quick_height() + SHADOW),
-                })
-                .chain(Task::done(Msg::MarginChange { id: o.log, margin: (s.log_top(), 0, 0, 0) }));
-            }
         }
         Msg::ClearLog => {
+            diag::log("shell", "LOG", "clear", "");
             notify::clear();
             s.notes.clear();
             s.tail = notify::Tail::default();
-            if let Some(o) = &s.open {
-                return Task::done(Msg::SizeChange {
-                    id: o.log,
-                    size: (PANEL_W as u32 + GAP + SHADOW, s.log_height()),
-                });
-            }
         }
         Msg::Desk(desk::Msg::Add) => {
             spawn("tripppin-desktop ask --widget");
@@ -1066,6 +994,7 @@ fn fader_set(s: &mut Shell, k: usize) -> Task<Msg> {
 }
 
 fn tick(s: &mut Shell) -> Task<Msg> {
+    let _span = diag::Span::start("shell", "tick", "", 15);
     s.ticks = s.ticks.wrapping_add(1);
     s.now = s.clock.now();
     s.unix = trip::timex::unix_now();
@@ -1081,6 +1010,7 @@ fn tick(s: &mut Shell) -> Task<Msg> {
     if (s.mode, s.signal) != s.applied {
         s.applied = (s.mode, s.signal);
         let mode = s.mode;
+        diag::log("shell", "THEME", "apply", &format!("mode={mode:?} signal={}", s.signal));
         tasks.push(Task::perform(async move { systheme::apply(mode) }, |()| Msg::Noop));
     }
     s.ws_names = overview::load_names();
@@ -1095,10 +1025,6 @@ fn tick(s: &mut Shell) -> Task<Msg> {
             s.notes.insert(0, n);
         }
         s.notes.truncate(notify::KEEP);
-        if let Some(o) = &s.open {
-            tasks
-                .push(Task::done(Msg::SizeChange { id: o.log, size: (PANEL_W as u32 + GAP + SHADOW, s.log_height()) }));
-        }
     }
 
     if s.ticks.is_multiple_of(STATUS_EVERY) {
@@ -1113,6 +1039,7 @@ fn tick(s: &mut Shell) -> Task<Msg> {
 }
 
 fn toggle(s: &mut Shell, sw: Switch) -> Task<Msg> {
+    diag::log("shell", "QUICK", "toggle", &format!("{sw:?}"));
     let mut prev = s.st.clone();
     match sw {
         Switch::Dark => {
@@ -1240,7 +1167,7 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
             _ => None,
         }));
     }
-    if s.open.is_some() {
+    if s.has_panel() {
         subs.push(event::listen_with(|e, _, _| match e {
             iced::Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -1515,10 +1442,10 @@ fn wm_sync(s: &mut Shell) -> Task<Msg> {
     let mut tasks = Vec::new();
     let new = |settings, id| Task::done(Msg::NewLayerShell { settings, id });
 
-    // The controls on the focused window.
+    // The controls on the focused window (hidden while a panel overlay is open).
     let want =
         s.wm.cand_win()
-            .filter(|_| s.wm.want || s.wm.reveal.value > 0.01 || s.wm.drag.is_some())
+            .filter(|_| !s.has_panel() && (s.wm.want || s.wm.reveal.value > 0.01 || s.wm.drag.is_some()))
             .map(|w| s.wm.ctl_origin(w, wmui::CTL_W as i32));
     match (s.ctl, want) {
         (None, Some(o)) => {
@@ -1617,18 +1544,51 @@ fn wm_sync(s: &mut Shell) -> Task<Msg> {
 
 // ---- views ------------------------------------------------------------------------------
 
+fn panel_view<'a>(s: &'a Shell) -> El<'a, Msg> {
+    let catcher = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+        .on_press(Msg::ClosePanel)
+        .on_right_press(Msg::ClosePanel);
+    let absorb = |w: El<'a, Msg>| -> El<'a, Msg> { mouse_area(w).on_press(Msg::Noop).on_right_press(Msg::Noop).into() };
+    let Some(o) = &s.open else { return catcher.into() };
+    let overlay: El<'_, Msg> = match o.kind {
+        PanelKind::QuickLog => container(absorb(column![quick(s), log(s)].align_x(Alignment::End).into()))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::Start)
+            .padding(Padding { top: PANEL_TOP as f32, ..Padding::ZERO })
+            .into(),
+        PanelKind::Menu => container(absorb(menu(s)))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Start)
+            .align_y(Alignment::Start)
+            .padding(Padding { top: BAR_H as f32, ..Padding::ZERO })
+            .into(),
+        PanelKind::Dock { left } => container(absorb(dock_menu(s)))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Start)
+            .align_y(Alignment::End)
+            .padding(Padding { bottom: (DOCK_SURFACE.1 + 4) as f32, left: left as f32, ..Padding::ZERO })
+            .into(),
+        PanelKind::Ws { left } => container(absorb(ws_menu(s)))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Start)
+            .align_y(Alignment::Start)
+            .padding(Padding { top: BAR_H as f32, left: left as f32, ..Padding::ZERO })
+            .into(),
+    };
+    stack![catcher, overlay].width(Length::Fill).height(Length::Fill).into()
+}
+
 fn view(s: &Shell, id: Id) -> El<'_, Msg> {
     match s.surfaces.get(&id) {
         None => bar(s),
         Some(Kind::Dock) => dock_view(s),
         Some(Kind::Desk) => desk::view(s.p()).map(Msg::Desk),
-        Some(Kind::Catcher) => mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
-            .on_press(Msg::ClosePanel)
-            .on_right_press(Msg::ClosePanel)
-            .into(),
-        Some(Kind::Quick) => quick(s),
-        Some(Kind::Log) => log(s),
-        Some(Kind::Menu) => menu(s),
+        Some(Kind::Panel) => panel_view(s),
         Some(Kind::Dictate) => dictate::view(&s.dict, s.p()),
         Some(Kind::Overview) => match &s.ov {
             Some((_, o)) => overview::view(o).map(Msg::Ov),
@@ -1638,8 +1598,6 @@ fn view(s: &Shell, id: Id) -> El<'_, Msg> {
             Some((_, l)) => launcher::view(l).map(Msg::Apps),
             None => Space::new().into(),
         },
-        Some(Kind::DockMenu) => dock_menu(s),
-        Some(Kind::WsMenu) => ws_menu(s),
         Some(Kind::Ctl) => match s.wm.cand_win() {
             Some(w) => wmui::ctl_view(&s.wm, w, s.p()).map(Msg::Wm),
             None => Space::new().into(),
@@ -1703,6 +1661,11 @@ fn bar(s: &Shell) -> El<'_, Msg> {
         .height(Length::Fill);
 
     let mut ids = s.snap.workspaces.clone();
+    for &w in &s.pinned_ws {
+        if !ids.contains(&w) {
+            ids.push(w);
+        }
+    }
     if !ids.contains(&s.snap.workspace) {
         ids.push(s.snap.workspace);
     }
@@ -1971,11 +1934,7 @@ fn panel_frame<'a>(body: impl Into<El<'a, Msg>>, p: &'static Palette, shadow: bo
     } else {
         kit::panel(body, p.inset, p.line_strong).width(PANEL_W).into()
     };
-    container(boxed)
-        .width(Length::Fill)
-        .align_x(Alignment::End)
-        .padding(Padding { right: (GAP + SHADOW) as f32, bottom: SHADOW as f32, ..Padding::ZERO })
-        .into()
+    container(boxed).padding(Padding { right: (GAP + SHADOW) as f32, bottom: SHADOW as f32, ..Padding::ZERO }).into()
 }
 
 fn quick(s: &Shell) -> El<'_, Msg> {

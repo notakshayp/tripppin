@@ -224,10 +224,9 @@ pub fn place(others: &[WebWidget], w: u32, h: u32, cols: u32) -> (i32, i32) {
     place_in(others, w, h, Bounds { cols, rows: 60, top_cell: 2, bottom_cell: 60 })
 }
 
-/// Every widget, with those that have no position placed (and saved).
-pub fn load_placed() -> Vec<WebWidget> {
+/// Every widget, with unplaced ones positioned using caller-supplied `Bounds`.
+pub fn load_placed_in(b: Bounds) -> Vec<WebWidget> {
     let mut all = list();
-    let b = desktop_bounds();
     for i in 0..all.len() {
         if all[i].x < 0 || all[i].y < 0 {
             let (x, y) = place_in(&all, all[i].w, all[i].h, b);
@@ -237,6 +236,11 @@ pub fn load_placed() -> Vec<WebWidget> {
         }
     }
     all
+}
+
+/// Every widget, with those that have no position placed (and saved).
+pub fn load_placed() -> Vec<WebWidget> {
+    load_placed_in(desktop_bounds())
 }
 
 /// Snaps a pixel length to the grid, no lower than `min` cells.

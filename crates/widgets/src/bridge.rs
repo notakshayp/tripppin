@@ -4,7 +4,8 @@
 use crate::policy;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use trip::diag;
 use trip::webwidget::Permissions;
 use webkit6::prelude::*;
 use webkit6::{UserContentManager, WebView, gio, glib};
@@ -36,8 +37,16 @@ pub fn run_declared(perms: &Permissions, name: &str, done: impl FnOnce(Result<St
         )));
         return;
     };
+    let cmd_name = name.to_string();
     glib::spawn_future_local(async move {
+        let t0 = Instant::now();
         let out = gio::spawn_blocking(move || trip::widgets::run_raw(&cmd, TIMEOUT)).await;
+        if diag::enabled() {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if ms >= 50.0 || diag::verbose() {
+                diag::log("widgets", "CMD", &cmd_name, &format!("dur={ms:.1}ms ok={}", matches!(out, Ok(Some(_)))));
+            }
+        }
         match out {
             Ok(Some(text)) => done(Ok(text)),
             _ => done(Err("the command could not run".into())),

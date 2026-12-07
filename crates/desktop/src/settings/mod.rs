@@ -20,6 +20,7 @@ use crate::kit::{self, El, Key};
 use crate::theme::{self, Mode, Palette, UI_BOLD};
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
+use trip::diag;
 
 pub const PAGES: [&str; 14] = [
     "Wi-Fi",
@@ -229,8 +230,10 @@ pub fn run(page: Option<&str>) -> anyhow::Result<()> {
 }
 
 fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
+    let _span = diag::Span::start("settings", "update", format!("{m:?}").chars().take(64).collect::<String>(), 15);
     match m {
         Msg::Page(i) => {
+            diag::log("settings", "NAV", "page", PAGES.get(i).copied().unwrap_or("?"));
             s.page = i;
             return open(i);
         }
@@ -241,6 +244,7 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
         }
         Msg::Find(t) => s.find = t,
         Msg::Theme(mode) => {
+            diag::log("settings", "THEME", "select", &format!("{mode:?}"));
             s.look.auto = mode.is_none();
             if let Some(mode) = mode {
                 s.look.mode = mode;
