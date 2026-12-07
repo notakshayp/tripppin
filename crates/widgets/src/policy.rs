@@ -69,6 +69,32 @@ pub fn theme_of(json: &str) -> &'static str {
     }
 }
 
+/// The saved signal colour index (0..5) in `appearance.json`.
+pub fn signal_index_of(json: &str) -> usize {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v["signal"].as_u64())
+        .map(|i| (i as usize).min(4))
+        .unwrap_or(0)
+}
+
+/// (`--signal`, `--on-signal`) CSS hex pair for `(theme, signal_index)`.
+pub fn signal_colors(theme: &str, index: usize) -> (&'static str, &'static str) {
+    match index {
+        1 => ("#3ddc84", "#0c0c0c"),
+        2 => ("#3b5bdb", "#e8e4dc"),
+        3 => ("#fcc419", "#0c0c0c"),
+        4 if theme == "light" => ("#121212", "#f4f2ed"),
+        4 => ("#e8e4dc", "#0c0c0c"),
+        _ => ("#ff5a1f", "#0c0c0c"),
+    }
+}
+
+/// Parses `(theme, signal_index)` from `appearance.json` text.
+pub fn look_of(json: &str) -> (&'static str, usize) {
+    (theme_of(json), signal_index_of(json))
+}
+
 /// Puts `head` as the first thing inside `<head>` (or in front of everything without one).
 pub fn inject(html: &str, head: &str) -> String {
     let low = html.to_lowercase();
@@ -88,10 +114,11 @@ pub fn inject(html: &str, head: &str) -> String {
 }
 
 /// What goes at the top of every widget page: the policy, the theme, the design CSS and the bridge.
-pub fn head(net: &[String], theme: &str) -> String {
+pub fn head(net: &[String], theme: &str, signal: usize) -> String {
+    let (sig, on_sig) = signal_colors(theme, signal);
     format!(
         "<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">\
-<script>document.documentElement.dataset.theme='{theme}'</script>\
+<script>(function(){{var s=document.documentElement;s.dataset.theme='{theme}';s.style.setProperty('--signal','{sig}');s.style.setProperty('--on-signal','{on_sig}');}})();</script>\
 <link rel=\"stylesheet\" href=\"/_/tripppin.css\"><script src=\"/_/bridge.js\"></script>",
         csp(net).replace('"', "&quot;")
     )
@@ -157,6 +184,9 @@ mod tests {
         assert!(!c.contains("unsafe-eval") && c.contains("https://*.wttr.in") && c.contains("frame-src 'none'"));
         assert_eq!(theme_of("{\"mode\":\"light\"}"), "light");
         assert_eq!(theme_of("nonsense"), "dark");
+        assert_eq!(look_of("{\"mode\":\"light\",\"signal\":2}"), ("light", 2));
+        assert_eq!(signal_colors("light", 4), ("#121212", "#f4f2ed"));
+        assert!(head(&[], "light", 1).contains("#3ddc84"));
     }
 
     #[test]

@@ -12,8 +12,8 @@ use crate::kit::{self, El};
 use crate::spring::Spring;
 use crate::theme::{LABEL, LABEL_BOLD, Mode, Palette, UI_BOLD};
 use iced::futures::{SinkExt, StreamExt};
-use iced::widget::{Space, button, column, container, image, mouse_area, responsive, row, stack, svg, text};
-use iced::{Alignment, Background, Border, Color, Length, Padding, Size, Subscription, event, keyboard};
+use iced::widget::{Space, button, column, container, image, mouse_area, pin, responsive, row, stack, svg, text};
+use iced::{Alignment, Background, Border, Color, Length, Padding, Point, Size, Subscription, event, keyboard, mouse};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -25,6 +25,8 @@ const DEFAULT_NAMES: [&str; 9] = ["WORK", "RESEARCH", "MUSIC", "MAIL", "CHAT", "
 const CARD_H: f32 = 200.0;
 /// Two clicks on a label within this long rename the desktop.
 const DOUBLE: Duration = Duration::from_millis(450);
+/// Cursor distance before a press on a window tile becomes a drag-to-desktop.
+const DRAG_THRESHOLD: f32 = 6.0;
 
 // ---- data -------------------------------------------------------------------------------
 
@@ -200,6 +202,17 @@ pub fn requests(name: &'static str) -> impl iced::futures::Stream<Item = String>
 
 // ---- state ------------------------------------------------------------------------------
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drag {
+    pub addr: String,
+    pub label: String,
+    pub from_ws: i64,
+    pub origin: Point,
+    pub cursor: Point,
+    pub active: bool,
+    pub hover_ws: Option<i64>,
+}
+
 pub struct Overview {
     pub mode: Mode,
     data: Data,
@@ -209,6 +222,8 @@ pub struct Overview {
     /// The desktop being renamed, and what is typed so far.
     rename: Option<(i64, String)>,
     last_label_click: Option<(i64, Instant)>,
+    cursor: Point,
+    drag: Option<Drag>,
 }
 
 #[derive(Clone, Debug)]
@@ -217,8 +232,15 @@ pub enum Ev {
     Data(Option<Data>),
     /// A card was clicked: go there.
     Go(i64),
-    /// A window was clicked: focus it.
-    Focus(String),
+    /// Left press started on a window tile (becomes click-to-focus or drag-to-desktop).
+    PressWin {
+        addr: String,
+        label: String,
+        from_ws: i64,
+    },
+    Move(Point),
+    HoverWs(Option<i64>),
+    Drop,
     /// A card's label was clicked (twice renames).
     Label(i64),
     Key(keyboard::Event),
@@ -235,7 +257,16 @@ impl Overview {
     pub fn new(mode: Mode) -> Self {
         let mut enter = Spring::new(0.0);
         enter.to(1.0);
-        Overview { mode, data: Data::default(), names: load_names(), enter, rename: None, last_label_click: None }
+        Overview {
+            mode,
+            data: Data::default(),
+            names: load_names(),
+            enter,
+            rename: None,
+            last_label_click: None,
+            cursor: Point::ORIGIN,
+            drag: None,
+        }
     }
 
     pub fn moving(&self) -> bool {
@@ -248,12 +279,57 @@ impl Overview {
             Ev::Data(Some(d)) => self.data = d,
             Ev::Data(None) => {}
             Ev::Go(n) => {
+                if self.drag.as_ref().is_some_and(|d| d.active) {
+                    return Act::None;
+                }
                 std::thread::spawn(move || hypr::dispatch(&format!("workspace {n}")));
                 return Act::Close;
             }
-            Ev::Focus(address) => {
-                std::thread::spawn(move || hypr::dispatch(&format!("focuswindow address:{address}")));
-                return Act::Close;
+            Ev::PressWin { addr, label, from_ws } => {
+                self.drag = Some(Drag {
+                    addr,
+                    label,
+                    from_ws,
+                    origin: self.cursor,
+                    cursor: self.cursor,
+                    active: false,
+                    hover_ws: None,
+                });
+            }
+            Ev::Move(pos) => {
+                self.cursor = pos;
+                if let Some(d) = &mut self.drag {
+                    d.cursor = pos;
+                    if !d.active && (pos.x - d.origin.x).hypot(pos.y - d.origin.y) >= DRAG_THRESHOLD {
+                        d.active = true;
+                    }
+                }
+            }
+            Ev::HoverWs(ws) => {
+                if let Some(d) = &mut self.drag {
+                    d.hover_ws = ws;
+                }
+            }
+            Ev::Drop => {
+                let Some(d) = self.drag.take() else { return Act::None };
+                if !d.active {
+                    let addr = d.addr;
+                    std::thread::spawn(move || hypr::dispatch(&format!("focuswindow address:{addr}")));
+                    return Act::Close;
+                }
+                if let Some(target) = d.hover_ws.filter(|&w| w != d.from_ws) {
+                    if let Some(w) = self.data.wins.iter_mut().find(|w| w.address == d.addr) {
+                        w.workspace = target;
+                    }
+                    if !self.data.workspaces.contains(&target) {
+                        self.data.workspaces.push(target);
+                        self.data.workspaces.sort_unstable();
+                    }
+                    let addr = d.addr;
+                    std::thread::spawn(move || {
+                        hypr::dispatch(&format!("movetoworkspacesilent {target},address:{addr}"));
+                    });
+                }
             }
             Ev::Label(id) => {
                 let now = Instant::now();
@@ -303,6 +379,8 @@ impl Overview {
 pub fn subscription(o: &Overview, frames: bool) -> Subscription<Ev> {
     let mut subs = vec![event::listen_with(|e, _, _| match e {
         iced::Event::Keyboard(k) => Some(Ev::Key(k)),
+        iced::Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Ev::Move(position)),
+        iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Ev::Drop),
         _ => None,
     })];
     if frames && o.moving() {
@@ -356,18 +434,24 @@ pub fn view(o: &Overview) -> El<'_, Ev> {
         strip = strip.push(card(o, p, id, new, t));
     }
 
+    let active_drag = o.drag.as_ref().filter(|d| d.active);
+    let hint = match active_drag {
+        Some(d) => match d.hover_ws.filter(|&w| w != d.from_ws) {
+            Some(ws) => format!("DROP TO MOVE {} → DESKTOP {ws:02}", d.label),
+            None => format!("DRAGGING {} · DROP ON A DESKTOP CARD", d.label),
+        },
+        None => "SUPER TAB · DRAG TILE TO A DESKTOP · DOUBLE-CLICK NAME TO RENAME · ESC".into(),
+    };
+    let hint_c = if active_drag.is_some() { p.signal } else { p.dim };
     let head = row![
         text("Desktops").font(UI_BOLD).size(34).color(fade(p.text, o.enter.value)),
         Space::new().width(Length::Fill),
-        text("SUPER TAB · ESC TO CLOSE · DOUBLE-CLICK A NAME TO RENAME")
-            .font(LABEL)
-            .size(11)
-            .color(fade(p.dim, o.enter.value)),
+        text(hint).font(LABEL).size(11).color(fade(hint_c, o.enter.value)),
     ]
     .align_y(Alignment::End);
 
     let big = responsive(move |size| big_view(o, p, size));
-    container(
+    let page = container(
         column![
             head,
             kit::rule(fade(p.line, o.enter.value)),
@@ -384,8 +468,30 @@ pub fn view(o: &Overview) -> El<'_, Ev> {
     .padding(Padding { top: 36.0, right: 40.0, bottom: 40.0, left: 40.0 })
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(move |_| fill(p.inset))
-    .into()
+    .style(move |_| fill(p.inset));
+
+    let mut layers = stack![page];
+    if let Some(d) = active_drag {
+        let pill_txt = match d.hover_ws.filter(|&w| w != d.from_ws) {
+            Some(ws) => format!("MOVE {} → {ws:02}", d.label),
+            None => format!("MOVE {}", d.label),
+        };
+        let badge = container(text(pill_txt).font(LABEL_BOLD).size(11).color(p.on_signal))
+            .padding(Padding::from([6.0, 10.0]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.signal)),
+                border: outline(p.text),
+                ..Default::default()
+            });
+        layers = layers.push(
+            pin(badge)
+                .x((d.cursor.x + 14.0).max(0.0))
+                .y((d.cursor.y + 14.0).max(0.0))
+                .width(Length::Fill)
+                .height(Length::Fill),
+        );
+    }
+    layers.into()
 }
 
 fn card<'a>(o: &'a Overview, p: &'static Palette, id: i64, new: bool, t: f32) -> El<'a, Ev> {
@@ -399,12 +505,20 @@ fn card<'a>(o: &'a Overview, p: &'static Palette, id: i64, new: bool, t: f32) ->
         _ => name_of(&o.names, id),
     };
     let label_c = if matches!(&o.rename, Some((r, _)) if *r == id) { p.signal } else { tone };
-    let count = if wins.is_empty() { "+ NEW".to_string() } else { format!("{} WIN", wins.len()) };
+    let dropping = o.drag.as_ref().is_some_and(|dr| dr.active && dr.from_ws != id && dr.hover_ws == Some(id));
+    let count = if dropping {
+        format!("DROP → {id:02}")
+    } else if wins.is_empty() {
+        "+ NEW".to_string()
+    } else {
+        format!("{} WIN", wins.len())
+    };
+    let count_c = if dropping { p.signal } else { p.dim };
     let label = mouse_area(
         row![
             text(format!("{id:02} / {name}")).font(LABEL).size(11).color(fade(label_c, t)),
             Space::new().width(Length::Fill),
-            text(count).font(LABEL).size(11).color(fade(p.dim, t)),
+            text(count).font(LABEL).size(11).color(fade(count_c, t)),
         ]
         .width(Length::Fill),
     )
@@ -439,18 +553,28 @@ fn card<'a>(o: &'a Overview, p: &'static Palette, id: i64, new: bool, t: f32) ->
         }
         layers.into()
     });
+    let border_w = if dropping { 2.0 } else { 1.0 };
+    let border_c = fade(if here || dropping { p.signal } else { p.line }, t);
     let body = container(minis).width(Length::Fill).height(CARD_H).style(move |_| container::Style {
-        background: Some(Background::Color(fade(if new { p.ground } else { p.panel }, t))),
-        border: outline(fade(if here { p.signal } else { p.line }, t)),
+        background: Some(Background::Color(fade(
+            if dropping {
+                p.raised
+            } else if new {
+                p.ground
+            } else {
+                p.panel
+            },
+            t,
+        ))),
+        border: Border { color: border_c, width: border_w, radius: 0.0.into() },
         ..Default::default()
     });
     let go = button(body).padding(0).width(Length::Fill).on_press(Ev::Go(id)).style(|_, _| button::Style::default());
+    let drop_target = mouse_area(column![label, go].spacing(10).width(Length::Fill))
+        .on_enter(Ev::HoverWs(Some(id)))
+        .on_exit(Ev::HoverWs(None));
     // The card rises into place as it fades in.
-    column![label, go]
-        .spacing(10)
-        .width(Length::Fill)
-        .padding(Padding { top: 24.0 * (1.0 - t), ..Padding::ZERO })
-        .into()
+    container(drop_target).width(Length::Fill).padding(Padding { top: 24.0 * (1.0 - t), ..Padding::ZERO }).into()
 }
 
 /// The current desktop's windows, large.
@@ -470,12 +594,15 @@ fn big_view<'a>(o: &'a Overview, p: &'static Palette, size: Size) -> El<'a, Ev> 
     let mut layers = stack![Space::new().width(Length::Fill).height(Length::Fill)];
     for (i, (c, (x, y, ww, hh))) in wins.iter().zip(spots).enumerate() {
         let ic = d.icons.get(&c.class.to_lowercase()).and_then(|i| i.as_ref());
+        let lifted = o.drag.as_ref().is_some_and(|dr| dr.active && dr.addr == c.address);
+        let tile_a = if lifted { a * 0.4 } else { a };
         let (bg, fg, edge) =
             if c.address == d.focused { (p.signal, p.on_signal, p.signal) } else { (p.raised, p.text, p.line_strong) };
+        let short = c.class.to_uppercase();
         let strip = container(
             row![
-                icon(ic, 14.0, a),
-                text(format!("W.{:02} {}", i + 1, c.class.to_uppercase())).font(LABEL_BOLD).size(10.5).color(fg)
+                icon(ic, 14.0, tile_a),
+                text(format!("W.{:02} {short}", i + 1)).font(LABEL_BOLD).size(10.5).color(fade(fg, tile_a))
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -484,20 +611,19 @@ fn big_view<'a>(o: &'a Overview, p: &'static Palette, size: Size) -> El<'a, Ev> 
         .height(26)
         .width(Length::Fill)
         .align_y(Alignment::Center)
-        .style(move |_| fill(fade(bg, a)));
-        let title = container(text(c.title.clone()).font(LABEL).size(10.5).color(fade(p.muted, a))).padding(10);
-        let win = button(container(column![strip, title]).width(Length::Fill).height(Length::Fill).style(move |_| {
-            container::Style {
-                background: Some(Background::Color(fade(p.panel, a))),
-                border: outline(fade(edge, a)),
-                ..Default::default()
-            }
-        }))
-        .padding(0)
-        .width((ww - 8.0).max(20.0))
-        .height((hh - 8.0).max(20.0))
-        .on_press(Ev::Focus(c.address.clone()))
-        .style(|_, _| button::Style::default());
+        .style(move |_| fill(fade(bg, tile_a)));
+        let title = container(text(c.title.clone()).font(LABEL).size(10.5).color(fade(p.muted, tile_a))).padding(10);
+        let win = mouse_area(
+            container(column![strip, title]).width((ww - 8.0).max(20.0)).height((hh - 8.0).max(20.0)).style(
+                move |_| container::Style {
+                    background: Some(Background::Color(fade(p.panel, tile_a))),
+                    border: outline(fade(edge, tile_a)),
+                    ..Default::default()
+                },
+            ),
+        )
+        .interaction(if lifted { mouse::Interaction::Grabbing } else { mouse::Interaction::Grab })
+        .on_press(Ev::PressWin { addr: c.address.clone(), label: short, from_ws: c.workspace });
         layers = layers.push(container(win).padding(Padding {
             left: 8.0 + x + 4.0,
             top: 8.0 + y + 4.0,
@@ -563,5 +689,42 @@ mod tests {
         assert_eq!(o.update(Ev::Key(esc.clone())), Act::None);
         assert!(o.rename.is_none());
         assert_eq!(o.update(Ev::Key(esc)), Act::Close);
+    }
+
+    #[test]
+    fn dragging_a_tile_moves_it_without_closing_and_short_click_focuses() {
+        let mut o = Overview::new(Mode::Dark);
+        o.update(Ev::Data(Some(Data {
+            wins: vec![Win {
+                address: "0x1".into(),
+                class: "kitty".into(),
+                title: "term".into(),
+                workspace: 1,
+                w: 700.0,
+                h: 900.0,
+                ..Default::default()
+            }],
+            workspaces: vec![1],
+            current: 1,
+            monitor: (1440.0, 900.0),
+            focused: "0x1".into(),
+            icons: HashMap::new(),
+        })));
+
+        // Drag onto desktop 2: moves the tile cleanly and keeps overview open.
+        o.update(Ev::Move(Point::new(100.0, 400.0)));
+        o.update(Ev::PressWin { addr: "0x1".into(), label: "KITTY".into(), from_ws: 1 });
+        o.update(Ev::Move(Point::new(350.0, 140.0)));
+        assert!(o.drag.as_ref().is_some_and(|d| d.active));
+        o.update(Ev::HoverWs(Some(2)));
+        assert_eq!(o.update(Ev::Drop), Act::None);
+        assert_eq!(o.data.wins[0].workspace, 2);
+        assert_eq!(o.data.workspaces, vec![1, 2]);
+
+        // Small press/release below drag threshold focuses the window and closes overview.
+        o.update(Ev::Move(Point::new(200.0, 400.0)));
+        o.update(Ev::PressWin { addr: "0x1".into(), label: "KITTY".into(), from_ws: 2 });
+        o.update(Ev::Move(Point::new(202.0, 401.0)));
+        assert_eq!(o.update(Ev::Drop), Act::Close);
     }
 }

@@ -1049,6 +1049,7 @@ fn toggle(s: &mut Shell, sw: Switch) -> Task<Msg> {
             return Task::perform(
                 async move {
                     status::set_mode(mode);
+                    super::overview::signal("tripppin-widgets", "look");
                     systheme::apply(mode);
                 },
                 |()| Msg::Noop,
@@ -1873,11 +1874,26 @@ fn all_apps_key(s: &Shell, i: usize) -> El<'_, Msg> {
     let p = s.p();
     let scale = s.scales[i].value.max(0.0);
     let size = 34.0 * scale;
-    let art = container(text("[::]").font(LABEL_BOLD).size(13.0 * scale.max(0.5)).color(p.text))
-        .width(size)
-        .height(size)
-        .center(Length::Shrink)
-        .style(move |_| container::Style { border: line(p.text), ..Default::default() });
+    let glyph = 24.0 * scale.max(0.5);
+    static GRID: std::sync::OnceLock<svg::Handle> = std::sync::OnceLock::new();
+    let handle = GRID.get_or_init(|| {
+        svg::Handle::from_memory(
+            b"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='#fff'>\
+              <rect x='3' y='3' width='4.5' height='4.5'/>\
+              <rect x='9.75' y='3' width='4.5' height='4.5'/>\
+              <rect x='16.5' y='3' width='4.5' height='4.5'/>\
+              <rect x='3' y='9.75' width='4.5' height='4.5'/>\
+              <rect x='9.75' y='9.75' width='4.5' height='4.5'/>\
+              <rect x='16.5' y='9.75' width='4.5' height='4.5'/>\
+              <rect x='3' y='16.5' width='4.5' height='4.5'/>\
+              <rect x='9.75' y='16.5' width='4.5' height='4.5'/>\
+              <rect x='16.5' y='16.5' width='4.5' height='4.5'/>\
+              </svg>"
+                .to_vec(),
+        )
+    });
+    let icon = svg(handle.clone()).width(glyph).height(glyph).style(move |_, _| svg::Style { color: Some(p.text) });
+    let art = container(icon).width(size).height(size).center(Length::Shrink);
     let art = container(art).width(42).height(42).center(Length::Shrink);
     let body = container(column![art, kit::mono("ALL", 9.0, p.muted)].spacing(2).align_x(Alignment::Center))
         .center(Length::Fill);

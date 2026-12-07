@@ -46,6 +46,12 @@
       if (ok) p.resolve(value); else p.reject(new Error(value));
     },
     _push: function (name, value) { last[name] = value; fire(name, value); },
-    _theme: function (t) { document.documentElement.dataset.theme = t; fire("theme", t); }
+    _theme: function (t, sig, onSig) {
+      var r = document.documentElement;
+      r.dataset.theme = t;
+      if (sig) r.style.setProperty("--signal", sig);
+      if (onSig) r.style.setProperty("--on-signal", onSig);
+      fire("theme", t);
+    }
   };
 })();

@@ -1,25 +1,31 @@
-//! The layout keypad (Super+Z): eight ways to arrange the windows of the focused desktop.
-//! Pick one with a click or the number keys 1 to 8; Esc or a click outside closes it.
+//! The layout keypad (Super+Z): twelve ways to arrange the windows of the focused desktop,
+//! across vertical columns, a grid, full view, and horizontal slices.
+//! Pick one with a click or the top-row keys (`1`–`9`, `0`, `-`, `=`); Esc or a click outside closes it.
 //!
 //! Hyprland has two tiling layouts we can use, and sets the layout per desktop with a
 //! workspace rule (`keyword workspace N,layout:...`):
 //!
-//! - `master`: one big window and a stack beside it. Its orientation (`layoutmsg orientation*`)
-//!   and the big window's share (`layoutmsg mfact exact F`) give most of the keys.
+//! - `master`: one big window and a stack beside (or below/above) it. Its orientation
+//!   (`layoutmsg orientation*`) and the big window's share (`layoutmsg mfact exact F`) give
+//!   both vertical and horizontal slice layouts.
 //! - `dwindle`: every new window splits the one that has focus, in halves.
 //!
 //! What each key does (the windows in the picture are only an example; the layout applies to
 //! however many windows the desktop has):
 //!
-//! 1. two equal columns: master on the left, share 0.5
-//! 2. a big window on the left (two thirds) and the rest stacked on the right: master left, 0.667
-//! 3. three equal columns: master in the centre (share 0.333), the others on either side
-//! 4. a grid: dwindle. Hyprland has no grid layout, so with more than two windows this is
-//!    halves of halves rather than an even grid
-//! 5. one window at a time: toggles maximise (`fullscreen 1`) on the focused window
-//! 6. a narrow column on the left and a wide one on the right: master on the right, 0.667
-//! 7. a half on the left and the rest stacked on the right: master left, share 0.5
-//! 8. a wide window in the middle with a column each side: master in the centre, share 0.5
+//!  1. two equal columns: master on the left, share 0.5
+//!  2. a big window on the left (two thirds) and the rest stacked on the right: master left, 0.667
+//!  3. three equal columns: master in the centre (share 0.333), the others on either side
+//!  4. a grid: dwindle. Hyprland has no grid layout, so with more than two windows this is
+//!     halves of halves rather than an even grid
+//!  5. one window at a time: toggles maximise (`fullscreen 1`) on the focused window
+//!  6. a narrow column on the left and a wide one on the right: master on the right, 0.667
+//!  7. a half on the left and the rest stacked on the right: master left, share 0.5
+//!  8. a wide window in the middle with a column each side: master in the centre, share 0.5
+//!  9. two equal horizontal slices: master on top, share 0.5
+//! 10. (key `0`) a big slice on top (two thirds) and a strip below: master on top, share 0.667
+//! 11. (key `-`) a strip on top (one third) and a big slice below: master on bottom, share 0.667
+//! 12. (key `=`) two halves on top and a half slice below: master on bottom, share 0.5
 
 use super::hypr;
 use super::overview::Act;
@@ -28,8 +34,10 @@ use crate::theme::{LABEL, Mode, Palette};
 use iced::widget::{Space, button, column, container, mouse_area, responsive, row, stack, text};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, event, keyboard};
 
+const KEYS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="];
+
 /// Cells of each layout as (x, y, width, height) fractions of the picture.
-pub const LAYOUTS: [&[(f32, f32, f32, f32)]; 8] = [
+pub const LAYOUTS: [&[(f32, f32, f32, f32)]; 12] = [
     &[(0.0, 0.0, 0.5, 1.0), (0.5, 0.0, 0.5, 1.0)],
     &[(0.0, 0.0, 0.667, 1.0), (0.667, 0.0, 0.333, 0.5), (0.667, 0.5, 0.333, 0.5)],
     &[(0.0, 0.0, 0.333, 1.0), (0.333, 0.0, 0.333, 1.0), (0.667, 0.0, 0.333, 1.0)],
@@ -38,9 +46,13 @@ pub const LAYOUTS: [&[(f32, f32, f32, f32)]; 8] = [
     &[(0.0, 0.0, 0.333, 1.0), (0.333, 0.0, 0.667, 1.0)],
     &[(0.0, 0.0, 0.5, 1.0), (0.5, 0.0, 0.5, 0.5), (0.5, 0.5, 0.5, 0.5)],
     &[(0.0, 0.0, 0.25, 1.0), (0.25, 0.0, 0.5, 1.0), (0.75, 0.0, 0.25, 1.0)],
+    &[(0.0, 0.0, 1.0, 0.5), (0.0, 0.5, 1.0, 0.5)],
+    &[(0.0, 0.0, 1.0, 0.667), (0.0, 0.667, 0.5, 0.333), (0.5, 0.667, 0.5, 0.333)],
+    &[(0.0, 0.333, 1.0, 0.667), (0.0, 0.0, 1.0, 0.333)],
+    &[(0.0, 0.5, 1.0, 0.5), (0.0, 0.0, 0.5, 0.5), (0.5, 0.0, 0.5, 0.5)],
 ];
 
-/// The Hyprland requests that apply layout `n` (0 to 7) to desktop `ws`.
+/// The Hyprland requests that apply layout `n` (0 to 11) to desktop `ws`.
 pub fn commands(n: usize, ws: i64) -> Vec<String> {
     let master = |orientation: &str, share: f32| {
         vec![
@@ -58,6 +70,10 @@ pub fn commands(n: usize, ws: i64) -> Vec<String> {
         5 => master("right", 0.667),
         6 => master("left", 0.5),
         7 => master("center", 0.5),
+        8 => master("top", 0.5),
+        9 => master("top", 0.667),
+        10 => master("bottom", 0.667),
+        11 => master("bottom", 0.5),
         _ => Vec::new(),
     }
 }
@@ -104,8 +120,8 @@ impl Keypad {
             Ev::Key(keyboard::Event::KeyPressed { key, .. }) => match key.as_ref() {
                 keyboard::Key::Named(keyboard::key::Named::Escape) => return Act::Close,
                 keyboard::Key::Character(c) => {
-                    if let Some(n) = c.parse::<usize>().ok().filter(|n| (1..=8).contains(n)) {
-                        return self.update(Ev::Pick(n - 1));
+                    if let Some(i) = KEYS.iter().position(|k| *k == c) {
+                        return self.update(Ev::Pick(i));
                     }
                 }
                 _ => {}
@@ -156,13 +172,13 @@ fn picture<'a>(cells: &'static [(f32, f32, f32, f32)], hot: bool, p: &'static Pa
 pub fn view(k: &Keypad) -> El<'_, Ev> {
     let p = k.mode.palette();
     let mut grid = column![];
-    for r in 0..2 {
+    for r in 0..3 {
         let mut line = row![];
         for c in 0..4 {
             let i = r * 4 + c;
             let hot = k.hover == Some(i);
             let key = button(
-                column![text(format!("{}", i + 1)).font(LABEL).size(9).color(p.dim), picture(LAYOUTS[i], hot, p)]
+                column![text(KEYS[i]).font(LABEL).size(9).color(p.dim), picture(LAYOUTS[i], hot, p)]
                     .spacing(8)
                     .padding(Padding { top: 6.0, right: 12.0, bottom: 12.0, left: 8.0 }),
             )
@@ -186,7 +202,7 @@ pub fn view(k: &Keypad) -> El<'_, Ev> {
                 row![
                     text("LAYOUT").font(LABEL).size(11).color(p.text),
                     Space::new().width(Length::Fill),
-                    text("1…8 · ESC").font(LABEL).size(11).color(p.dim)
+                    text("1…9 0 - = · ESC").font(LABEL).size(11).color(p.dim)
                 ]
                 .align_y(Alignment::Center)
             )
@@ -226,7 +242,27 @@ mod tests {
                 assert!(x + w <= 1.01 && y + h <= 1.01);
             }
         }
-        assert!(commands(8, 1).is_empty());
+        assert!(commands(12, 1).is_empty());
+    }
+
+    #[test]
+    fn horizontal_slices_use_top_and_bottom_master_orientations() {
+        assert_eq!(
+            commands(8, 2),
+            vec![
+                "keyword workspace 2,layout:master",
+                "dispatch layoutmsg orientationtop",
+                "dispatch layoutmsg mfact exact 0.5",
+            ]
+        );
+        assert_eq!(
+            commands(10, 2),
+            vec![
+                "keyword workspace 2,layout:master",
+                "dispatch layoutmsg orientationbottom",
+                "dispatch layoutmsg mfact exact 0.667",
+            ]
+        );
     }
 
     #[test]

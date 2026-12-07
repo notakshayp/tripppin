@@ -8,7 +8,8 @@ use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI};
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iced::futures::{SinkExt, StreamExt};
 use iced::widget::{
-    Space, button, column, container, mouse_area, opaque, row, scrollable, stack, text, text_editor, text_input,
+    Space, button, column, container, markdown, mouse_area, opaque, row, scrollable, stack, text, text_editor,
+    text_input,
 };
 use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, keyboard, window};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,6 +91,8 @@ struct Item {
     /// Read-only, selectable copies of the text: a reply or message in slot 0; a step's full
     /// detail and its output in slots 0 and 1.
     sel: [text_editor::Content; 2],
+    /// Parsed Markdown blocks for AI replies (`Kind::Text`).
+    md: Vec<markdown::Item>,
     /// The lengths `sel` was built from, to know when it is stale.
     stamp: (usize, usize),
 }
@@ -111,11 +114,13 @@ impl Item {
     fn new(kind: Kind) -> Self {
         let mut born = Spring::new(0.0);
         born.to(1.0);
-        Item { kind, born, sel: Default::default(), stamp: (usize::MAX, 0) }
+        let md = parse_md(&kind);
+        Item { kind, born, sel: Default::default(), md, stamp: (usize::MAX, 0) }
     }
     /// One that was already there (a reopened chat): no entrance.
     fn old(kind: Kind) -> Self {
-        Item { kind, born: Spring::new(1.0), sel: Default::default(), stamp: (usize::MAX, 0) }
+        let md = parse_md(&kind);
+        Item { kind, born: Spring::new(1.0), sel: Default::default(), md, stamp: (usize::MAX, 0) }
     }
 
     /// The texts the selectable widgets show.
@@ -137,8 +142,16 @@ impl Item {
         let stamp = (a.len(), b.len());
         if stamp != self.stamp {
             self.sel = [text_editor::Content::with_text(&a), text_editor::Content::with_text(&b)];
+            self.md = parse_md(&self.kind);
             self.stamp = stamp;
         }
+    }
+}
+
+fn parse_md(kind: &Kind) -> Vec<markdown::Item> {
+    match kind {
+        Kind::Text(s) => markdown::parse(s).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -524,8 +537,8 @@ pub enum Msg {
     Dictated(trip::dictate::Pill),
     Focus(bool),
     Win(kit::Win),
-    /// Shows or hides the plan and memory panel (narrow windows).
-    Side,
+    /// Shows or hides the plan and memory panel.
+    Side(bool),
     ModelSettings,
     /// Opens (or closes) the model list over the composer.
     PickOpen,
@@ -542,6 +555,8 @@ pub enum Msg {
     /// A selection or caret move in a read-only text (item, slot).
     Sel(usize, usize, text_editor::Action),
     CopyItem(usize),
+    CopyCode(String),
+    OpenUrl(String),
     /// Opens or closes the list of past chats.
     HistOpen,
     HistClose,
@@ -613,7 +628,8 @@ pub struct Ask {
     focused: Arc<AtomicBool>,
     /// Whether this window is the focused one, for the strip colour.
     win_focus: bool,
-    side_open: bool,
+    /// `None` hides when the active tab has no plan and reveals on wide screens once a plan starts.
+    side_open: Option<bool>,
     hist: Option<Hist>,
     /// Whether to remember the open tabs (not for the demo or screenshots).
     remember: bool,
@@ -667,7 +683,7 @@ impl Ask {
             has_model: trip::models::has_model(),
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
-            side_open: false,
+            side_open: None,
             hist: None,
             remember: std::env::var_os("TRIPPPIN_ASK_DEMO").is_none() && crate::shot::target().is_none(),
             remembered: String::new(),
@@ -840,6 +856,13 @@ impl Ask {
 
     fn animating(&self) -> bool {
         self.tabs.iter().any(Tab::moving)
+    }
+
+    fn show_side(&self, narrow: bool, t: &Tab) -> bool {
+        match self.side_open {
+            Some(v) => v,
+            None => !narrow && !t.plan.is_empty(),
+        }
     }
 
     /// Fills the window with the mock's chats, for screenshots (`TRIPPPIN_ASK_DEMO=1`).
@@ -1044,7 +1067,7 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
             return iced::widget::operation::focus(COMPOSER);
         }
         Msg::Win(w) => return kit::win_task(w),
-        Msg::Side => a.side_open = !a.side_open,
+        Msg::Side(show) => a.side_open = Some(show),
         Msg::PickOpen => {
             if a.pop.take().is_some() {
                 return iced::widget::operation::focus(COMPOSER);
@@ -1170,6 +1193,8 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
                 return iced::clipboard::write(it.kind.copy_text());
             }
         }
+        Msg::CopyCode(code) => return iced::clipboard::write(code),
+        Msg::OpenUrl(url) => open_url(&url),
     }
     Task::none()
 }
@@ -1225,11 +1250,14 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
         } else {
             Padding { top: 24.0, right: 32.0, bottom: 16.0, left: 32.0 }
         };
+        let show_side = a.show_side(narrow, t);
         let main = column![conversation(t, p), notice_and_composer(a, p)].spacing(16).padding(pad).width(Length::Fill);
         let inner: El<'_, Msg> = if narrow {
-            if a.side_open { sidebar(t, Length::Fill, p) } else { main.into() }
-        } else {
+            if show_side { sidebar(t, Length::Fill, p) } else { main.into() }
+        } else if show_side {
             row![main, kit::vrule(p.line_strong), sidebar(t, Length::Fixed(300.0), p)].into()
+        } else {
+            main.into()
         };
         column![tab_bar(a, narrow, p), kit::rule(p.line_strong), container(inner).height(Length::Fill)].into()
     });
@@ -1516,25 +1544,53 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
     )
     .width(Length::Fill)
     .height(Length::Fill);
-    let end: El<'a, Msg> = if narrow {
-        let side = button(
-            container(kit::icon(kit::Icon::Spark, 15.0, if a.side_open { p.signal } else { p.text }))
-                .center(Length::Fill),
-        )
-        .width(40)
-        .height(Length::Fill)
-        .padding(0)
-        .style(move |_, s| button::Style {
-            background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
-            ..Default::default()
-        })
-        .on_press(Msg::Side);
-        kit::tip(side, if a.side_open { "Back to chat" } else { "Plan and memory" }, p)
+    let active_tab = &a.tabs[a.active];
+    let shown = a.show_side(narrow, active_tab);
+    let plan_label = if active_tab.plan.is_empty() {
+        "PLAN".to_string()
     } else {
-        container(kit::mono("CTRL T NEW · CTRL W CLOSE · /CLEAR", crate::theme::T_LABEL, p.dim))
-            .padding(Padding::from([0, 14]))
-            .center_y(Length::Fill)
-            .into()
+        let settled = active_tab.plan.iter().filter(|s| s.settled()).count();
+        format!("PLAN · {settled}/{}", active_tab.plan.len())
+    };
+    let side = button(
+        container(
+            row![
+                kit::icon(kit::Icon::Spark, 14.0, if shown { p.signal } else { p.text }),
+                kit::mono(plan_label, crate::theme::T_LABEL, if shown { p.text } else { p.muted }),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding(Padding::from([0, 12]))
+        .center_y(Length::Fill),
+    )
+    .height(Length::Fill)
+    .padding(0)
+    .style(move |_, s| button::Style {
+        background: if matches!(s, button::Status::Hovered) {
+            Some(Background::Color(p.raised))
+        } else if shown {
+            Some(Background::Color(p.panel))
+        } else {
+            None
+        },
+        ..Default::default()
+    })
+    .on_press(Msg::Side(!shown));
+    let side_btn = kit::tip(side, if shown { "Hide plan pane" } else { "Show plan & memory" }, p);
+    let end: El<'a, Msg> = if narrow {
+        side_btn
+    } else {
+        row![
+            container(kit::mono("CTRL T NEW · CTRL W CLOSE · /CLEAR", crate::theme::T_LABEL, p.dim))
+                .padding(Padding::from([0, 14]))
+                .center_y(Length::Fill),
+            kit::vrule(p.line_strong),
+            side_btn,
+        ]
+        .height(Length::Fill)
+        .align_y(Alignment::Center)
+        .into()
     };
     let hc = if a.hist.is_some() { p.signal } else { p.text };
     let mut hrow = row![kit::icon(kit::Icon::History, 15.0, hc)].spacing(8).align_y(Alignment::Center);
@@ -1669,12 +1725,149 @@ fn copy_key<'a>(i: usize, p: &'static Palette) -> El<'a, Msg> {
 }
 
 /// A message or reply: selectable text and its COPY key.
+fn md_settings(color: Color, p: &'static Palette) -> markdown::Settings {
+    let style = markdown::Style {
+        font: UI,
+        inline_code_padding: Padding::from([1, 4]),
+        inline_code_highlight: markdown::Highlight {
+            background: Background::Color(p.raised),
+            border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
+        },
+        inline_code_color: color,
+        inline_code_font: LABEL,
+        code_block_font: LABEL,
+        link_color: p.signal,
+    };
+    markdown::Settings {
+        text_size: 16.0.into(),
+        h1_size: 21.0.into(),
+        h2_size: 18.5.into(),
+        h3_size: 16.5.into(),
+        h4_size: 16.0.into(),
+        h5_size: 16.0.into(),
+        h6_size: 16.0.into(),
+        code_size: 13.0.into(),
+        spacing: 10.0.into(),
+        style,
+    }
+}
+
+struct MdViewer {
+    color: Color,
+    p: &'static Palette,
+}
+
+impl<'a> markdown::Viewer<'a, Msg, iced::Theme, iced::Renderer> for MdViewer {
+    fn on_link_click(url: markdown::Uri) -> Msg {
+        Msg::OpenUrl(url)
+    }
+
+    fn heading(
+        &self,
+        settings: markdown::Settings,
+        level: &'a markdown::HeadingLevel,
+        text: &'a markdown::Text,
+        index: usize,
+    ) -> El<'a, Msg> {
+        let color = self.color;
+        let content = markdown::heading(settings, level, text, index, Self::on_link_click);
+        container(content)
+            .style(move |_| iced::widget::container::Style { text_color: Some(color), ..Default::default() })
+            .into()
+    }
+
+    fn paragraph(&self, settings: markdown::Settings, text: &markdown::Text) -> El<'a, Msg> {
+        iced::widget::rich_text(text.spans(settings.style))
+            .on_link_click(Self::on_link_click)
+            .size(settings.text_size)
+            .font(settings.style.font)
+            .color(self.color)
+            .into()
+    }
+
+    fn code_block(
+        &self,
+        settings: markdown::Settings,
+        language: Option<&'a str>,
+        code: &'a str,
+        lines: &'a [markdown::Text],
+    ) -> El<'a, Msg> {
+        let p = self.p;
+        let color = self.color;
+        let lang = language.unwrap_or("CODE").trim();
+        let lang = if lang.is_empty() { "CODE".to_string() } else { lang.to_uppercase() };
+        let copy = button(kit::mono("COPY", 10.5, p.dim))
+            .padding(Padding::from([2, 6]))
+            .style(move |_, s| button::Style {
+                text_color: if matches!(s, button::Status::Hovered) { p.text } else { p.dim },
+                background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
+                ..Default::default()
+            })
+            .on_press(Msg::CopyCode(code.to_string()));
+        let head = container(
+            row![kit::mono(lang, 10.5, p.muted), Space::new().width(Length::Fill), copy].align_y(Alignment::Center),
+        )
+        .padding(Padding::from([6, 10]));
+        let mut body = column![].spacing(3);
+        for line in lines {
+            body = body.push(
+                iced::widget::rich_text(line.spans(settings.style))
+                    .on_link_click(Self::on_link_click)
+                    .size(settings.code_size)
+                    .font(settings.style.code_block_font)
+                    .color(color),
+            );
+        }
+        let body = container(
+            scrollable(container(body).padding(Padding::from([10, 12])))
+                .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(4).scroller_width(4))),
+        )
+        .width(Length::Fill);
+        kit::panel(column![head, kit::rule(p.line), body], p.inset, p.line_strong).width(Length::Fill).into()
+    }
+
+    fn quote(&self, settings: markdown::Settings, contents: &'a [markdown::Item]) -> El<'a, Msg> {
+        let p = self.p;
+        let inner = markdown::view_with(contents, settings, self);
+        row![
+            container(Space::new().width(2).height(Length::Shrink)).height(Length::Fill).style(move |_| {
+                iced::widget::container::Style { background: Some(Background::Color(p.signal)), ..Default::default() }
+            }),
+            container(inner).padding(Padding { left: 10.0, ..Padding::ZERO }),
+        ]
+        .height(Length::Shrink)
+        .into()
+    }
+
+    fn rule(&self, _settings: markdown::Settings) -> El<'a, Msg> {
+        kit::rule(self.p.line_strong)
+    }
+}
+
+fn open_url(url: &str) {
+    let u = url.trim();
+    if !(u.starts_with("http://") || u.starts_with("https://")) {
+        return;
+    }
+    let u = u.to_string();
+    std::thread::spawn(move || {
+        #[cfg(target_os = "linux")]
+        let cmd = "xdg-open";
+        #[cfg(not(target_os = "linux"))]
+        let cmd = "open";
+        let _ = std::process::Command::new(cmd).arg(&u).spawn();
+    });
+}
+
 fn message<'a>(item: &'a Item, i: usize, p: &'static Palette) -> El<'a, Msg> {
     let color = fade(p.text, item.born.value);
-    row![container(selectable(item, i, 0, UI, 16.0, color, p)).max_width(760), copy_key(i, p)]
-        .spacing(8)
-        .align_y(Alignment::Start)
-        .into()
+    let content: El<'a, Msg> = if matches!(item.kind, Kind::Text(_)) {
+        let viewer = MdViewer { color, p };
+        container(markdown::view_with(&item.md, md_settings(color, p), &viewer)).width(Length::Fill).into()
+    } else {
+        selectable(item, i, 0, UI, 16.0, color, p)
+    };
+    row![container(content).max_width(760), copy_key(i, p)].spacing(8).align_y(Alignment::Start).into()
 }
 
 fn who<'a>(name: &'static str, c: Color, body: El<'a, Msg>, shift: f32, v: f32) -> El<'a, Msg> {
@@ -1881,14 +2074,29 @@ fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
 }
 
 fn sidebar<'a>(t: &'a Tab, width: Length, p: &'static Palette) -> El<'a, Msg> {
-    let head = |s: String| {
-        column![
-            container(kit::label(s, p)).padding(Padding::from([14, 18])).width(Length::Fill),
-            kit::rule(p.line_strong)
-        ]
+    let head = |s: String, hide_btn: bool| {
+        let mut r = row![kit::label(s, p), Space::new().width(Length::Fill)].align_y(Alignment::Center);
+        if hide_btn {
+            let hide = button(kit::mono("HIDE", 10.5, p.dim))
+                .padding(Padding::from([2, 6]))
+                .style(move |_, st| button::Style {
+                    background: matches!(st, button::Status::Hovered).then_some(Background::Color(p.raised)),
+                    ..Default::default()
+                })
+                .on_press(Msg::Side(false));
+            r = r.push(kit::tip(hide, "Hide plan pane", p));
+        }
+        column![container(r).padding(Padding::from([14, 18])).width(Length::Fill), kit::rule(p.line_strong)]
     };
     let settled = t.plan.iter().filter(|s| s.settled()).count();
-    let mut plan = column![head(format!("Plan · {settled} / {}", t.plan.len()))];
+    let plan_title =
+        if t.plan.is_empty() { "Plan · none".to_string() } else { format!("Plan · {settled} / {}", t.plan.len()) };
+    let mut plan = column![head(plan_title, true)];
+    if t.plan.is_empty() {
+        plan = plan
+            .push(container(kit::mono("NO ACTIVE PLAN", crate::theme::T_LABEL, p.dim)).padding(Padding::from([14, 18])))
+            .push(kit::rule(p.line));
+    }
     let current = t.plan.iter().position(|s| !s.settled());
     for (i, s) in t.plan.iter().enumerate() {
         let (c, fill, mark) = if s.done {
@@ -1921,7 +2129,7 @@ fn sidebar<'a>(t: &'a Tab, width: Length, p: &'static Palette) -> El<'a, Msg> {
         format!("{pct}% OF {}K · SUMMARISES AT {SUMMARISES_AT}%", t.usage.context / 1024)
     };
     let memory_box = column![
-        head("Memory".into()),
+        head("Memory".into(), false),
         column![kit::cells(MEMORY_CELLS, lit, p.text, p), kit::mono(caption, crate::theme::T_LABEL, p.muted)]
             .spacing(8)
             .padding(Padding::from([14, 18])),
@@ -1990,7 +2198,7 @@ mod tests {
             has_model: true,
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
-            side_open: false,
+            side_open: None,
             hist: None,
             remember: false,
             remembered: String::new(),
@@ -2007,5 +2215,44 @@ mod tests {
         assert!(OpenTabs::parse(&json) == t);
         assert!(OpenTabs::parse("garbage").open.is_empty());
         assert!(OpenTabs::parse("{}").active.is_none());
+    }
+
+    #[test]
+    fn plan_pane_auto_hides_without_plan_and_respects_toggle() {
+        let mut a = Ask {
+            pop: None,
+            mode: Mode::Dark,
+            tabs: vec![Tab::new(1)],
+            active: 0,
+            next_id: 1,
+            model: (String::new(), true),
+            has_model: true,
+            focused: Arc::new(AtomicBool::new(true)),
+            win_focus: true,
+            side_open: None,
+            hist: None,
+            remember: false,
+            remembered: String::new(),
+        };
+        assert!(!a.show_side(false, &a.tabs[0]));
+        assert!(!a.show_side(true, &a.tabs[0]));
+        a.tabs[0].plan.push(PlanStep { text: "Check logs".into(), done: false, blocked: None });
+        assert!(a.show_side(false, &a.tabs[0]));
+        assert!(!a.show_side(true, &a.tabs[0]));
+        a.side_open = Some(false);
+        assert!(!a.show_side(false, &a.tabs[0]));
+        a.side_open = Some(true);
+        assert!(a.show_side(true, &a.tabs[0]));
+    }
+
+    #[test]
+    fn markdown_parses_on_text_replies() {
+        let mut it = Item::new(Kind::Text("# Heading\n\n- **item** with `code`\n".into()));
+        assert!(!it.md.is_empty());
+        if let Kind::Text(s) = &mut it.kind {
+            s.push_str("\nMore text");
+        }
+        it.sync();
+        assert!(it.md.len() >= 3);
     }
 }
