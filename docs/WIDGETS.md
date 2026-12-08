@@ -1,7 +1,7 @@
-> **Superseded for the desktop:** widgets are now web widgets (HTML and JavaScript in a folder with
-> `widget.json`), shown by `tripppin-widgets`. See `crates/trip/src/webwidget.rs` (format and checks),
-> `crates/widgets/assets/` (design CSS and the `window.tripppin` bridge) and the `widget_create` tool
-> description. The rest of this file describes the older script-based widgets.
+> **Superseded for the desktop:** widgets are now native (`widget.json` v3, `kind: declarative` or `script`), drawn by
+> `tripppin-desktop widgets`. See `crates/trip/src/widgetspec.rs` (format and checks), `widgetjs.rs` (script sandbox)
+> and the `widget_create` tool description. Web widgets (`kind` missing or `web`) still run in `tripppin-widgets`, which the
+> desktop starts only while one exists. The rest of this file describes the older script-based widgets.
 
 # Desktop widgets
 
