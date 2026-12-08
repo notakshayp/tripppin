@@ -341,22 +341,6 @@ impl Host {
             apply(live, cells(&live.meta.borrow()).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell));
         }
     }
-
-    /// The widgets' places, clamped to the current work area, in drawing order.
-    pub fn placed(&self) -> Vec<(String, String, Cells)> {
-        let b = self.bounds.get();
-        let mut all: Vec<(String, String, Cells)> = self
-            .live
-            .borrow()
-            .values()
-            .map(|l| {
-                let m = l.meta.borrow();
-                (m.id.clone(), m.title.clone(), cells(&m).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell))
-            })
-            .collect();
-        all.sort_by_key(|a| (a.2.y, a.2.x));
-        all
-    }
 }
 
 pub fn cells(w: &WebWidget) -> Cells {
@@ -404,19 +388,14 @@ fn sock_events(tx: async_channel::Sender<HostEvent>) {
         for stream in listener.incoming().flatten() {
             let mut line = String::new();
             let mut r = BufReader::new(stream);
-            if r.read_line(&mut line).is_ok() {
-                match line.trim() {
-                    "look" => {
-                        let _ = tx.send_blocking(HostEvent::Look);
-                    }
-                    _ => {}
-                }
+            if r.read_line(&mut line).is_ok() && line.trim() == "look" {
+                let _ = tx.send_blocking(HostEvent::Look);
             }
         }
     });
 }
 
-/// Lines from Hyprland's event socket: triggers arrange mode and refreshes monitor bounds off the
+/// Lines from Hyprland's event socket: refreshes monitor bounds off the
 /// GTK main thread whenever monitors or config change.
 fn hypr_events(tx: async_channel::Sender<HostEvent>) {
     std::thread::spawn(move || {
