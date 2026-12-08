@@ -21,6 +21,7 @@ crossterm.workspace = true
 unicode-width.workspace = true
 quick-xml.workspace = true
 flate2.workspace = true
+rquickjs = "0.15"
 
 [lints]
 workspace = true

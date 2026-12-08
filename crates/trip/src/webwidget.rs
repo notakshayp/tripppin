@@ -98,6 +98,33 @@ pub struct Permissions {
     pub commands: Vec<Cmd>,
 }
 
+/// What runs a widget (`widget.json` v3). Widgets without `kind` are web widgets (HTML in a web view).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// Legacy: `index.html` in a web view (`tripppin-widgets`).
+    #[default]
+    Web,
+    /// `sources` and a `ui` tree, drawn natively (`widgetspec`).
+    Declarative,
+    /// `main.js` in a sandboxed QuickJS, drawing a `ui` tree or a canvas (`widgetjs`).
+    Script,
+}
+
+impl Kind {
+    fn is_web(&self) -> bool {
+        *self == Kind::Web
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Web => "web",
+            Kind::Declarative => "declarative",
+            Kind::Script => "script",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebWidget {
     #[serde(default)]
@@ -117,6 +144,22 @@ pub struct WebWidget {
     pub refresh_secs: Option<u64>,
     #[serde(default)]
     pub permissions: Permissions,
+    /// Removed from the desktop but kept on disk; the ADD WIDGET panel brings it back.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    #[serde(default, skip_serializing_if = "Kind::is_web")]
+    pub kind: Kind,
+    /// Declarative and script widgets: where the data comes from, the state, and the ui tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<Value>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn default_w() -> u32 {
@@ -132,6 +175,7 @@ fn unplaced() -> i32 {
 impl WebWidget {
     fn overlaps(&self, x: i32, y: i32, w: u32, h: u32) -> bool {
         self.x >= 0
+            && !self.hidden
             && x < self.x + self.w as i32
             && self.x < x + w as i32
             && y < self.y + self.h as i32
@@ -172,7 +216,7 @@ pub fn read(id: &str) -> Option<WebWidget> {
     Some(w)
 }
 
-/// Every widget folder that has a readable `widget.json` and an `index.html`.
+/// Every widget folder that has a readable `widget.json` (and an `index.html`, for web widgets).
 pub fn list() -> Vec<WebWidget> {
     let mut out: Vec<WebWidget> = std::fs::read_dir(dir())
         .map(|d| {
@@ -180,10 +224,11 @@ pub fn list() -> Vec<WebWidget> {
                 .filter(|e| e.path().is_dir())
                 .filter_map(|e| {
                     let id = e.file_name().to_string_lossy().into_owned();
-                    if !valid_id(&id) || !e.path().join("index.html").is_file() {
+                    if !valid_id(&id) {
                         return None;
                     }
-                    read(&id)
+                    let w = read(&id)?;
+                    (w.kind != Kind::Web || e.path().join("index.html").is_file()).then_some(w)
                 })
                 .collect()
         })
@@ -228,7 +273,7 @@ pub fn place(others: &[WebWidget], w: u32, h: u32, cols: u32) -> (i32, i32) {
 pub fn load_placed_in(b: Bounds) -> Vec<WebWidget> {
     let mut all = list();
     for i in 0..all.len() {
-        if all[i].x < 0 || all[i].y < 0 {
+        if !all[i].hidden && (all[i].x < 0 || all[i].y < 0) {
             let (x, y) = place_in(&all, all[i].w, all[i].h, b);
             all[i].x = x;
             all[i].y = y;
@@ -248,18 +293,51 @@ pub fn snap(px: f64, min: i32) -> i32 {
     ((px / CELL as f64).round() as i32).max(min)
 }
 
-/// Removes a widget (its whole folder) by id or title.
-pub fn remove(name: &str) -> bool {
+fn find(name: &str) -> Option<WebWidget> {
     let want = name.trim().to_lowercase();
-    list()
-        .into_iter()
-        .find(|w| w.id == want || w.title.to_lowercase() == want || slug(&w.title) == want)
-        .is_some_and(|w| std::fs::remove_dir_all(dir_of(&w.id)).is_ok())
+    list().into_iter().find(|w| w.id == want || w.title.to_lowercase() == want || slug(&w.title) == want)
+}
+
+/// Takes a widget off the desktop. Its folder stays, marked hidden, so it can be added back.
+pub fn remove(name: &str) -> bool {
+    set_hidden(name, true)
+}
+
+/// Marks a widget hidden or shown. Showing it again puts it at its last place when that is free,
+/// else at the first free spot within `b`.
+pub fn set_hidden_in(name: &str, hidden: bool, b: Bounds) -> bool {
+    let Some(mut w) = find(name) else { return false };
+    if w.hidden == hidden {
+        return true;
+    }
+    w.hidden = hidden;
+    if !hidden {
+        let others: Vec<WebWidget> = list().into_iter().filter(|o| o.id != w.id).collect();
+        let free = w.x >= 0 && w.y >= 0 && !others.iter().any(|o| o.overlaps(w.x, w.y, w.w, w.h));
+        if !free {
+            (w.x, w.y) = place_in(&others, w.w, w.h, b);
+        }
+    }
+    save(&w).is_ok()
+}
+
+pub fn set_hidden(name: &str, hidden: bool) -> bool {
+    set_hidden_in(name, hidden, desktop_bounds())
+}
+
+/// Deletes a widget's folder for good (only the ADD WIDGET panel does this).
+pub fn delete(name: &str) -> bool {
+    find(name).is_some_and(|w| std::fs::remove_dir_all(dir_of(&w.id)).is_ok())
+}
+
+/// The widgets on the desktop (not hidden).
+pub fn visible() -> Vec<WebWidget> {
+    list().into_iter().filter(|w| !w.hidden).collect()
 }
 
 /// One line per widget, for the agent.
 pub fn describe_all() -> String {
-    let all = list();
+    let all = visible();
     if all.is_empty() {
         return "No widgets on the desktop.".into();
     }
@@ -267,9 +345,10 @@ pub fn describe_all() -> String {
         .map(|w| {
             let cmds: Vec<&str> = w.permissions.commands.iter().map(|c| c.name.as_str()).collect();
             format!(
-                "{} (id {}): {}x{} cells at {},{}; net: [{}]; commands: [{}]",
+                "{} (id {}, {}): {}x{} cells at {},{}; net: [{}]; commands: [{}]",
                 w.title,
                 w.id,
+                w.kind.name(),
                 w.w,
                 w.h,
                 w.x,
@@ -357,7 +436,7 @@ pub fn parse_permissions(v: Option<&Value>) -> Result<Permissions, String> {
 }
 
 /// A widget command only reads and prints: no installs, no privilege, no endless loops.
-fn check_command(command: &str) -> Result<(), String> {
+pub(crate) fn check_command(command: &str) -> Result<(), String> {
     if command.is_empty() {
         return Err("a command's \"cmd\" is empty. It is a shell command that prints data, e.g. `date +%H:%M`.".into());
     }
@@ -456,6 +535,113 @@ For example \"calendar\" or \"pull requests\"."
     check_page(spec)
 }
 
+// ---- native widgets (declarative and script) ----------------------------------------------
+
+/// A native widget as the agent describes it.
+#[derive(Clone, Debug)]
+pub struct NativeSpec {
+    pub title: String,
+    pub w: u32,
+    pub h: u32,
+    pub kind: Kind,
+    pub permissions: Permissions,
+    pub sources: Option<Value>,
+    pub state: Option<Value>,
+    pub ui: Option<Value>,
+    /// Script widgets: the code of `main.js`.
+    pub script: String,
+}
+
+fn check_title_size(title: &str, w: u32, h: u32) -> Result<(), String> {
+    if !valid_title(title.trim()) {
+        return Err("\"title\" must be letters, numbers, spaces or dashes, up to 32 characters. \
+For example \"calendar\" or \"pull requests\"."
+            .into());
+    }
+    if !(MIN_W..=MAX_W).contains(&w) {
+        return Err(format!("\"w\" is the width in grid cells (40 px each), from {MIN_W} to {MAX_W}; you gave {w}."));
+    }
+    if !(MIN_H..=MAX_H).contains(&h) {
+        return Err(format!("\"h\" is the height in grid cells (40 px each), from {MIN_H} to {MAX_H}; you gave {h}."));
+    }
+    Ok(())
+}
+
+/// Checks a declarative or script widget. Script widgets are loaded and rendered once in the
+/// sandbox, so syntax errors, endless loops and bad output come back here, not on the desktop.
+pub fn validate_native(spec: &NativeSpec) -> Result<(), String> {
+    use crate::widgetspec::{self, Declarative};
+    check_title_size(&spec.title, spec.w, spec.h)?;
+    match spec.kind {
+        Kind::Web => Err("web widgets are not created any more; use kind \"declarative\" or \"script\".".into()),
+        Kind::Declarative => {
+            Declarative::parse(spec.sources.as_ref(), spec.state.as_ref(), spec.ui.as_ref(), &spec.permissions)
+                .map(|_| ())
+        }
+        Kind::Script => {
+            let (sources, state) =
+                widgetspec::parse_data(spec.sources.as_ref(), spec.state.as_ref(), &spec.permissions)?;
+            if spec.script.trim().is_empty() {
+                return Err("\"script\" is empty. It defines function render(state, data) returning a ui node or {canvas: {w, h, cmds}}.".into());
+            }
+            let mut data = serde_json::Map::new();
+            for s in &sources {
+                let sample = match s.how {
+                    widgetspec::How::Builtin(_) => crate::widgetsrc::time_value(&crate::timex::from_unix(0)),
+                    _ => Value::Null,
+                };
+                data.insert(s.name.clone(), sample);
+            }
+            let out = crate::widgetjs::check(&spec.script, &Value::Object(state.clone()), &Value::Object(data))
+                .map_err(|e| format!("script: {e}"))?;
+            widgetspec::parse_out(&out, &sources, &state, &spec.permissions)
+                .map(|_| ())
+                .map_err(|e| format!("render output: {e}"))
+        }
+    }
+}
+
+/// Validates and writes a native widget folder (`widget.json`, plus `main.js` for scripts),
+/// keeping the place of one with the same id.
+pub fn create_native(spec: &NativeSpec) -> Result<WebWidget, String> {
+    validate_native(spec)?;
+    let title = spec.title.trim().to_string();
+    let id = slug(&title);
+    if !valid_id(&id) {
+        return Err("\"title\" must be lower-case friendly: letters, numbers, spaces and dashes.".into());
+    }
+    let all = list();
+    let (x, y, hidden) = match all.iter().find(|o| o.id == id) {
+        Some(old) => (old.x, old.y, false),
+        None => {
+            let (x, y) = place_in(&all, spec.w, spec.h, desktop_bounds());
+            (x, y, false)
+        }
+    };
+    let widget = WebWidget {
+        id: id.clone(),
+        title,
+        w: spec.w,
+        h: spec.h,
+        x,
+        y,
+        refresh_secs: None,
+        permissions: spec.permissions.clone(),
+        hidden,
+        kind: spec.kind,
+        sources: spec.sources.clone().filter(|v| !v.is_null()),
+        state: spec.state.clone().filter(|v| !v.is_null()),
+        ui: spec.ui.clone().filter(|v| !v.is_null()),
+    };
+    let d = dir_of(&id);
+    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    if spec.kind == Kind::Script {
+        write_file(&d, "main.js", &spec.script)?;
+    }
+    save(&widget)?;
+    Ok(widget)
+}
+
 /// The `index.html` for a spec: a fragment is wrapped in a document, and the stylesheet and script
 /// files are linked.
 pub fn build_index(spec: &Spec) -> String {
@@ -506,6 +692,11 @@ pub fn create(spec: &Spec) -> Result<WebWidget, String> {
         y,
         refresh_secs: None,
         permissions: spec.permissions.clone(),
+        hidden: false,
+        kind: Kind::Web,
+        sources: None,
+        state: None,
+        ui: None,
     };
     let d = dir_of(&id);
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
@@ -603,6 +794,11 @@ mod tests {
             y: 2,
             refresh_secs: None,
             permissions: Permissions::default(),
+            hidden: false,
+            kind: Kind::Web,
+            sources: None,
+            state: None,
+            ui: None,
         };
         let (x, y) = place(&[a], 8, 4, DESK_COLS);
         assert!(x >= 9 || y >= 6);
@@ -622,9 +818,99 @@ mod tests {
             y: 1,
             refresh_secs: None,
             permissions: Permissions::default(),
+            hidden: false,
+            kind: Kind::Web,
+            sources: None,
+            state: None,
+            ui: None,
         };
         let (x, y) = place_in(&[full_row], 8, 4, b);
         assert!(x >= 0 && x + 8 <= b.cols as i32);
         assert!(y >= b.top_cell && y + 4 <= b.bottom_cell);
+    }
+
+    #[test]
+    fn hidden_widgets_do_not_block_placement_and_serialise_only_when_set() {
+        let mut a = WebWidget {
+            id: "a".into(),
+            title: "a".into(),
+            w: 8,
+            h: 4,
+            x: 1,
+            y: 2,
+            refresh_secs: None,
+            permissions: Permissions::default(),
+            hidden: false,
+            kind: Kind::Web,
+            sources: None,
+            state: None,
+            ui: None,
+        };
+        assert!(!serde_json::to_string(&a).unwrap().contains("hidden"));
+        assert!(a.overlaps(1, 2, 8, 4));
+        a.hidden = true;
+        assert!(serde_json::to_string(&a).unwrap().contains("\"hidden\":true"));
+        assert!(!a.overlaps(1, 2, 8, 4));
+        assert_eq!(place(&[a], 8, 4, DESK_COLS), (1, 2));
+    }
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn spec(kind: Kind) -> NativeSpec {
+        NativeSpec {
+            title: "Probe".into(),
+            w: 6,
+            h: 4,
+            kind,
+            permissions: Permissions::default(),
+            sources: Some(json!([{"name": "t", "builtin": "time", "every_secs": 1}])),
+            state: Some(json!({"n": 1})),
+            ui: Some(json!({"type": "label", "text": "$t.hhmm"})),
+            script: String::new(),
+        }
+    }
+
+    #[test]
+    fn declarative_and_script_specs_are_checked() {
+        assert!(validate_native(&spec(Kind::Declarative)).is_ok());
+        assert!(validate_native(&spec(Kind::Web)).unwrap_err().contains("not created"));
+        let mut s = spec(Kind::Script);
+        assert!(validate_native(&s).unwrap_err().contains("empty"));
+        s.script = "function render(st, d){ return {type:'label', text: d.t.hhmm}; }".into();
+        assert!(validate_native(&s).is_ok());
+        s.script = "function render(){ for(;;){} }".into();
+        assert!(validate_native(&s).unwrap_err().contains("was stopped"));
+        s.script = "function render(){ return {type:'label', txt:'x'}; }".into();
+        assert!(validate_native(&s).unwrap_err().contains("render output"));
+        s.script = "function render(st){ return {canvas:{w:100,h:50,cmds:[{op:'rect',x:0,y:0,w:10,h:10,fill:'signal',click:'a'}]}}; }".into();
+        assert!(validate_native(&s).is_ok());
+    }
+
+    #[test]
+    fn hidden_survives_a_round_trip_with_its_place() {
+        let mut w = WebWidget {
+            id: "a".into(),
+            title: "a".into(),
+            w: 4,
+            h: 3,
+            x: 3,
+            y: 3,
+            refresh_secs: None,
+            permissions: Permissions::default(),
+            hidden: false,
+            kind: Kind::Declarative,
+            sources: None,
+            state: None,
+            ui: Some(json!({})),
+        };
+        let plain = serde_json::to_string(&w).unwrap();
+        w.hidden = true;
+        let h: WebWidget = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+        assert!(h.hidden && (h.x, h.y) == (3, 3));
+        assert!(!serde_json::from_str::<WebWidget>(&plain).unwrap().hidden);
     }
 }
