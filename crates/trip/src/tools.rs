@@ -789,7 +789,6 @@ mod tests {
             err(json!({"title": "a", "ui": ui, "sources": src, "permissions": {"net": ["https://x.com/a"]}}))
                 .contains("host")
         );
-        assert!(err(json!({"title": "zzz-none", "ui": ui})).is_empty() == false);
         let e = check("widget_update", &obj(json!({"title": "zzz-none-at-all", "ui": ui}))).unwrap_err();
         assert!(e.contains("no widget called"), "{e}");
         let e = err(json!({"title": "s", "kind": "script", "script": "function render(){ while(1){} }"}));

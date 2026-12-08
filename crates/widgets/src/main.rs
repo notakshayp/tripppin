@@ -6,6 +6,7 @@
 //! widget's declared permissions.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+#[cfg(target_os = "linux")]
 use trip::widgetgrid as grid;
 mod policy;
 

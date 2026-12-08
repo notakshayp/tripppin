@@ -21,6 +21,7 @@ pub const CALL_BUDGET: Duration = Duration::from_millis(50);
 pub const LOAD_BUDGET: Duration = Duration::from_millis(200);
 pub const MAX_SCRIPT: usize = 40_000;
 
+type Deadline = Rc<Cell<Option<Instant>>>;
 type Reply = Box<dyn FnOnce(Result<Value, String>) + Send>;
 
 struct Job {
@@ -95,7 +96,7 @@ impl Sandbox {
 }
 
 fn worker(code: &str, rx: mpsc::Receiver<Job>, ready: mpsc::Sender<Result<(), String>>) {
-    let setup = || -> Result<(Runtime, Context, Rc<Cell<Option<Instant>>>), String> {
+    let setup = || -> Result<(Runtime, Context, Deadline), String> {
         let rt = Runtime::new().map_err(|e| e.to_string())?;
         rt.set_memory_limit(MEMORY_LIMIT);
         rt.set_max_stack_size(STACK_LIMIT);
