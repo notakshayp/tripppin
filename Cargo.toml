@@ -39,3 +39,7 @@ strip = true
 # beta that iced 0.14 resolves to, so it doesn't build on Linux; this copy adds the arm.
 [patch.crates-io]
 iced_exdevtools = { path = "vendor/iced_exdevtools" }
+
+# rquickjs-sys ships bindings by target triple and Alpine rustc names its own triples
+# (x86_64-alpine-linux-musl); this copy adds those two (the musl bindings, renamed).
+rquickjs-sys = { path = "vendor/rquickjs-sys" }

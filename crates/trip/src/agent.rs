@@ -271,7 +271,7 @@ fn base_tools() -> Value {
 
 const TOOL_NAMES: &str = "reply, exec, job_wait, job_output, job_stop, plan, done, blocked, research, note, store_search, store_install, \
 read_file, write_file, web_search, web_read, pkg_search, pkg_add, pkg_remove, sys_info, list_files, service, \
-widget_create, widget_remove, widget_list, calendar_add, setting and model_switch";
+widget_create, widget_update, widget_remove, widget_list, calendar_add, setting and model_switch";
 
 /// A tool call that passed the checks.
 #[derive(Debug, PartialEq)]

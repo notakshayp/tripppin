@@ -16,6 +16,7 @@ mod shot;
 mod spring;
 #[allow(dead_code)]
 mod theme;
+mod widgets;
 
 use clap::{Parser, Subcommand};
 
@@ -65,6 +66,12 @@ enum What {
         #[arg(long)]
         focus: bool,
     },
+    /// The widget host: the widgets on the desktop (the session starts it).
+    Widgets {
+        /// Toggle arrange mode in the running host (Super+W).
+        #[arg(long)]
+        arrange: bool,
+    },
     /// Lock the screen (Wayland session lock; asks for the account password).
     Lock,
     /// The installer (the live ISO opens it on start).
@@ -86,6 +93,7 @@ fn main() -> anyhow::Result<()> {
         What::Files { path } => files::run(path.as_deref()),
         What::Apps { query } => apps::run(query),
         What::Shell { overview, layouts, apps, focus } => shell::run_with(overview, layouts, apps, focus),
+        What::Widgets { arrange } => widgets::run(arrange),
         What::Lock => lock::run(),
         What::Installer => installer::run(),
         What::Settings { page } => settings::run(page.as_deref()),

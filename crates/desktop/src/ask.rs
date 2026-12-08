@@ -35,26 +35,23 @@ const WIDGET_TITLE: &str = "NEW WIDGET";
 /// Ends the hidden brief of a widget chat; what follows is the person's own words.
 const WIDGET_ASK: &str = "The person's request: ";
 /// Hidden in front of the first message of a widget chat. It matches `widget_create` in the
-/// agent's tools (trip/src/tools.rs), the format in trip/src/webwidget.rs, and the design CSS and
-/// bridge in widgets/assets.
-const WIDGET_BRIEF: &str = "[widget mode] You are creating a desktop WEB widget with the widget_create tool. A widget is a \
-small web page (HTML and JavaScript) shown on the desktop, in the Tripppin look. Fields: title (letters, numbers, spaces, \
-dashes, up to 32 characters), w and h (size in 40 px cells, w 2 to 16, h 2 to 12), html (the body markup only), optional js \
-and css, and optional permissions. The page already has the design CSS (tripppin.css): the page is a panel with a hairline; \
-classes .card, .label (small uppercase mono caption), .big and .huge (mono numbers), .muted, .mono, .ok .warn .bad .signal \
-(colours), .row, .col, .grow, .end, .btn and .btn.signal (keys), .bar with <i style=width:60%> inside (progress), .cells, \
-.spark with <i style=height:40%> bars (bar chart), svg.chart with path.line and path.area (line chart, viewBox 0 0 100 40), \
-.list with .item rows. Colours are CSS variables (--text --muted --signal --spark --line --panel --ok --warn --bad) and \
-follow light and dark themes, so never hard-code colours or a page background. Keep it simple and sharp: no rounded \
-corners, no shadows, no emoji. JavaScript talks to the system only through window.tripppin: run(name) returns the stdout \
-of a command declared in permissions.commands; on(name, f) receives the output of commands that have every_secs and, with \
-name 'tick', fires every refresh; fetch(url) and json(url) work only for hosts listed in permissions.net; open(appOrUrl); \
-notify(text). permissions = {net: [bare host names], commands: [{name, cmd, every_secs}]}; cmd is ONE busybox shell line \
-that prints a little text and exits (no installs, sudo or loops). No eval, no iframes, no remote scripts: draw charts with \
-CSS or inline SVG. Test every command with exec first and fix it until the output is what the page expects; for web data \
-test the URL with curl -fsS -m 8 and declare its host in net. Pick the data source that fits (a command for the system, \
-fetch for the web) and parse its output defensively in the page. Call widget_create once, then reply with one short line \
-about what the widget shows. ";
+/// agent's tools (trip/src/tools.rs) and the formats in trip/src/widgetspec.rs and widgetjs.rs.
+const WIDGET_BRIEF: &str = "[widget mode] You are creating a native desktop widget with the widget_create tool (widget_update \
+changes one that exists). Prefer kind declarative: JSON only, no code. Fields: title (letters, numbers, spaces, dashes, up to \
+32 characters), w and h (40 px cells, w 2 to 16, h 2 to 12), sources, ui, optional state and permissions. sources are \
+[{name, cmd | fetch | builtin, every_secs, format, path}]: cmd is ONE busybox shell line that prints a value and exits (no \
+installs, sudo or loops); fetch is an https URL whose host you also list in permissions.net; builtin time gives hhmm, hh, mm, \
+weekday, day, month, year, date. Test every command with exec first and fix it until the output is what the ui expects; for web \
+data test the URL with curl -fsS -m 8. ui is a tree of nodes {type, ...}: col and row (children, gap, align), label (text, size \
+small|body|big|huge, tone text|muted|dim|signal|ok|warn|bad, mono), metric (label, value, unit), badge (text, tone), bar (label, \
+value, max), cells (value, max, count), spark (values), line_chart (values, height, unit), list (items, template, max), button \
+(text, on_press), input (bind, placeholder, on_submit), select (bind, options); any node may have grow: 1. Text binds data with \
+$source or $source.field (inside a list: $item, $index; $state.key for state). Actions: {do: refresh|run|open|set_state, ...}. \
+Use kind script ONLY for custom logic or drawing: script is JavaScript defining render(state, data) that returns a ui tree or \
+{canvas: {w, h, cmds}} (rect, circle, line, path, text) and optionally update(state, event); no DOM, no network, 50 ms and 8 MB \
+limits. The Tripppin look (graphite or bone, hairlines, one signal colour, square corners) is applied for you and follows \
+light and dark, so never set colours except by tone. If widget_create returns an error, it names what to fix: fix and call again. \
+Call widget_create once it works, then reply with one short line about what the widget shows. ";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Status {

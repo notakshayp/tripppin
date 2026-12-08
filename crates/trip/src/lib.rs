@@ -5,6 +5,7 @@
 pub mod agent;
 pub mod apk;
 pub mod apps;
+pub mod builtins;
 pub mod caps;
 pub mod diag;
 pub mod dictate;
@@ -30,4 +31,8 @@ pub mod voice;
 pub mod web;
 pub mod webwidget;
 pub mod widgetdata;
+pub mod widgetgrid;
+pub mod widgetjs;
 pub mod widgets;
+pub mod widgetspec;
+pub mod widgetsrc;

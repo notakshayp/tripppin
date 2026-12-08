@@ -2,7 +2,7 @@
 //! folder watch, the live theme, and the Hyprland arrange event.
 
 use crate::grid::Cells;
-use crate::{arrange, bridge, builtins, chrome, policy};
+use crate::{bridge, chrome, policy};
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
@@ -34,7 +34,6 @@ pub struct Live {
 pub struct Host {
     ctx: WebContext,
     pub live: RefCell<HashMap<String, Rc<Live>>>,
-    pub canvas: RefCell<Option<Rc<arrange::Canvas>>>,
     css: gtk::CssProvider,
     theme: Cell<&'static str>,
     signal: Cell<usize>,
@@ -135,7 +134,6 @@ impl Host {
         Rc::new(Host {
             ctx,
             live: RefCell::new(HashMap::new()),
-            canvas: RefCell::new(None),
             css,
             theme: Cell::new(t0),
             signal: Cell::new(s0),
@@ -180,7 +178,7 @@ impl Host {
         win.set_decorated(false);
         win.add_css_class("tw");
         win.init_layer_shell();
-        win.set_layer(if self.canvas.borrow().is_some() { Layer::Top } else { Layer::Bottom });
+        win.set_layer(Layer::Bottom);
         win.set_namespace(Some("tripppin-widget"));
         win.set_anchor(Edge::Top, true);
         win.set_anchor(Edge::Left, true);
@@ -254,14 +252,12 @@ impl Host {
     fn sync(self: &Rc<Self>) {
         let _span = diag::Span::start("widgets", "sync", "", 20);
         let b = self.bounds.get();
-        let want = webwidget::load_placed_in(b);
+        let want: Vec<WebWidget> =
+            webwidget::load_placed_in(b).into_iter().filter(|w| w.kind == webwidget::Kind::Web && !w.hidden).collect();
         let gone: Vec<String> =
             self.live.borrow().keys().filter(|id| !want.iter().any(|w| &w.id == *id)).cloned().collect();
         for id in gone {
             self.destroy(&id);
-            if let Some(c) = self.canvas.borrow().as_ref() {
-                c.forget(&id);
-            }
         }
         for w in want {
             let live = self.live.borrow().get(&w.id).cloned();
@@ -325,23 +321,8 @@ impl Host {
         }
     }
 
-    pub fn toggle_arrange(self: &Rc<Self>) {
-        if self.canvas.borrow().is_some() {
-            arrange::leave(self);
-        } else {
-            arrange::enter(self);
-        }
-    }
-
     pub fn bounds(&self) -> Bounds {
         self.bounds.get()
-    }
-
-    /// Moves every live widget surface to `layer` (raised while arranging, bottom normally).
-    pub fn set_layer(&self, layer: Layer) {
-        for live in self.live.borrow().values() {
-            live.win.set_layer(layer);
-        }
     }
 
     /// Updates cached monitor bounds from a background event and reclamps live widgets if needed.
@@ -360,22 +341,6 @@ impl Host {
             apply(live, cells(&live.meta.borrow()).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell));
         }
     }
-
-    /// The widgets' places, clamped to the current work area, in drawing order.
-    pub fn placed(&self) -> Vec<(String, String, Cells)> {
-        let b = self.bounds.get();
-        let mut all: Vec<(String, String, Cells)> = self
-            .live
-            .borrow()
-            .values()
-            .map(|l| {
-                let m = l.meta.borrow();
-                (m.id.clone(), m.title.clone(), cells(&m).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell))
-            })
-            .collect();
-        all.sort_by_key(|a| (a.2.y, a.2.x));
-        all
-    }
 }
 
 pub fn cells(w: &WebWidget) -> Cells {
@@ -392,12 +357,14 @@ pub fn apply(live: &Live, c: Cells) {
 }
 
 fn sock_path() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR").map(|r| Path::new(&r).join("tripppin-widgets.sock"))
+    std::env::var_os("XDG_RUNTIME_DIR").map(|r| Path::new(&r).join("tripppin-widgets-web.sock"))
 }
 
-/// Asks a running widget host to toggle arrange mode over `$XDG_RUNTIME_DIR/tripppin-widgets.sock`.
+/// Asks the desktop's widget host (`tripppin-desktop widgets`) to toggle arrange mode.
 pub fn signal_arrange() -> bool {
-    let Some(path) = sock_path() else { return false };
+    let Some(path) = std::env::var_os("XDG_RUNTIME_DIR").map(|r| Path::new(&r).join("tripppin-widgets.sock")) else {
+        return false;
+    };
     for _ in 0..4 {
         if let Ok(mut s) = UnixStream::connect(&path) {
             return s.write_all(b"arrange\n").is_ok();
@@ -408,7 +375,6 @@ pub fn signal_arrange() -> bool {
 }
 
 enum HostEvent {
-    Arrange,
     Look,
     Bounds(Bounds),
 }
@@ -422,22 +388,14 @@ fn sock_events(tx: async_channel::Sender<HostEvent>) {
         for stream in listener.incoming().flatten() {
             let mut line = String::new();
             let mut r = BufReader::new(stream);
-            if r.read_line(&mut line).is_ok() {
-                match line.trim() {
-                    "arrange" => {
-                        let _ = tx.send_blocking(HostEvent::Arrange);
-                    }
-                    "look" => {
-                        let _ = tx.send_blocking(HostEvent::Look);
-                    }
-                    _ => {}
-                }
+            if r.read_line(&mut line).is_ok() && line.trim() == "look" {
+                let _ = tx.send_blocking(HostEvent::Look);
             }
         }
     });
 }
 
-/// Lines from Hyprland's event socket: triggers arrange mode and refreshes monitor bounds off the
+/// Lines from Hyprland's event socket: refreshes monitor bounds off the
 /// GTK main thread whenever monitors or config change.
 fn hypr_events(tx: async_channel::Sender<HostEvent>) {
     std::thread::spawn(move || {
@@ -451,11 +409,7 @@ fn hypr_events(tx: async_channel::Sender<HostEvent>) {
             {
                 for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
                     let t = line.trim();
-                    if t == "submap>>arrange" {
-                        if tx.send_blocking(HostEvent::Arrange).is_err() {
-                            return;
-                        }
-                    } else if t.starts_with("monitor") || t == "configreloaded>>" {
+                    if t.starts_with("monitor") || t == "configreloaded>>" {
                         let b = webwidget::desktop_bounds();
                         if tx.send_blocking(HostEvent::Bounds(b)).is_err() {
                             return;
@@ -479,7 +433,6 @@ pub fn run() -> ExitCode {
         }
         let css = gtk::CssProvider::new();
         gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
-        builtins::ensure();
         let host = Host::new(css);
         let heartbeat = Arc::new(Mutex::new((Instant::now(), "init")));
         let hb_ui = heartbeat.clone();
@@ -523,7 +476,6 @@ pub fn run() -> ExitCode {
         glib::spawn_future_local(async move {
             while let Ok(ev) = rx.recv().await {
                 match ev {
-                    HostEvent::Arrange => h.toggle_arrange(),
                     HostEvent::Look => h.apply_look(true),
                     HostEvent::Bounds(b) => h.update_bounds(b),
                 }

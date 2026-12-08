@@ -178,9 +178,6 @@ pub fn wrap(host: &Rc<Host>, id: &str, title: &str, win: &gtk::Window, view: &We
                 if d.zone == Zone::Close {
                     // A click on the x, not a drag that ended on it.
                     if dx.abs() < 6.0 && dy.abs() < 6.0 {
-                        if let Some(c) = h.canvas.borrow().as_ref() {
-                            c.forget(&id);
-                        }
                         h.remove(&id);
                     }
                     return;
