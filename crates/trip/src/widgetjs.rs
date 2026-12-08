@@ -21,7 +21,7 @@ pub const CALL_BUDGET: Duration = Duration::from_millis(50);
 pub const LOAD_BUDGET: Duration = Duration::from_millis(200);
 pub const MAX_SCRIPT: usize = 40_000;
 
-type Reply = mpsc::Sender<Result<Value, String>>;
+type Reply = Box<dyn FnOnce(Result<Value, String>) + Send>;
 
 struct Job {
     func: String,
@@ -51,12 +51,38 @@ impl Sandbox {
         Ok(Sandbox { tx })
     }
 
-    /// Calls a function with two JSON arguments; the answer comes on the returned channel.
-    pub fn call(&self, func: &str, a: Value, b: Value) -> mpsc::Receiver<Result<Value, String>> {
-        let (reply, rx) = mpsc::channel();
-        if self.tx.send(Job { func: func.into(), args: [a, b], reply: reply.clone() }).is_err() {
-            let _ = reply.send(Err("the script runtime stopped".into()));
+    /// Calls a function with two JSON arguments; `reply` runs on the script's thread with the answer.
+    pub fn call_with(
+        &self,
+        func: &str,
+        a: Value,
+        b: Value,
+        reply: impl FnOnce(Result<Value, String>) + Send + 'static,
+    ) {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Some(Box::new(reply) as Reply)));
+        let back = shared.clone();
+        let job = Job {
+            func: func.into(),
+            args: [a, b],
+            reply: Box::new(move |r| {
+                if let Some(f) = back.lock().ok().and_then(|mut g| g.take()) {
+                    f(r);
+                }
+            }),
+        };
+        if self.tx.send(job).is_err()
+            && let Some(f) = shared.lock().ok().and_then(|mut g| g.take())
+        {
+            f(Err("the script runtime stopped".into()));
         }
+    }
+
+    /// Calls; the answer comes on the returned channel.
+    pub fn call(&self, func: &str, a: Value, b: Value) -> mpsc::Receiver<Result<Value, String>> {
+        let (tx, rx) = mpsc::channel();
+        self.call_with(func, a, b, move |r| {
+            let _ = tx.send(r);
+        });
         rx
     }
 
@@ -98,7 +124,7 @@ fn worker(code: &str, rx: mpsc::Receiver<Job>, ready: mpsc::Sender<Result<(), St
         deadline.set(Some(Instant::now() + CALL_BUDGET));
         let out = ctx.with(|c| run(&c, &job.func, &job.args));
         deadline.set(None);
-        let _ = job.reply.send(out);
+        (job.reply)(out);
     }
     drop(ctx);
     drop(rt);

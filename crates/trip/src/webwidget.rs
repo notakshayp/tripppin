@@ -313,12 +313,15 @@ pub fn set_hidden_in(name: &str, hidden: bool, b: Bounds) -> bool {
     w.hidden = hidden;
     if !hidden {
         let others: Vec<WebWidget> = list().into_iter().filter(|o| o.id != w.id).collect();
-        let free = w.x >= 0 && w.y >= 0 && !others.iter().any(|o| o.overlaps(w.x, w.y, w.w, w.h));
-        if !free {
-            (w.x, w.y) = place_in(&others, w.w, w.h, b);
-        }
+        (w.x, w.y) = shown_at(&w, &others, b);
     }
     save(&w).is_ok()
+}
+
+/// Where a widget shown again goes: its last place when that is free, else the first free cell.
+pub fn shown_at(w: &WebWidget, others: &[WebWidget], b: Bounds) -> (i32, i32) {
+    let free = w.x >= 0 && w.y >= 0 && !others.iter().any(|o| o.overlaps(w.x, w.y, w.w, w.h));
+    if free { (w.x, w.y) } else { place_in(others, w.w, w.h, b) }
 }
 
 pub fn set_hidden(name: &str, hidden: bool) -> bool {
@@ -851,7 +854,15 @@ mod tests {
         a.hidden = true;
         assert!(serde_json::to_string(&a).unwrap().contains("\"hidden\":true"));
         assert!(!a.overlaps(1, 2, 8, 4));
-        assert_eq!(place(&[a], 8, 4, DESK_COLS), (1, 2));
+        assert_eq!(place(std::slice::from_ref(&a), 8, 4, DESK_COLS), (1, 2));
+        // Shown again: its old place if nobody took it, else the first free cell.
+        let b = Bounds::default();
+        assert_eq!(shown_at(&a, &[], b), (1, 2));
+        let mut other = a.clone();
+        other.id = "b".into();
+        other.hidden = false;
+        let (x, y) = shown_at(&a, &[other], b);
+        assert_ne!((x, y), (1, 2));
     }
 }
 
