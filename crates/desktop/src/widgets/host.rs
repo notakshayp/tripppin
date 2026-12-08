@@ -17,7 +17,7 @@ use crate::kit::{self, El};
 use crate::shell::{hypr, overview};
 use crate::theme::{self, LABEL_BOLD, Mode, Palette, UI};
 use iced::futures::{SinkExt, StreamExt};
-use iced::widget::{Space, canvas, column, container, mouse_area, row, stack, text};
+use iced::widget::{Space, canvas, column, container, mouse_area, pin, row, stack, text};
 use iced::window::Id;
 use iced::{Alignment, Background, Border, Color, Length, Subscription, Task, event, keyboard, window};
 use iced_layershell::build_pattern::daemon;
@@ -91,7 +91,6 @@ type Stamp = Vec<(String, Option<SystemTime>)>;
 #[derive(Clone, Copy, PartialEq)]
 enum Kind2 {
     Widget,
-    Stage,
     Overlay,
 }
 
@@ -103,7 +102,6 @@ struct Drag {
 }
 
 struct Arranging {
-    stage: Id,
     overlay: Id,
     frames: Vec<Frame>,
     panel: bool,
@@ -181,7 +179,7 @@ impl Host {
     }
 
     fn layer(&self) -> Layer {
-        if self.arranging.is_some() { Layer::Overlay } else { Layer::Bottom }
+        Layer::Bottom
     }
 
     /// Reads the widgets folder: opens, updates and closes surfaces to match.
@@ -307,44 +305,32 @@ impl Host {
         }
     }
 
+    /// Arrange mode is one opaque full-screen surface (the software renderer cannot do see-through
+    /// surfaces): the grid, the live widgets drawn at their places, and a frame over each.
     fn enter_arrange(&mut self) -> Task<Msg> {
-        let stage = Id::unique();
         let overlay = Id::unique();
-        self.surfaces.insert(stage, (Kind2::Stage, String::new()));
         self.surfaces.insert(overlay, (Kind2::Overlay, String::new()));
         self.arranging =
-            Some(Arranging { stage, overlay, frames: Vec::new(), panel: false, catalog: Vec::new(), confirm: None });
+            Some(Arranging { overlay, frames: Vec::new(), panel: false, catalog: Vec::new(), confirm: None });
         self.rebuild_frames();
-        let full = |layer, kb, ns: &str| NewLayerShellSettings {
-            size: Some((0, 0)),
-            layer,
-            anchor: Anchor::all(),
-            exclusive_zone: Some(-1),
-            keyboard_interactivity: kb,
-            namespace: Some(ns.into()),
-            ..Default::default()
-        };
-        let lift: Vec<Task<Msg>> =
-            self.live.values().map(|l| Task::done(Msg::LayerChange { id: l.win, layer: Layer::Overlay })).collect();
-        // The backdrop first, the widgets above it, the frames above everything.
         Task::done(Msg::NewLayerShell {
-            settings: full(Layer::Top, KeyboardInteractivity::None, "tripppin-widgets-stage"),
-            id: stage,
-        })
-        .chain(Task::batch(lift))
-        .chain(Task::done(Msg::NewLayerShell {
-            settings: full(Layer::Overlay, KeyboardInteractivity::Exclusive, "tripppin-widgets-arrange"),
+            settings: NewLayerShellSettings {
+                size: Some((0, 0)),
+                layer: Layer::Overlay,
+                anchor: Anchor::all(),
+                exclusive_zone: Some(-1),
+                keyboard_interactivity: KeyboardInteractivity::Exclusive,
+                namespace: Some("tripppin-widgets-arrange".into()),
+                ..Default::default()
+            },
             id: overlay,
-        }))
+        })
     }
 
     fn leave_arrange(&mut self) -> Task<Msg> {
         let Some(a) = self.arranging.take() else { return Task::none() };
-        self.surfaces.remove(&a.stage);
         self.surfaces.remove(&a.overlay);
-        let down: Vec<Task<Msg>> =
-            self.live.values().map(|l| Task::done(Msg::LayerChange { id: l.win, layer: Layer::Bottom })).collect();
-        Task::batch([window::close(a.overlay), window::close(a.stage), Task::batch(down)])
+        window::close(a.overlay)
     }
 
     /// Saves a widget's place and size (any kind: the web host reads the same file).
@@ -687,11 +673,6 @@ fn view(h: &Host, id: Id) -> El<'_, Msg> {
     let p = h.p();
     match h.surfaces.get(&id) {
         Some((Kind2::Widget, wid)) => h.live.get(wid).map_or_else(|| Space::new().into(), |l| widget_view(h, l, p)),
-        Some((Kind2::Stage, _)) => container(Space::new())
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })
-            .into(),
         Some((Kind2::Overlay, _)) => overlay_view(h, p),
         None => Space::new().into(),
     }
@@ -699,16 +680,43 @@ fn view(h: &Host, id: Id) -> El<'_, Msg> {
 
 fn overlay_view<'a>(h: &'a Host, p: &'static Palette) -> El<'a, Msg> {
     let Some(a) = &h.arranging else { return Space::new().into() };
+    let ground = container(Space::new())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() });
+    // The live widgets at their (possibly being dragged) places, then the grid and frames over them.
+    let mut layers: Vec<El<'_, Ar>> =
+        vec![ground.into(), canvas(arrange::Grid { p }).width(Length::Fill).height(Length::Fill).into()];
+    for f in &a.frames {
+        let (x, y, w, hh) = f.cells.px();
+        let inner: El<'_, Msg> = match h.live.get(&f.id) {
+            Some(l) => card(l, p, false).into(),
+            None => container(kit::label(format!("{} (web)", f.title), p))
+                .padding(16)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(p.panel)),
+                    border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
+                    ..Default::default()
+                })
+                .into(),
+        };
+        let inner: El<'_, Ar> = inner.map(|_| Ar::Noop);
+        layers.push(pin(container(inner).width(w as f32).height(hh as f32)).x(x as f32).y(y as f32).into());
+    }
     let frames =
         canvas(arrange::Program { frames: &a.frames, bounds: h.bounds, p }).width(Length::Fill).height(Length::Fill);
-    let mut layers: Vec<El<'_, Ar>> = vec![frames.into(), arrange::banner(p)];
+    layers.push(frames.into());
+    layers.push(arrange::banner(p));
     if a.panel {
         layers.push(arrange::panel(&a.catalog, a.confirm.as_deref(), p));
     }
     El::from(stack(layers)).map(Msg::Ar)
 }
 
-fn widget_view<'a>(h: &'a Host, l: &'a Live, p: &'static Palette) -> El<'a, Msg> {
+/// The widget's card: title, content and the last source errors, in a hairline panel.
+fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Container<'a, Msg> {
     let wid = l.meta.id.clone();
     let content: El<'a, Msg> = match &l.body {
         Body::Bad(e) => text(format!("This widget cannot run: {e}")).font(UI).size(12.0).color(chart::BAD).into(),
@@ -732,15 +740,24 @@ fn widget_view<'a>(h: &'a Host, l: &'a Live, p: &'static Palette) -> El<'a, Msg>
                 .map(move |hit| Msg::Hit(w2.clone(), hit))
         }
     };
-    let mut body = column![kit::label(&l.meta.title, p), content].spacing(12);
+    let mut body = column![].spacing(12);
+    if title {
+        body = body.push(kit::label(&l.meta.title, p));
+    }
+    body = body.push(content);
     if let Some((name, e)) = l.errors.iter().next() {
         body = body.push(text(format!("{name}: {}", widgetspec::show(e))).font(UI).size(11.0).color(chart::BAD));
     }
-    let card = container(body).padding(16).width(Length::Fill).height(Length::Fill).style(move |_| container::Style {
+    container(body).padding(16).width(Length::Fill).height(Length::Fill).style(move |_| container::Style {
         background: Some(Background::Color(p.panel)),
         border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
         ..Default::default()
-    });
+    })
+}
+
+fn widget_view<'a>(h: &'a Host, l: &'a Live, p: &'static Palette) -> El<'a, Msg> {
+    let wid = l.meta.id.clone();
+    let card = card(l, p, true);
     let dragging = h.drag.as_ref().is_some_and(|d| d.id == l.meta.id);
     let mut layers: Vec<El<'a, Msg>> = vec![card.into()];
     if (l.hover || dragging) && h.arranging.is_none() {

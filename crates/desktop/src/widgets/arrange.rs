@@ -38,6 +38,36 @@ pub enum Ar {
     Noop,
 }
 
+/// The 40 px grid the widgets snap to, drawn under the widgets.
+pub struct Grid {
+    pub p: &'static Palette,
+}
+
+impl canvas::Program<Ar> for Grid {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, area: Rectangle, _: Cursor) -> Vec<canvas::Geometry> {
+        let mut f = Cv::new(renderer, area.size());
+        let p = self.p;
+        let c = CELL as f32;
+        for i in 0..=(area.width / c) as i32 {
+            let x = i as f32 * c;
+            f.stroke(
+                &Path::line(Point::new(x, 0.0), Point::new(x, area.height)),
+                Stroke::default().with_color(p.grid).with_width(1.0),
+            );
+        }
+        for j in 0..=(area.height / c) as i32 {
+            let y = j as f32 * c;
+            f.stroke(
+                &Path::line(Point::new(0.0, y), Point::new(area.width, y)),
+                Stroke::default().with_color(p.grid).with_width(1.0),
+            );
+        }
+        vec![f.into_geometry()]
+    }
+}
+
 pub struct Program<'a> {
     pub frames: &'a [Frame],
     pub bounds: Bounds,
@@ -109,7 +139,7 @@ impl canvas::Program<Ar> for Program<'_> {
             let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
             let held = st.held.is_some_and(|(j, ..)| j == i);
             let rect = Path::rectangle(Point::new(x, y), Size::new(w, h));
-            f.fill(&rect, iced::Color { a: if held { 0.16 } else { 0.08 }, ..p.signal });
+            f.fill(&rect, iced::Color { a: if held { 0.10 } else { 0.03 }, ..p.signal });
             f.stroke(&rect, Stroke::default().with_color(p.signal).with_width(2.0));
             // The name tag, the x and the corner grip.
             let tag = fr.title.to_uppercase();
