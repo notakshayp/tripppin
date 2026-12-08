@@ -49,6 +49,12 @@ pub(crate) fn cursor_pos(s: &str) -> Option<(f32, f32)> {
     wm::parse_cursor(s)
 }
 
+/// Focuses the first Hyprland window whose title matches `title_regex`.
+#[cfg(target_os = "linux")]
+pub fn focus_window(title_regex: &str) {
+    hypr::dispatch(&format!("focuswindow title:{title_regex}"));
+}
+
 #[cfg(target_os = "linux")]
 pub fn run() -> anyhow::Result<()> {
     ui::run()

@@ -289,39 +289,74 @@ pub fn visible(apps: &[App], query: &str) -> Vec<usize> {
 #[derive(Debug, PartialEq)]
 pub enum Item {
     Label(String),
+    Headers(Vec<(String, usize)>),
     Row(Vec<usize>),
 }
 
-/// The visible apps in sections: ours, then a letter at a time; one plain grid when searching.
+/// The visible apps in sections: ours, then letter groups packed onto shared rows when short;
+/// one plain grid when searching.
 pub fn sections(apps: &[App], shown: &[usize], searching: bool, cols: usize) -> Vec<Item> {
     let mut out = Vec::new();
-    let mut group: Vec<usize> = Vec::new();
-    let mut current: Option<String> = None;
-    let flush = |out: &mut Vec<Item>, group: &mut Vec<usize>| {
-        for c in group.chunks(cols) {
+    let cols = cols.max(1);
+    if searching {
+        let positions: Vec<usize> = (0..shown.len()).collect();
+        for c in positions.chunks(cols) {
             out.push(Item::Row(c.to_vec()));
         }
-        group.clear();
-    };
-    for (pos, &i) in shown.iter().enumerate() {
-        if !searching {
-            let key = if apps[i].ours {
-                OURS_LABEL.to_string()
-            } else {
-                match apps[i].name.chars().next().filter(|c| c.is_alphabetic()) {
-                    Some(c) => c.to_uppercase().to_string(),
-                    None => "#".into(),
-                }
-            };
-            if current.as_ref() != Some(&key) {
-                flush(&mut out, &mut group);
-                out.push(Item::Label(key.clone()));
-                current = Some(key);
-            }
-        }
-        group.push(pos);
+        return out;
     }
-    flush(&mut out, &mut group);
+
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (pos, &i) in shown.iter().enumerate() {
+        let key = if apps[i].ours {
+            OURS_LABEL.to_string()
+        } else {
+            match apps[i].name.chars().next().filter(|c| c.is_alphabetic()) {
+                Some(c) => c.to_uppercase().to_string(),
+                None => "#".into(),
+            }
+        };
+        if let Some((last_key, list)) = groups.last_mut()
+            && *last_key == key
+        {
+            list.push(pos);
+        } else {
+            groups.push((key, vec![pos]));
+        }
+    }
+
+    let mut hdrs: Vec<(String, usize)> = Vec::new();
+    let mut row_pos: Vec<usize> = Vec::new();
+    let flush_packed = |out: &mut Vec<Item>, hdrs: &mut Vec<(String, usize)>, row_pos: &mut Vec<usize>| {
+        if hdrs.is_empty() {
+            return;
+        }
+        if hdrs.len() == 1 {
+            out.push(Item::Label(hdrs[0].0.clone()));
+        } else {
+            out.push(Item::Headers(std::mem::take(hdrs)));
+        }
+        hdrs.clear();
+        out.push(Item::Row(std::mem::take(row_pos)));
+    };
+
+    for (key, list) in groups {
+        // TRIPPPIN or multi-row sections get their own full section header and wrapped rows.
+        if key == OURS_LABEL || list.len() > cols {
+            flush_packed(&mut out, &mut hdrs, &mut row_pos);
+            out.push(Item::Label(key));
+            for c in list.chunks(cols) {
+                out.push(Item::Row(c.to_vec()));
+            }
+            continue;
+        }
+        if !row_pos.is_empty() && row_pos.len() + list.len() > cols {
+            flush_packed(&mut out, &mut hdrs, &mut row_pos);
+        }
+        hdrs.push((key, list.len()));
+        row_pos.extend(list);
+    }
+    flush_packed(&mut out, &mut hdrs, &mut row_pos);
     out
 }
 
@@ -347,7 +382,7 @@ fn row_y(items: &[Item], pos: usize) -> f32 {
     let mut y = 0.0;
     for it in items {
         match it {
-            Item::Label(_) => y += LABEL_H,
+            Item::Label(_) | Item::Headers(_) => y += LABEL_H,
             Item::Row(r) => {
                 if r.contains(&pos) {
                     return y;
@@ -706,6 +741,19 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
                 grid = grid
                     .push(container(kit::mono(s, 11.0, fade(p.dim, t))).height(LABEL_H - GAP).align_y(Alignment::End));
             }
+            Item::Headers(segs) => {
+                let mut hdrs = row![].spacing(GAP);
+                for (s, span) in segs {
+                    let w = span as f32 * TILE_W + span.saturating_sub(1) as f32 * GAP;
+                    hdrs = hdrs.push(
+                        container(kit::mono(s, 11.0, fade(p.dim, t)))
+                            .width(w)
+                            .height(LABEL_H - GAP)
+                            .align_y(Alignment::End),
+                    );
+                }
+                grid = grid.push(hdrs);
+            }
             Item::Row(r) => {
                 let mut tiles = row![].spacing(GAP);
                 for pos in r {
@@ -890,6 +938,16 @@ mod tests {
         );
         // Searching shows one plain grid.
         assert_eq!(sections(&apps, &[2, 3, 4], true, 2), vec![Item::Row(vec![0, 1]), Item::Row(vec![2])]);
+        // Wider rows pack sparse letter groups side by side instead of stacking one letter per row.
+        assert_eq!(
+            sections(&apps, &all, false, 4),
+            vec![
+                Item::Label("TRIPPPIN".into()),
+                Item::Row(vec![0, 1]),
+                Item::Headers(vec![("C".into(), 1), ("F".into(), 2), ("Z".into(), 1)]),
+                Item::Row(vec![2, 3, 4, 5]),
+            ]
+        );
     }
 
     #[test]

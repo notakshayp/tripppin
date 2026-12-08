@@ -12,7 +12,9 @@ use crate::kit::{self, El};
 use crate::spring::Spring;
 use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI};
 use iced::futures::{SinkExt, StreamExt};
-use iced::widget::{Space, button, column, container, image, mouse_area, row, stack, svg, text};
+use iced::widget::{
+    Space, button, column, container, image, mouse_area, responsive, row, scrollable, stack, svg, text,
+};
 use iced::window::Id;
 use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, event, keyboard, window};
 use iced_layershell::build_pattern::daemon;
@@ -46,7 +48,6 @@ const FADER_CELLS: usize = 30;
 /// The fader bar's width: the panel less its border, padding, name, number and gaps.
 const FADER_W: f32 = PANEL_W - 2.0 - 32.0 - 54.0 - 36.0 - 20.0;
 const NOTE_H: f32 = 128.0;
-const LOG_SHOWN: usize = 3;
 const MENU_W: u32 = 200;
 const MENU_ROW: u32 = 36;
 const MENU_ITEMS: usize = 6;
@@ -384,22 +385,37 @@ fn look_mtime() -> Option<SystemTime> {
     std::fs::metadata(trip::paths::config_dir().join("appearance.json")).and_then(|m| m.modified()).ok()
 }
 
+fn resolve_spawn_cmd(cmd: &str, exe: Option<&std::path::Path>) -> String {
+    match (cmd.strip_prefix("tripppin-desktop"), exe) {
+        // Prefer the installed binary at current_exe when it exists; otherwise fall back to PATH.
+        (Some(rest), Some(exe)) => {
+            let trimmed = exe.display().to_string();
+            let path = trimmed.trim_end_matches(" (deleted)");
+            if std::path::Path::new(path).exists() { format!("{path}{rest}") } else { cmd.to_string() }
+        }
+        _ => cmd.to_string(),
+    }
+}
+
 /// Runs a shell command detached, with `tripppin-desktop` meaning this very program.
 fn spawn(cmd: &str) {
-    let cmd = match (cmd.strip_prefix("tripppin-desktop"), std::env::current_exe()) {
-        // After an update the running binary is a deleted file: use the new one at its path.
-        (Some(rest), Ok(exe)) => format!("{}{rest}", exe.display().to_string().trim_end_matches(" (deleted)")),
-        _ => cmd.to_string(),
-    };
+    let resolved = resolve_spawn_cmd(cmd, std::env::current_exe().ok().as_deref());
     std::thread::spawn(move || {
-        let child = std::process::Command::new("sh")
-            .args(["-c", &cmd])
+        match std::process::Command::new("sh")
+            .args(["-c", &resolved])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .spawn();
-        if let Ok(mut c) = child {
-            let _ = c.wait();
+            .spawn()
+        {
+            Ok(mut c) => {
+                if let Ok(status) = c.wait()
+                    && !status.success()
+                {
+                    diag::log("shell", "SPAWN", "exit", &format!("{resolved}: {status}"));
+                }
+            }
+            Err(e) => diag::log("shell", "SPAWN", "err", &format!("{resolved}: {e}")),
         }
     });
 }
@@ -772,7 +788,7 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
                 s.updates = n;
                 if n > 0 && n != s.notified {
                     s.notified = n;
-                    notify::append(&Note {
+                    notify::append_unique(&Note {
                         t: s.unix,
                         src: "SYSTEM · UPDATES".into(),
                         body: format!("{n} package{} can be updated.", if n == 1 { "" } else { "s" }),
@@ -1552,13 +1568,18 @@ fn panel_view<'a>(s: &'a Shell) -> El<'a, Msg> {
     let absorb = |w: El<'a, Msg>| -> El<'a, Msg> { mouse_area(w).on_press(Msg::Noop).on_right_press(Msg::Noop).into() };
     let Some(o) = &s.open else { return catcher.into() };
     let overlay: El<'_, Msg> = match o.kind {
-        PanelKind::QuickLog => container(absorb(column![quick(s), log(s)].align_x(Alignment::End).into()))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::End)
-            .align_y(Alignment::Start)
-            .padding(Padding { top: PANEL_TOP as f32, ..Padding::ZERO })
-            .into(),
+        PanelKind::QuickLog => responsive(move |size| {
+            let max_log_h =
+                (size.height - PANEL_TOP as f32 - s.quick_height() as f32 - SHADOW as f32 - 8.0).max(NOTE_H + 44.0);
+            container(absorb(column![quick(s), log(s, max_log_h)].align_x(Alignment::End).into()))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::End)
+                .align_y(Alignment::Start)
+                .padding(Padding { top: PANEL_TOP as f32, ..Padding::ZERO })
+                .into()
+        })
+        .into(),
         PanelKind::Menu => container(absorb(menu(s)))
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1956,7 +1977,7 @@ fn panel_frame<'a>(body: impl Into<El<'a, Msg>>, p: &'static Palette, shadow: bo
 fn quick(s: &Shell) -> El<'_, Msg> {
     let p = s.p();
     let st = &s.st;
-    let net = st.net.as_deref().map_or("OFF".to_string(), |n| n.to_uppercase().chars().take(9).collect());
+    let net = st.net.as_deref().map_or("OFF".to_string(), |n| kit::ellipsize(&n.to_uppercase(), 14));
     let keys: [(&str, String, bool, Option<Msg>); 8] = [
         (
             "WI-FI",
@@ -2095,7 +2116,7 @@ fn toggle_key<'a>(name: &str, state: &str, on: bool, msg: Option<Msg>, p: &'stat
         kit::led(led, 6.0),
         Space::new().height(Length::Fill),
         text(name.to_string()).font(LABEL_BOLD).size(10.5).color(fg),
-        text(state.to_string()).font(LABEL).size(10.5).color(Color { a: 0.65, ..fg }),
+        text(state.to_string()).font(LABEL).size(10.5).color(Color { a: 0.65, ..fg }).wrapping(text::Wrapping::None),
     ]
     .width(Length::Fill)
     .height(Length::Fill);
@@ -2116,7 +2137,7 @@ fn toggle_key<'a>(name: &str, state: &str, on: bool, msg: Option<Msg>, p: &'stat
         .into()
 }
 
-fn log(s: &Shell) -> El<'_, Msg> {
+fn log(s: &Shell, max_h: f32) -> El<'_, Msg> {
     let p = s.p();
     let n = s.notes.len();
     let head = container(
@@ -2134,43 +2155,46 @@ fn log(s: &Shell) -> El<'_, Msg> {
         col = col.push(
             container(kit::mono("NO NOTIFICATIONS", 10.5, p.dim)).padding(Padding::from([0.0, 14.0])).center_y(NOTE_H),
         );
-    }
-    for note in s.notes.iter().take(LOG_SHOWN) {
-        let tone = match note.tone.as_deref() {
-            Some("spark") => p.spark,
-            Some("signal") => p.signal,
-            _ => p.text,
-        };
-        let mut body =
-            column![kit::mono(&note.src, 10.5, tone), text(note.body.clone()).font(UI).size(14).color(p.text),]
-                .spacing(6);
-        if let Some(a) = &note.action {
-            let cmd = note.cmd.clone();
-            body = body.push(
-                button(kit::mono(a, 10.5, p.text))
-                    .padding(Padding::from([5.0, 10.0]))
-                    .style(move |_, st| button::Style {
-                        background: matches!(st, button::Status::Hovered).then_some(Background::Color(p.raised)),
-                        text_color: p.text,
-                        border: line(p.line_strong),
-                        ..Default::default()
-                    })
-                    .on_press_maybe(cmd.map(Msg::Run)),
+    } else {
+        let mut entries = column![];
+        for note in &s.notes {
+            let tone = match note.tone.as_deref() {
+                Some("spark") => p.spark,
+                Some("signal") => p.signal,
+                _ => p.text,
+            };
+            let mut body =
+                column![kit::mono(&note.src, 10.5, tone), text(note.body.clone()).font(UI).size(14).color(p.text),]
+                    .spacing(6);
+            if let Some(a) = &note.action {
+                let cmd = note.cmd.clone();
+                body = body.push(
+                    button(kit::mono(a, 10.5, p.text))
+                        .padding(Padding::from([5.0, 10.0]))
+                        .style(move |_, st| button::Style {
+                            background: matches!(st, button::Status::Hovered).then_some(Background::Color(p.raised)),
+                            text_color: p.text,
+                            border: line(p.line_strong),
+                            ..Default::default()
+                        })
+                        .on_press_maybe(cmd.map(Msg::Run)),
+                );
+            }
+            entries = entries.push(
+                container(row![
+                    container(kit::mono(notify::age(s.unix, note.t), 10.5, tone)).width(52).padding(Padding {
+                        left: 14.0,
+                        top: 12.0,
+                        ..Padding::ZERO
+                    }),
+                    container(body).width(Length::Fill).padding(Padding { right: 14.0, top: 12.0, ..Padding::ZERO })
+                ])
+                .height(NOTE_H)
+                .clip(true),
             );
+            entries = entries.push(kit::rule(p.line));
         }
-        col = col.push(
-            container(row![
-                container(kit::mono(notify::age(s.unix, note.t), 10.5, tone)).width(52).padding(Padding {
-                    left: 14.0,
-                    top: 12.0,
-                    ..Padding::ZERO
-                }),
-                container(body).width(Length::Fill).padding(Padding { right: 14.0, top: 12.0, ..Padding::ZERO })
-            ])
-            .height(NOTE_H)
-            .clip(true),
-        );
-        col = col.push(kit::rule(p.line));
+        col = col.push(container(scrollable(entries).height(Length::Shrink)).max_height((max_h - 42.0).max(NOTE_H)));
     }
     panel_frame(col, p, false)
 }
@@ -2204,4 +2228,20 @@ fn menu(s: &Shell) -> El<'_, Msg> {
     container(kit::floating(col, p).width(MENU_W as f32))
         .padding(Padding { right: SHADOW as f32, bottom: SHADOW as f32, ..Padding::ZERO })
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_spawn_uses_existing_exe_or_falls_back_to_path() {
+        let missing = std::path::Path::new("/nonexistent/tripppin-desktop (deleted)");
+        assert_eq!(resolve_spawn_cmd("tripppin-desktop settings", Some(missing)), "tripppin-desktop settings");
+        assert_eq!(resolve_spawn_cmd("doas -n /sbin/reboot", Some(missing)), "doas -n /sbin/reboot");
+        if let Ok(cur) = std::env::current_exe() {
+            let deleted = PathBuf::from(format!("{} (deleted)", cur.display()));
+            assert_eq!(resolve_spawn_cmd("tripppin-desktop apps", Some(&deleted)), format!("{} apps", cur.display()));
+        }
+    }
 }

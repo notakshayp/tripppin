@@ -1,0 +1,32 @@
+#!/bin/sh
+# Opens the installer on the live system, full screen. On a first boot, a virtual GPU can still
+# be settling when the desktop starts, and the installer fails to open; a start that fails
+# within a few seconds is tried again. Every reason is kept in $XDG_RUNTIME_DIR/installer.log.
+[ -e "$XDG_RUNTIME_DIR/tripppin-live" ] || exit 0
+log="$XDG_RUNTIME_DIR/installer.log"
+cmd=${TRIPPPIN_INSTALLER:-tripppin-desktop installer}
+
+# Hyprland's window rule doesn't always take; set full screen once the window exists.
+fullscreen() {
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        sleep 1
+        hyprctl clients 2>/dev/null | grep -q 'title: Install Tripppin' || continue
+        hyprctl dispatch focuswindow 'title:^(Install Tripppin)$' >/dev/null
+        hyprctl dispatch fullscreenstate 2 2 >/dev/null
+        return
+    done
+}
+
+tries=0
+while [ "$tries" -lt 8 ]; do
+    start=$(date +%s)
+    fullscreen &
+    $cmd >>"$log" 2>&1 && exit 0
+    code=$?
+    ran=$(( $(date +%s) - start ))
+    echo "installer exited with $code after ${ran}s" >>"$log"
+    # It ran for a while, so it opened: the person closed it or it stopped later. Don't loop.
+    [ "$ran" -gt 20 ] && exit "$code"
+    tries=$((tries + 1))
+    sleep 2
+done

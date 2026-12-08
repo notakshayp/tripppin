@@ -523,6 +523,11 @@ pub enum Msg {
     Next,
     Draft(String),
     Send,
+    Retry,
+    Launch {
+        widget: bool,
+        prompt: Option<String>,
+    },
     Stop,
     Decide(Decision),
     Toggle(usize),
@@ -634,7 +639,66 @@ pub struct Ask {
     remembered: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct LaunchReq {
+    widget: bool,
+    prompt: Option<String>,
+}
+
+fn ask_sock_path() -> std::path::PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("tripppin-ask.sock")
+}
+
+/// Hands off a launch request to an already-running Ask window, if one is listening.
+fn signal_existing(prompt: Option<&str>, widget: bool) -> bool {
+    let path = ask_sock_path();
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&path) else {
+        return false;
+    };
+    let req = LaunchReq { widget, prompt: prompt.map(str::to_string) };
+    let Ok(mut line) = serde_json::to_string(&req) else {
+        return false;
+    };
+    line.push('\n');
+    use std::io::Write;
+    stream.write_all(line.as_bytes()).is_ok() && stream.flush().is_ok()
+}
+
+/// Listens on `$XDG_RUNTIME_DIR/tripppin-ask.sock` so repeated `tripppin-desktop ask` calls
+/// focus this window and open a tab instead of spawning another process.
+fn listen_launch() {
+    let path = ask_sock_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::remove_file(&path);
+    let Ok(listener) = std::os::unix::net::UnixListener::bind(&path) else { return };
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        for stream in listener.incoming().flatten() {
+            let mut line = String::new();
+            if BufReader::new(stream).read_line(&mut line).is_ok()
+                && let Ok(req) = serde_json::from_str::<LaunchReq>(&line)
+            {
+                let _ = bus().tx.unbounded_send(Msg::Launch { widget: req.widget, prompt: req.prompt });
+            }
+        }
+    });
+}
+
 pub fn run(prompt: Option<String>, widget: bool) -> anyhow::Result<()> {
+    let singleton = std::env::var_os("TRIPPPIN_ASK_DEMO").is_none() && crate::shot::target().is_none();
+    if singleton && signal_existing(prompt.as_deref(), widget) {
+        #[cfg(target_os = "linux")]
+        crate::shell::focus_window("^(Ask)$");
+        return Ok(());
+    }
+    if singleton {
+        listen_launch();
+    }
     let prompt = std::cell::RefCell::new(prompt);
     iced::application(
         move || {
@@ -862,6 +926,46 @@ impl Ask {
         }
     }
 
+    fn apply_launch(&mut self, widget: bool, prompt: Option<String>) -> Task<Msg> {
+        if widget || prompt.is_some() {
+            self.new_tab();
+            if widget {
+                self.widget_tab();
+            }
+        }
+        if let Some(text) = prompt {
+            self.tabs[self.active].draft = text;
+            return self.send();
+        }
+        Task::none()
+    }
+
+    fn retry_draft(&self) -> Option<String> {
+        let t = &self.tabs[self.active];
+        if t.running {
+            return None;
+        }
+        if t.session.as_ref().is_some_and(|s| !s.history.is_empty()) {
+            return Some("continue".to_string());
+        }
+        t.items.iter().rev().find_map(|it| match &it.kind {
+            Kind::You(s) if !s.trim().is_empty() => Some(s.clone()),
+            _ => None,
+        })
+    }
+
+    fn retry(&mut self) -> Task<Msg> {
+        let Some(draft) = self.retry_draft() else {
+            return Task::none();
+        };
+        let t = &mut self.tabs[self.active];
+        while matches!(t.items.last().map(|it| &it.kind), Some(Kind::Error(_))) {
+            t.items.pop();
+        }
+        t.draft = draft;
+        self.send()
+    }
+
     /// Fills the window with the mock's chats, for screenshots (`TRIPPPIN_ASK_DEMO=1`).
     fn demo(&mut self) {
         let mut chats: Vec<Tab> = ["Apps setup", "Python project", "Fix Wi-Fi", "Plan my week"]
@@ -947,6 +1051,15 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
         }
         Msg::Draft(s) => a.tabs[a.active].draft = s,
         Msg::Send => return a.send(),
+        Msg::Retry => return a.retry(),
+        Msg::Launch { widget, prompt } => {
+            let task = a.apply_launch(widget, prompt);
+            return Task::batch([
+                task,
+                window::oldest().and_then(window::gain_focus),
+                iced::widget::operation::focus(COMPOSER),
+            ]);
+        }
         Msg::Stop => {
             let t = &mut a.tabs[a.active];
             if t.running {
@@ -1248,7 +1361,9 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
             Padding { top: 24.0, right: 32.0, bottom: 16.0, left: 32.0 }
         };
         let show_side = a.show_side(narrow, t);
-        let main = column![conversation(t, p), notice_and_composer(a, p)].spacing(16).padding(pad).width(Length::Fill);
+        let main_w = if show_side && !narrow { size.width - 300.0 } else { size.width };
+        let main =
+            column![conversation(t, p), notice_and_composer(a, main_w, p)].spacing(16).padding(pad).width(Length::Fill);
         let inner: El<'_, Msg> = if narrow {
             if show_side { sidebar(t, Length::Fill, p) } else { main.into() }
         } else if show_side {
@@ -1256,7 +1371,8 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
         } else {
             main.into()
         };
-        column![tab_bar(a, narrow, p), kit::rule(p.line_strong), container(inner).height(Length::Fill)].into()
+        column![tab_bar(a, narrow, size.width, p), kit::rule(p.line_strong), container(inner).height(Length::Fill)]
+            .into()
     });
     let base = container(column![kit::title_strip(1, "Ask", a.win_focus, Msg::Win, p), body])
         .width(Length::Fill)
@@ -1484,7 +1600,7 @@ fn history<'a>(a: &'a Ask, h: &'a Hist, p: &'static Palette) -> El<'a, Msg> {
     container(kit::floating(c.padding(14), p)).max_width(560).into()
 }
 
-fn tab_bar<'a>(a: &'a Ask, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
+fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> El<'a, Msg> {
     let mut r = row![].height(40).align_y(Alignment::Center);
     for (i, t) in a.tabs.iter().enumerate() {
         let on = i == a.active;
@@ -1524,9 +1640,10 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
         });
         r = r.push(cell).push(kit::vrule(p.line_strong));
     }
-    let plus = button(container(kit::icon(kit::Icon::Plus, 13.0, p.text)).center(Length::Fill))
+    let plus = button(container(kit::icon(kit::Icon::Plus, 14.0, p.text)).center(Length::Fill))
         .width(40)
-        .height(Length::Fill)
+        .height(40)
+        .padding(0)
         .style(move |_, s| button::Style {
             background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
             text_color: p.text,
@@ -1575,7 +1692,7 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
     })
     .on_press(Msg::Side(!shown));
     let side_btn = kit::tip(side, if shown { "Hide plan pane" } else { "Show plan & memory" }, p);
-    let end: El<'a, Msg> = if narrow {
+    let end: El<'a, Msg> = if narrow || total_w < 1120.0 {
         side_btn
     } else {
         row![
@@ -1644,7 +1761,20 @@ fn conversation<'a>(t: &'a Tab, p: &'static Palette) -> El<'a, Msg> {
                 col = col.push(who("", p.spark, kit::mono(s, crate::theme::T_LABEL, fade(p.muted, v)), shift, v));
             }
             Kind::Error(s) => {
-                col = col.push(who("", p.spark, kit::mono(s, crate::theme::T_LABEL, fade(p.signal, v)), shift, v));
+                let is_latest = i + 1 == t.items.len() && !t.running;
+                let msg = container(kit::mono(s, crate::theme::T_LABEL, fade(p.signal, v))).width(Length::Fill);
+                let body: El<'a, Msg> = if is_latest {
+                    container(
+                        row![msg, kit::key("Retry", Key::Signal, Some(Msg::Retry), p)]
+                            .spacing(12)
+                            .align_y(Alignment::Center),
+                    )
+                    .max_width(806)
+                    .into()
+                } else {
+                    msg.max_width(806).into()
+                };
+                col = col.push(who("", p.spark, body, shift, v));
             }
             Kind::Tool(_) => {
                 // A run of steps is one bordered table.
@@ -1960,8 +2090,27 @@ fn ok_box<'a>(req: &'a Confirm, p: &'static Palette) -> El<'a, Msg> {
     row![Space::new().width(if kit::compact() { 0 } else { 54 }), boxed].into()
 }
 
-fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ComposerMetrics {
+    short_hint: bool,
+    model_chars: usize,
+    model_pad: u16,
+    btn_w: f32,
+}
+
+fn composer_metrics(main_w: f32) -> ComposerMetrics {
+    if main_w < 780.0 {
+        ComposerMetrics { short_hint: true, model_chars: 14, model_pad: 10, btn_w: 44.0 }
+    } else if main_w < 1000.0 {
+        ComposerMetrics { short_hint: true, model_chars: 20, model_pad: 12, btn_w: 48.0 }
+    } else {
+        ComposerMetrics { short_hint: false, model_chars: 28, model_pad: 14, btn_w: 52.0 }
+    }
+}
+
+fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'a, Msg> {
     let t = &a.tabs[a.active];
+    let cm = composer_metrics(main_w);
     let mut col = column![].spacing(12);
     if !a.has_model {
         let words = text("Download one or connect a cloud to start asking.")
@@ -1987,15 +2136,20 @@ fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
     }
     let hover = move |s: button::Status| matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised));
     let prompt = container(kit::mono(">", crate::theme::T_LABEL, p.spark))
-        .padding(Padding::from([0, 14]))
+        .padding(Padding::from([0, cm.model_pad]))
         .center_y(Length::Fill);
-    let hint = if t.items.is_empty() { "Ask anything, or / for commands" } else { "Reply, or / for commands" };
+    let hint = match (t.items.is_empty(), cm.short_hint) {
+        (true, true) => "Ask anything…",
+        (false, true) => "Reply…",
+        (true, false) => "Ask anything, or / for commands",
+        (false, false) => "Reply, or / for commands",
+    };
     let input = text_input(hint, &t.draft)
         .id(COMPOSER)
         .on_input(Msg::Draft)
         .on_submit(Msg::Send)
         .size(15)
-        .padding(Padding::from([0, 14]))
+        .padding(Padding::from([0, cm.model_pad]))
         .width(Length::Fill)
         .style(move |_, _| text_input::Style {
             background: Background::Color(Color::TRANSPARENT),
@@ -2013,16 +2167,16 @@ fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
     let model_face: El<'a, Msg> = if kit::compact() {
         kit::icon(kit::Icon::Spark, 15.0, p.muted)
     } else {
-        kit::mono(kit::ellipsize(&label, 28), crate::theme::T_LABEL, p.muted)
+        kit::mono(kit::ellipsize(&label, cm.model_chars), crate::theme::T_LABEL, p.muted)
     };
     let model = button(container(model_face).center_y(Length::Fill))
-        .padding(Padding::from([0, if kit::compact() { 10 } else { 14 }]))
+        .padding(Padding::from([0, cm.model_pad]))
         .height(Length::Fill)
         .style(move |_, s| button::Style { background: hover(s), ..Default::default() })
         .on_press(Msg::PickOpen);
     let model = kit::tip(model, format!("Model: {label} · {}. Click to switch", trip::model::tier_label()), p);
     let mic = button(container(kit::icon(kit::Icon::Mic, 16.0, p.text)).center(Length::Fill))
-        .width(52)
+        .width(cm.btn_w)
         .height(Length::Fill)
         .padding(0)
         .style(move |_, s| button::Style { background: hover(s), ..Default::default() })
@@ -2031,8 +2185,9 @@ fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
     let (glyph, msg, word) =
         if t.running { (kit::Icon::Stop, Msg::Stop, "Stop") } else { (kit::Icon::Send, Msg::Send, "Send") };
     let send = button(container(kit::icon(glyph, 18.0, p.on_signal)).center(Length::Fill))
-        .width(52)
+        .width(cm.btn_w)
         .height(Length::Fill)
+        .padding(0)
         .style(move |_, s| button::Style {
             background: Some(Background::Color(if matches!(s, button::Status::Hovered) { p.text } else { p.signal })),
             text_color: p.on_signal,
@@ -2061,10 +2216,11 @@ fn notice_and_composer<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
     });
     if t.widget {
         col = col.push(
-            text("DESCRIBE A WIDGET · e.g. 'CPU graph with a refresh button', 'bitcoin price in USD', 'pomodoro timer', 'battery and Wi-Fi'")
+            text("DESCRIBE A WIDGET · e.g. 'CPU graph with refresh', 'bitcoin price', 'pomodoro timer', 'battery and Wi-Fi'")
                 .font(LABEL)
                 .size(crate::theme::T_LABEL)
-                .color(p.muted),
+                .color(p.muted)
+                .wrapping(text::Wrapping::Word),
         );
     }
     col.push(composer).into()
@@ -2251,5 +2407,53 @@ mod tests {
         }
         it.sync();
         assert!(it.md.len() >= 3);
+    }
+
+    #[test]
+    fn launch_routing_and_retry_behave_cleanly() {
+        let mut a = Ask {
+            pop: None,
+            mode: Mode::Dark,
+            tabs: vec![Tab::new(1)],
+            active: 0,
+            next_id: 1,
+            model: (String::new(), true),
+            has_model: true,
+            focused: Arc::new(AtomicBool::new(true)),
+            win_focus: true,
+            side_open: None,
+            hist: None,
+            remember: false,
+            remembered: String::new(),
+        };
+        let req = LaunchReq { widget: true, prompt: Some("clock".into()) };
+        let round: LaunchReq = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert_eq!(round, req);
+
+        // Plain focus launch doesn't spawn extra tabs.
+        let _ = a.apply_launch(false, None);
+        assert_eq!(a.tabs.len(), 1);
+        // Widget launch opens a new widget tab.
+        let _ = a.apply_launch(true, None);
+        assert_eq!((a.tabs.len(), a.active, a.tabs[1].widget), (2, 1, true));
+
+        // Retry draft resends prompt before session exists, else continues interrupted session.
+        a.tabs[1].items.push(Item::new(Kind::You("fix wifi".into())));
+        a.tabs[1].items.push(Item::new(Kind::Error("http 429".into())));
+        assert_eq!(a.retry_draft().as_deref(), Some("fix wifi"));
+        let mut s = Session::new("gui");
+        s.ask("fix wifi");
+        a.tabs[1].session = Some(s);
+        assert_eq!(a.retry_draft().as_deref(), Some("continue"));
+    }
+
+    #[test]
+    fn composer_metrics_adapt_for_narrow_widths() {
+        assert!(!composer_metrics(1200.0).short_hint);
+        assert_eq!(
+            composer_metrics(952.0),
+            ComposerMetrics { short_hint: true, model_chars: 20, model_pad: 12, btn_w: 48.0 }
+        );
+        assert_eq!(composer_metrics(650.0).model_chars, 14);
     }
 }
