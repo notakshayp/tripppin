@@ -75,7 +75,8 @@ with the built-in tripppin.css classes: .card (padded panel), .label (small uppe
 .muted, .row (flex row), .col, .grow, .btn (button, .btn.signal for the accent), .bar (progress: <div class=bar><i style=width:60%>), \
 .cells, .spark. Colours are CSS variables: var(--text) var(--muted) var(--signal) var(--spark) var(--line) var(--panel). \
 Never set a page background: it is transparent. JavaScript API: `await tripppin.run(name)` runs a command declared in \
-permissions.commands and returns its stdout text; `tripppin.on(name, f)` gets the output of commands with every_secs, \
+permissions.commands and returns its stdout text; `tripppin.on(name, f)` gets the output of read-only commands that have every_secs \
+(NEVER set every_secs on button-click actions like play-pause, next, previous, or toggles—omit every_secs so they only run on click), \
 and `tripppin.on('tick', f)` fires every few seconds; `await tripppin.fetch(url)` returns the response text (tripppin.json(url) the parsed JSON), only for hosts \
 in permissions.net; `tripppin.open(appOrUrl)`; `tripppin.notify(text)`. Commands are ONE busybox shell line that prints a \
 little text and exits (no sudo, apk, loops); test them with exec first. No eval, no iframes, no remote scripts \

@@ -1763,7 +1763,7 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     ]
     .height(Length::Fixed(BAR_H as f32 - 1.0))
     .align_y(Alignment::Center);
-    column![content, kit::rule(p.line)].into()
+    container(column![content, kit::rule(p.line)]).width(Length::Fill).style(move |_| fill(p.inset)).into()
 }
 
 fn dock_view(s: &Shell) -> El<'_, Msg> {

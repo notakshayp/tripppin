@@ -47,7 +47,8 @@ classes .card, .label (small uppercase mono caption), .big and .huge (mono numbe
 .list with .item rows. Colours are CSS variables (--text --muted --signal --spark --line --panel --ok --warn --bad) and \
 follow light and dark themes, so never hard-code colours or a page background. Keep it simple and sharp: no rounded \
 corners, no shadows, no emoji. JavaScript talks to the system only through window.tripppin: run(name) returns the stdout \
-of a command declared in permissions.commands; on(name, f) receives the output of commands that have every_secs and, with \
+of a command declared in permissions.commands; on(name, f) receives the output of read-only commands that have every_secs (NEVER set every_secs \
+on button actions such as play-pause, next, previous, or toggles — omit every_secs for click actions so they only run via run(name)) and, with \
 name 'tick', fires every refresh; fetch(url) and json(url) work only for hosts listed in permissions.net; open(appOrUrl); \
 notify(text). permissions = {net: [bare host names], commands: [{name, cmd, every_secs}]}; cmd is ONE busybox shell line \
 that prints a little text and exits (no installs, sudo or loops). No eval, no iframes, no remote scripts: draw charts with \
