@@ -7,7 +7,7 @@ use crate::theme::{LABEL, LABEL_BOLD, Palette, T_BODY, T_SMALL, UI, UI_BOLD};
 use iced::widget::{Space, canvas, column, container, row, text, text_input};
 use iced::{Alignment, Background, Color, Length};
 use serde_json::Value;
-use trip::widgetspec::{Action, Align, Body, Node, Scope, Size, Tmpl, Tone, nums, num, show};
+use trip::widgetspec::{Action, Align, Body, Node, Scope, Size, Tmpl, Tone, num, nums, show};
 
 /// An action with its bindings resolved (what the host runs).
 #[derive(Clone, Debug, PartialEq)]
@@ -108,7 +108,10 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
             let c = tone_color(tone_of(tone, sc), p);
             container(text(t.text(sc).to_uppercase()).font(LABEL_BOLD).size(11.0).color(c))
                 .padding([2, 8])
-                .style(move |_| container::Style { border: iced::Border { color: c, width: 1.0, radius: 0.0.into() }, ..Default::default() })
+                .style(move |_| container::Style {
+                    border: iced::Border { color: c, width: 1.0, radius: 0.0.into() },
+                    ..Default::default()
+                })
                 .into()
         }
         Body::Bar { label, value, max, warn, bad } => {
@@ -125,7 +128,11 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
             match label {
                 None => bar,
                 Some(l) => column![
-                    row![kit::label(l.text(sc), p), Space::new().width(Length::Fill), kit::mono(format!("{:.0}%", frac * 100.0), 12.0, p.text)],
+                    row![
+                        kit::label(l.text(sc), p),
+                        Space::new().width(Length::Fill),
+                        kit::mono(format!("{:.0}%", frac * 100.0), 12.0, p.text)
+                    ],
                     bar
                 ]
                 .spacing(6)
@@ -185,14 +192,11 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
             }
             i.into()
         }
-        Body::Select { bind, options, on_change } => {
+        Body::Select { bind, options, .. } => {
             let cur = sc.state.get(bind).map(show).unwrap_or_default();
             let mut r = row![].spacing(0);
             for o in options {
-                let msg = match on_change {
-                    // Pick, then the action (the host runs both: set first).
-                    Some(_) | None => W::Set(bind.clone(), o.clone()),
-                };
+                let msg = W::Set(bind.clone(), o.clone());
                 r = r.push(kit::key(o, if *o == cur { Key::Solid } else { Key::Ghost }, Some(msg), p));
             }
             r.into()
@@ -219,9 +223,15 @@ fn spark<'a>(vals: &[f64], height: f32, p: &'static Palette) -> El<'a, W> {
     for v in vals.iter().take(60) {
         let h = (((v - lo) / (hi - lo)).clamp(0.02, 1.0) * 1000.0) as u16;
         r = r.push(
-            column![Space::new().height(Length::FillPortion(1000 - h.min(999))), container(Space::new()).height(Length::FillPortion(h)).width(Length::Fill).style(move |_| fill(p.signal))]
-                .width(Length::Fill)
-                .height(Length::Fill),
+            column![
+                Space::new().height(Length::FillPortion(1000 - h.min(999))),
+                container(Space::new())
+                    .height(Length::FillPortion(h))
+                    .width(Length::Fill)
+                    .style(move |_| fill(p.signal))
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill),
         );
     }
     r.width(Length::Fill).into()

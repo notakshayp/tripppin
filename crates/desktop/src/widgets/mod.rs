@@ -1,0 +1,43 @@
+//! `tripppin-desktop widgets`: the native widget host (declarative and script widgets drawn with
+//! iced, one layer-shell surface each), in a process of its own so a crash there never takes the
+//! shell down. The old web widgets run in `tripppin-widgets`, which this host starts only while one
+//! exists (`legacy`).
+
+// The host is Linux-only; the parts it draws with still build (and test) elsewhere.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+mod arrange;
+mod chart;
+#[cfg(target_os = "linux")]
+mod host;
+#[cfg(target_os = "linux")]
+mod legacy;
+mod render;
+mod sched;
+
+/// Runs the host; with `arrange`, asks the running one to toggle arrange mode instead.
+pub fn run(arrange: bool) -> anyhow::Result<()> {
+    if arrange {
+        return signal("arrange");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        host::run()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the widget host runs on Linux (Wayland)");
+        std::process::exit(1);
+    }
+}
+
+/// Sends a line to the running host, trying for a moment (it may be starting).
+fn signal(line: &str) -> anyhow::Result<()> {
+    for _ in 0..4 {
+        if crate::shell::signal_widgets(line) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+    anyhow::bail!("the widget host is not running (it starts with the desktop session)")
+}

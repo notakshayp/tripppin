@@ -1,48 +1,81 @@
-//! 07 Widgets: the widgets on the desk, arranging them, and removing them.
+//! 07 Widgets: the widgets on the desk, arranging them, hiding them, and adding hidden or
+//! built-in ones back (the only place a widget is deleted for good, after a confirm).
 
 use super::ui::{self, work};
 use crate::kit::{self, El, Key};
 use crate::theme::Palette;
 use iced::{Length, Task};
+use trip::builtins::{self, Entry};
 use trip::webwidget::{self as widgets, WebWidget as Widget};
 
 #[derive(Default)]
 pub struct State {
     list: Vec<Widget>,
+    catalog: Vec<Entry>,
     loaded: bool,
     msg: String,
+    confirm: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Msg {
-    Loaded(Vec<Widget>),
-    Remove(String),
-    Removed(String),
+    Loaded(Vec<Widget>, Vec<Entry>),
+    Hide(String),
+    Add(String),
+    AskDelete(String),
+    CancelDelete,
+    Delete(String),
+    Done(String),
     Arrange,
     Arranged(String),
     New,
 }
 
 pub fn open() -> Task<Msg> {
-    work(widgets::list).map(Msg::Loaded)
+    work(|| (widgets::visible(), builtins::catalog())).map(|(l, c)| Msg::Loaded(l, c))
 }
 
 pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
     match m {
-        Msg::Loaded(l) => {
+        Msg::Loaded(l, c) => {
             s.list = l;
+            s.catalog = c;
             s.loaded = true;
             Task::none()
         }
-        Msg::Remove(name) => {
-            work(
-                move || {
-                    if widgets::remove(&name) { format!("removed {name}") } else { format!("couldn't remove {name}") }
-                },
-            )
-            .map(Msg::Removed)
+        Msg::Hide(name) => work(move || {
+            if widgets::remove(&name) {
+                format!("hid {name}; it is kept, add it back below")
+            } else {
+                format!("couldn't hide {name}")
+            }
+        })
+        .map(Msg::Done),
+        Msg::Add(id) => {
+            s.confirm = None;
+            work(move || {
+                if builtins::add(&id, widgets::desktop_bounds()) {
+                    format!("added {id} to the desktop")
+                } else {
+                    format!("couldn't add {id}")
+                }
+            })
+            .map(Msg::Done)
         }
-        Msg::Removed(t) => {
+        Msg::AskDelete(id) => {
+            s.confirm = Some(id);
+            Task::none()
+        }
+        Msg::CancelDelete => {
+            s.confirm = None;
+            Task::none()
+        }
+        Msg::Delete(id) => {
+            s.confirm = None;
+            work(move || if widgets::delete(&id) { format!("deleted {id}") } else { format!("couldn't delete {id}") })
+                .map(Msg::Done)
+        }
+        Msg::Done(t) => {
             s.msg = t;
             open()
         }
@@ -69,7 +102,7 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
 
 pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let list: El<'_, Msg> = if s.list.is_empty() {
-        ui::muted(if s.loaded { "no widgets yet · ask the ai to add one" } else { "reading..." }, p)
+        ui::muted(if s.loaded { "no widgets on the desk · add one below or ask the ai" } else { "reading..." }, p)
     } else {
         ui::table(
             s.list
@@ -82,10 +115,37 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
                     );
                     ui::line(vec![
                         ui::cell(ui::name(&w.title, &cmd, p), Length::Fill),
-                        ui::cell(ui::muted(format!("web · {}×{}", w.w, w.h), p), 130),
+                        ui::cell(ui::muted(format!("{} · {}×{}", w.kind.name(), w.w, w.h), p), 150),
                         ui::cell(ui::muted(w.id.clone(), p), 100),
-                        kit::key("Remove", Key::Ghost, Some(Msg::Remove(w.id.clone())), p),
+                        kit::key("Hide", Key::Ghost, Some(Msg::Hide(w.id.clone())), p),
                     ])
+                })
+                .collect(),
+            p,
+        )
+    };
+    let addable: El<'_, Msg> = if s.catalog.is_empty() {
+        ui::muted("nothing hidden · every built-in widget is on the desk", p)
+    } else {
+        ui::table(
+            s.catalog
+                .iter()
+                .map(|e| {
+                    let how = if e.hidden { "hidden" } else { "built in" };
+                    let mut cells = vec![
+                        ui::cell(ui::name(&e.title, how, p), Length::Fill),
+                        ui::cell(ui::muted(format!("{} · {}×{}", e.kind, e.w, e.h), p), 150),
+                        kit::key("Add", Key::Signal, Some(Msg::Add(e.id.clone())), p),
+                    ];
+                    if e.hidden {
+                        if s.confirm.as_deref() == Some(e.id.as_str()) {
+                            cells.push(kit::key("Delete for good?", Key::Solid, Some(Msg::Delete(e.id.clone())), p));
+                            cells.push(kit::key("No", Key::Ghost, Some(Msg::CancelDelete), p));
+                        } else {
+                            cells.push(kit::key("Trash", Key::Ghost, Some(Msg::AskDelete(e.id.clone())), p));
+                        }
+                    }
+                    ui::line(cells)
                 })
                 .collect(),
             p,
@@ -101,7 +161,11 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     .into();
     ui::page(
         &s.msg,
-        vec![ui::spec("Arrange", arrange, p), ui::spec(&format!("On the desk · {}", s.list.len()), list, p)],
+        vec![
+            ui::spec("Arrange", arrange, p),
+            ui::spec(&format!("On the desk · {}", s.list.len()), list, p),
+            ui::spec(&format!("Add a widget · {}", s.catalog.len()), addable, p),
+        ],
         p,
     )
 }

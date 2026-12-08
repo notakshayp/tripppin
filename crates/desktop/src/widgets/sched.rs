@@ -6,17 +6,28 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-use trip::widgetsrc;
 use trip::widgetspec::Source;
+use trip::widgetsrc;
 
 /// What the host hears from the background: source data and script answers.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Ev {
-    Data { wid: String, name: String, res: Result<Value, String> },
-    /// A script's `render`, for the render numbered `gen`.
-    Render { wid: String, gen: u64, res: Result<Value, String> },
+    Data {
+        wid: String,
+        name: String,
+        res: Result<Value, String>,
+    },
+    /// A script's `render`, for the render numbered `seq`.
+    Render {
+        wid: String,
+        seq: u64,
+        res: Result<Value, String>,
+    },
     /// A script's `update`: the new state.
-    Update { wid: String, res: Result<Value, String> },
+    Update {
+        wid: String,
+        res: Result<Value, String>,
+    },
 }
 
 pub type Tx = iced::futures::channel::mpsc::UnboundedSender<Ev>;
@@ -25,7 +36,7 @@ enum Cmd {
     Set { wid: String, sources: Vec<Source>, net: Vec<String> },
     Drop(String),
     Refresh { wid: String, name: Option<String> },
-    Done { key: (String, String), gen: u64, res: Result<Value, String> },
+    Done { key: (String, String), seq: u64, res: Result<Value, String> },
 }
 
 struct Entry {
@@ -35,7 +46,7 @@ struct Entry {
     running: bool,
     /// A refresh was asked for while it was reading.
     again: bool,
-    gen: u64,
+    seq: u64,
 }
 
 pub struct Sched {
@@ -78,7 +89,7 @@ impl Sched {
 
 fn run(rx: mpsc::Receiver<Cmd>, me: mpsc::Sender<Cmd>, out: Tx) {
     let mut entries: HashMap<(String, String), Entry> = HashMap::new();
-    let mut gen = 0u64;
+    let mut seq = 0u64;
     loop {
         let due = entries.values().filter(|e| !e.running).filter_map(|e| e.next).min();
         let msg = match due {
@@ -101,8 +112,11 @@ fn run(rx: mpsc::Receiver<Cmd>, me: mpsc::Sender<Cmd>, out: Tx) {
                     match entries.get_mut(&key) {
                         Some(e) if e.src == s && e.net == net => {}
                         _ => {
-                            gen += 1;
-                            entries.insert(key, Entry { src: s, net: net.clone(), next: Some(now), running: false, again: false, gen });
+                            seq += 1;
+                            entries.insert(
+                                key,
+                                Entry { src: s, net: net.clone(), next: Some(now), running: false, again: false, seq },
+                            );
                         }
                     }
                 }
@@ -119,9 +133,9 @@ fn run(rx: mpsc::Receiver<Cmd>, me: mpsc::Sender<Cmd>, out: Tx) {
                     }
                 }
             }
-            Some(Cmd::Done { key, gen, res }) => {
+            Some(Cmd::Done { key, seq, res }) => {
                 if let Some(e) = entries.get_mut(&key)
-                    && e.gen == gen
+                    && e.seq == seq
                 {
                     e.running = false;
                     e.next = if e.again { Some(now) } else { e.src.every_secs.map(|s| now + Duration::from_secs(s)) };
@@ -139,10 +153,10 @@ fn run(rx: mpsc::Receiver<Cmd>, me: mpsc::Sender<Cmd>, out: Tx) {
             }
             e.running = true;
             e.next = None;
-            let (key, src, net, gen, me) = (key.clone(), e.src.clone(), e.net.clone(), e.gen, me.clone());
+            let (key, src, net, seq, me) = (key.clone(), e.src.clone(), e.net.clone(), e.seq, me.clone());
             std::thread::spawn(move || {
                 let res = widgetsrc::read(&src, &net);
-                let _ = me.send(Cmd::Done { key, gen, res });
+                let _ = me.send(Cmd::Done { key, seq, res });
             });
         }
     }

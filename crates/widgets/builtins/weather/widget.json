@@ -1,7 +1,0 @@
-{
-  "title": "Weather",
-  "w": 8,
-  "h": 4,
-  "refresh_secs": 900,
-  "permissions": { "net": ["wttr.in"] }
-}

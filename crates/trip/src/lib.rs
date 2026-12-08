@@ -31,6 +31,7 @@ pub mod voice;
 pub mod web;
 pub mod webwidget;
 pub mod widgetdata;
+pub mod widgetgrid;
 pub mod widgetjs;
 pub mod widgets;
 pub mod widgetspec;

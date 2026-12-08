@@ -7,12 +7,12 @@
 mod desk;
 mod dictate;
 mod dock;
-mod hypr;
+pub(crate) mod hypr;
 mod launcher;
 mod layouts;
 mod notify;
 mod overlay;
-mod overview;
+pub(crate) mod overview;
 mod status;
 mod systheme;
 #[cfg(target_os = "linux")]
@@ -23,7 +23,7 @@ mod wmui;
 use trip::timex::{Local, WEEKDAYS};
 
 /// Starts or ends widget arranging via the widget host control socket.
-pub const ARRANGE_CMD: &str = "tripppin-widgets --arrange";
+pub const ARRANGE_CMD: &str = "tripppin-desktop widgets --arrange";
 
 /// Tells the running shell to show or hide the dock immediately.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -35,7 +35,18 @@ pub fn signal_dock(on: bool) {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn signal_look() {
     overview::signal("tripppin-shell", "look");
-    overview::signal("tripppin-widgets", "look");
+    signal_widgets("look");
+}
+
+/// Sends a line to the widget host (`arrange` or `look`); false when it is not running.
+pub fn signal_widgets(line: &str) -> bool {
+    overview::signal("tripppin-widgets", line)
+}
+
+/// The pointer position in a `j/cursorpos` answer.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn cursor_pos(s: &str) -> Option<(f32, f32)> {
+    wm::parse_cursor(s)
 }
 
 #[cfg(target_os = "linux")]

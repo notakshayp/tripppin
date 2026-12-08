@@ -82,7 +82,14 @@ impl<M> canvas::Program<M> for Line {
         None
     }
 
-    fn draw(&self, state: &Self::State, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<canvas::Geometry> {
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: Cursor,
+    ) -> Vec<canvas::Geometry> {
         let mut f = Frame::new(renderer, bounds.size());
         let p = self.p;
         let b = bounds.size();
@@ -152,7 +159,13 @@ impl Script<'_> {
 
     /// The topmost draw with a callback under the point (in script units), by its bounding box.
     fn under(&self, x: f32, y: f32, pick: impl Fn(&trip::widgetspec::Draw) -> Option<&String>) -> Option<String> {
-        self.canvas.draws.iter().rev().filter(|d| pick(d).is_some()).find(|d| inside(&d.shape, x, y)).and_then(|d| pick(d).cloned())
+        self.canvas
+            .draws
+            .iter()
+            .rev()
+            .filter(|d| pick(d).is_some())
+            .find(|d| inside(&d.shape, x, y))
+            .and_then(|d| pick(d).cloned())
     }
 }
 
@@ -160,13 +173,17 @@ fn inside(s: &Shape, x: f32, y: f32) -> bool {
     match s {
         Shape::Rect { x: rx, y: ry, w, h, .. } => x >= *rx && x <= rx + w && y >= *ry && y <= ry + h,
         Shape::Circle { x: cx, y: cy, r } => (x - cx).powi(2) + (y - cy).powi(2) <= r * r,
-        Shape::Line { x1, y1, x2, y2 } => x >= x1.min(*x2) - 4.0 && x <= x1.max(*x2) + 4.0 && y >= y1.min(*y2) - 4.0 && y <= y1.max(*y2) + 4.0,
+        Shape::Line { x1, y1, x2, y2 } => {
+            x >= x1.min(*x2) - 4.0 && x <= x1.max(*x2) + 4.0 && y >= y1.min(*y2) - 4.0 && y <= y1.max(*y2) + 4.0
+        }
         Shape::Path { points, .. } => {
             let (minx, maxx) = points.iter().fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.0), a.1.max(p.0)));
             let (miny, maxy) = points.iter().fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.1), a.1.max(p.1)));
             x >= minx && x <= maxx && y >= miny && y <= maxy
         }
-        Shape::Text { x: tx, y: ty, text, size, .. } => x >= *tx && x <= tx + text.len() as f32 * size * 0.6 && y >= *ty && y <= ty + size,
+        Shape::Text { x: tx, y: ty, text, size, .. } => {
+            x >= *tx && x <= tx + text.len() as f32 * size * 0.6 && y >= *ty && y <= ty + size
+        }
     }
 }
 
@@ -174,7 +191,13 @@ impl canvas::Program<Hit> for Script<'_> {
     /// The hover name last reported.
     type State = Option<String>;
 
-    fn update(&self, state: &mut Self::State, event: &iced::Event, bounds: Rectangle, cursor: Cursor) -> Option<canvas::Action<Hit>> {
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &iced::Event,
+        bounds: Rectangle,
+        cursor: Cursor,
+    ) -> Option<canvas::Action<Hit>> {
         let (s, off) = self.fit(bounds.size());
         let c = cursor.position_in(bounds);
         let at = c.map(|c| ((c.x - off.x) / s, (c.y - off.y) / s));
@@ -193,17 +216,27 @@ impl canvas::Program<Hit> for Script<'_> {
         None
     }
 
-    fn draw(&self, _: &Self::State, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: Cursor) -> Vec<canvas::Geometry> {
+    fn draw(
+        &self,
+        _: &Self::State,
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: Cursor,
+    ) -> Vec<canvas::Geometry> {
         let mut f = Frame::new(renderer, bounds.size());
         let (s, off) = self.fit(bounds.size());
         let pt = |x: f32, y: f32| Point::new(off.x + x * s, off.y + y * s);
         for d in &self.canvas.draws {
             let fill = d.fill.as_deref().map(|c| color(c, self.p));
-            let stroke = d.stroke.as_deref().map(|c| Stroke::default().with_color(color(c, self.p)).with_width(d.width * s));
+            let stroke =
+                d.stroke.as_deref().map(|c| Stroke::default().with_color(color(c, self.p)).with_width(d.width * s));
             let path = match &d.shape {
-                Shape::Rect { x, y, w, h, r } => {
-                    Some(if *r > 0.0 { Path::rounded_rectangle(pt(*x, *y), Size::new(w * s, h * s), (r * s).into()) } else { Path::rectangle(pt(*x, *y), Size::new(w * s, h * s)) })
-                }
+                Shape::Rect { x, y, w, h, r } => Some(if *r > 0.0 {
+                    Path::rounded_rectangle(pt(*x, *y), Size::new(w * s, h * s), (r * s).into())
+                } else {
+                    Path::rectangle(pt(*x, *y), Size::new(w * s, h * s))
+                }),
                 Shape::Circle { x, y, r } => Some(Path::circle(pt(*x, *y), r * s)),
                 Shape::Line { x1, y1, x2, y2 } => Some(Path::line(pt(*x1, *y1), pt(*x2, *y2))),
                 Shape::Path { points, close } => (points.len() >= 2).then(|| {
@@ -242,7 +275,9 @@ impl canvas::Program<Hit> for Script<'_> {
                 }
                 match (stroke, fill) {
                     (Some(st), _) => f.stroke(&path, st),
-                    (None, Some(c)) if is_line => f.stroke(&path, Stroke::default().with_color(c).with_width(d.width * s)),
+                    (None, Some(c)) if is_line => {
+                        f.stroke(&path, Stroke::default().with_color(c).with_width(d.width * s))
+                    }
                     _ => {}
                 }
             }
@@ -253,7 +288,9 @@ impl canvas::Program<Hit> for Script<'_> {
     fn mouse_interaction(&self, _: &Self::State, bounds: Rectangle, cursor: Cursor) -> mouse::Interaction {
         let (s, off) = self.fit(bounds.size());
         match cursor.position_in(bounds) {
-            Some(c) if self.under((c.x - off.x) / s, (c.y - off.y) / s, |d| d.click.as_ref()).is_some() => mouse::Interaction::Pointer,
+            Some(c) if self.under((c.x - off.x) / s, (c.y - off.y) / s, |d| d.click.as_ref()).is_some() => {
+                mouse::Interaction::Pointer
+            }
             _ => mouse::Interaction::default(),
         }
     }

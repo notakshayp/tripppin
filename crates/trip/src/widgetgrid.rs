@@ -1,7 +1,7 @@
-//! The arrange-mode geometry on the 40 px grid, without any GTK: what is under the pointer, and
+//! The arrange-mode geometry on the 40 px grid (shared by the desktop and the legacy host): what is under the pointer, and
 //! where a drag or a resize lands. Positions and sizes are in cells.
 
-use trip::webwidget::{CELL, LIMIT_H, LIMIT_W, MIN_H, MIN_W};
+use crate::webwidget::{CELL, LIMIT_H, LIMIT_W, MIN_H, MIN_W};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cells {
