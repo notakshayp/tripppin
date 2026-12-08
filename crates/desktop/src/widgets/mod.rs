@@ -22,6 +22,18 @@ pub fn run(arrange: bool) -> anyhow::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
+        // Cards are flat colour and text: the software renderer draws them in a third of the memory
+        // the GPU one needs (no Vulkan driver in the process: ~30 MB instead of ~110 MB).
+        if std::env::var_os("ICED_BACKEND").is_none()
+            && let Ok(me) = std::env::current_exe()
+        {
+            use std::os::unix::process::CommandExt;
+            let err = std::process::Command::new(me)
+                .args(std::env::args_os().skip(1))
+                .env("ICED_BACKEND", "tiny-skia")
+                .exec();
+            eprintln!("tripppin-desktop widgets: could not restart with the software renderer: {err}");
+        }
         host::run()
     }
     #[cfg(not(target_os = "linux"))]

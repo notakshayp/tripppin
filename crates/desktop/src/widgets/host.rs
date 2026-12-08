@@ -181,7 +181,7 @@ impl Host {
     }
 
     fn layer(&self) -> Layer {
-        if self.arranging.is_some() { Layer::Top } else { Layer::Bottom }
+        if self.arranging.is_some() { Layer::Overlay } else { Layer::Bottom }
     }
 
     /// Reads the widgets folder: opens, updates and closes surfaces to match.
@@ -325,7 +325,7 @@ impl Host {
             ..Default::default()
         };
         let lift: Vec<Task<Msg>> =
-            self.live.values().map(|l| Task::done(Msg::LayerChange { id: l.win, layer: Layer::Top })).collect();
+            self.live.values().map(|l| Task::done(Msg::LayerChange { id: l.win, layer: Layer::Overlay })).collect();
         // The backdrop first, the widgets above it, the frames above everything.
         Task::done(Msg::NewLayerShell {
             settings: full(Layer::Top, KeyboardInteractivity::None, "tripppin-widgets-stage"),
@@ -690,17 +690,14 @@ fn view(h: &Host, id: Id) -> El<'_, Msg> {
         Some((Kind2::Stage, _)) => container(Space::new())
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(Color { a: 0.92, ..p.ground })),
-                ..Default::default()
-            })
+            .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })
             .into(),
         Some((Kind2::Overlay, _)) => overlay_view(h, p),
         None => Space::new().into(),
     }
 }
 
-fn overlay_view(h: &Host, p: &'static Palette) -> El<'_, Msg> {
+fn overlay_view<'a>(h: &'a Host, p: &'static Palette) -> El<'a, Msg> {
     let Some(a) = &h.arranging else { return Space::new().into() };
     let frames =
         canvas(arrange::Program { frames: &a.frames, bounds: h.bounds, p }).width(Length::Fill).height(Length::Fill);
