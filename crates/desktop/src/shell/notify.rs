@@ -44,7 +44,10 @@ pub fn parse_line(line: &str) -> Option<Note> {
 
 /// Adds one entry to the log.
 pub fn append(n: &Note) {
-    let p = path();
+    append_to(&path(), n);
+}
+
+fn append_to(p: &std::path::Path, n: &Note) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -54,6 +57,22 @@ pub fn append(n: &Note) {
         s.push('\n');
         let _ = f.write_all(s.as_bytes());
     }
+}
+
+/// Adds one entry to the log unless the latest entry with the same `src` already has the same
+/// `body`. Keeps periodic checks (like available updates) from stacking identical rows on restart.
+pub fn append_unique(n: &Note) {
+    append_unique_to(&path(), n);
+}
+
+fn append_unique_to(p: &std::path::Path, n: &Note) {
+    let last_same = std::fs::read_to_string(p)
+        .ok()
+        .and_then(|s| s.lines().rev().filter_map(parse_line).find(|prev| prev.src == n.src));
+    if last_same.is_some_and(|prev| prev.body == n.body) {
+        return;
+    }
+    append_to(p, n);
 }
 
 /// Empties the log.
@@ -234,6 +253,31 @@ mod tests {
         let got = tail.read(&file);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].body, "two");
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn append_unique_skips_identical_latest_entry_for_same_src() {
+        let file = std::env::temp_dir().join(format!("tripppin-notify-uniq-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let first = Note {
+            t: 1,
+            src: "SYSTEM · UPDATES".into(),
+            body: "2 packages can be updated.".into(),
+            action: Some("OPEN UPDATES".into()),
+            cmd: None,
+            tone: None,
+        };
+        let other = Note { src: "NETWORK".into(), body: "Wi-Fi ready".into(), ..first.clone() };
+        let changed = Note { t: 2, body: "3 packages can be updated.".into(), ..first.clone() };
+        append_unique_to(&file, &first);
+        append_unique_to(&file, &other);
+        // Same body for same src still deduplicated even with another notification after it.
+        append_unique_to(&file, &Note { t: 3, ..first.clone() });
+        append_unique_to(&file, &changed);
+        let lines: Vec<_> = std::fs::read_to_string(&file).unwrap().lines().filter_map(parse_line).collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2].body, "3 packages can be updated.");
         let _ = std::fs::remove_file(file);
     }
 }

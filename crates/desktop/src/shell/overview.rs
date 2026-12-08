@@ -63,15 +63,19 @@ pub fn parse_wins(s: &str) -> Vec<Win> {
         .into_iter()
         .flatten()
         .filter(|c| c["mapped"].as_bool().unwrap_or(true))
-        .map(|c| Win {
-            address: c["address"].as_str().unwrap_or_default().into(),
-            class: c["class"].as_str().unwrap_or_default().into(),
-            title: c["title"].as_str().unwrap_or_default().into(),
-            workspace: c["workspace"]["id"].as_i64().unwrap_or(0),
-            x: n(c, "at", 0),
-            y: n(c, "at", 1),
-            w: n(c, "size", 0),
-            h: n(c, "size", 1),
+        .map(|c| {
+            let title = c["title"].as_str().unwrap_or_default();
+            let class = super::hypr::canon_class(c["class"].as_str().unwrap_or_default(), title);
+            Win {
+                address: c["address"].as_str().unwrap_or_default().into(),
+                class,
+                title: title.into(),
+                workspace: c["workspace"]["id"].as_i64().unwrap_or(0),
+                x: n(c, "at", 0),
+                y: n(c, "at", 1),
+                w: n(c, "size", 0),
+                h: n(c, "size", 1),
+            }
         })
         .filter(|w| !w.class.is_empty() && w.workspace > 0)
         .collect()
@@ -643,11 +647,15 @@ mod tests {
         let s = r#"[
             {"address":"0xa","mapped":true,"class":"firefox","title":"x","workspace":{"id":2},"at":[8,48],"size":[940,732]},
             {"address":"0xb","mapped":true,"class":"","title":"y","workspace":{"id":2},"at":[0,0],"size":[1,1]},
-            {"address":"0xc","mapped":true,"class":"code","title":"z","workspace":{"id":-99},"at":[0,0],"size":[1,1]}
+            {"address":"0xc","mapped":true,"class":"code","title":"z","workspace":{"id":-99},"at":[0,0],"size":[1,1]},
+            {"address":"0xd","mapped":true,"class":"","title":"Settings","workspace":{"id":1},"at":[8,48],"size":[940,732]},
+            {"address":"0xe","mapped":true,"class":"","title":"Ask","workspace":{"id":1},"at":[956,48],"size":[940,732]}
         ]"#;
         let w = parse_wins(s);
-        assert_eq!(w.len(), 1);
+        assert_eq!(w.len(), 3);
         assert_eq!((w[0].address.as_str(), w[0].workspace, w[0].w), ("0xa", 2, 940.0));
+        assert_eq!((w[1].address.as_str(), w[1].class.as_str()), ("0xd", "tripppin-settings"));
+        assert_eq!((w[2].address.as_str(), w[2].class.as_str()), ("0xe", "tripppin-ask"));
         assert_eq!(parse_monitor(r#"[{"width":2880,"height":1800,"scale":2.0,"focused":true}]"#), (1440.0, 900.0));
     }
 

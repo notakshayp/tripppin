@@ -118,11 +118,18 @@ struct Lists {
 }
 
 #[derive(Clone, Debug)]
+struct InstalledData {
+    installed: Vec<Row>,
+    pkgs: HashSet<String>,
+    flats: HashSet<String>,
+    has_flats: bool,
+}
+
+#[derive(Clone, Debug)]
 struct Boot {
     cat: Arc<Catalog>,
     curated: Vec<Row>,
     results: Vec<Row>,
-    lists: Option<Lists>,
     /// The catalogue was just fetched, so there's no point fetching again.
     fetched: bool,
 }
@@ -133,8 +140,10 @@ enum Msg {
     Tab(Tab),
     Find(String),
     Boot(Box<Boot>),
+    Curated(Vec<Row>, Vec<Row>),
+    Installed(Box<InstalledData>),
+    Updates(Vec<Row>),
     Results(u64, Vec<Row>),
-    Lists(Box<Lists>),
     Act(RowId, Action),
     UpdateAll,
     Job(RowId, Action, JobEvent),
@@ -155,6 +164,8 @@ struct Apps {
     curated: Vec<Row>,
     results: Vec<Row>,
     lists: Lists,
+    loading_installed: bool,
+    loading_updates: bool,
     jobs: HashMap<RowId, Job>,
     pending: VecDeque<(RowId, Action)>,
     errors: HashMap<RowId, String>,
@@ -179,6 +190,8 @@ pub fn run(query: Option<String>) -> anyhow::Result<()> {
                 curated: Vec::new(),
                 results: Vec::new(),
                 lists: Lists::default(),
+                loading_installed: true,
+                loading_updates: true,
                 jobs: HashMap::new(),
                 pending: VecDeque::new(),
                 errors: HashMap::new(),
@@ -251,29 +264,71 @@ fn update(s: &mut Apps, m: Msg) -> Task<Msg> {
             if s.query.trim().is_empty() || first {
                 s.results = b.results;
             }
-            if let Some(l) = b.lists {
-                s.lists = l;
+            let mut tasks = Vec::new();
+            if first {
+                let cat = s.cat.clone();
+                let q = s.query.clone();
+                tasks.push(Task::future(blocking(move || {
+                    let curated = build_curated(&cat);
+                    let results = if q.trim().is_empty() { Vec::new() } else { search_rows(&q, &cat) };
+                    Msg::Curated(curated, results)
+                })));
+                let cat_inst = s.cat.clone();
+                s.loading_installed = true;
+                tasks.push(Task::future(blocking(move || Msg::Installed(Box::new(load_installed(&cat_inst))))));
             }
-            s.status = String::new();
             // No Flathub catalogue yet: fetch it once so Flathub apps show up.
             if s.cat.apps.is_empty() && !b.fetched && apk::which("flatpak") {
                 s.status = "fetching the Flathub catalogue".into();
                 let q = s.query.clone();
-                return Task::future(blocking(move || {
+                tasks.push(Task::future(blocking(move || {
                     let _ = ensure_remote();
                     let _ = quiet::command("flatpak")
                         .args(["update", "--user", "--appstream", "--noninteractive"])
                         .out_for(300);
                     Msg::Boot(Box::new(boot(&q, Some(true))))
-                }));
+                })));
+            } else {
+                s.status = if s.loading_installed {
+                    "checking installed apps".into()
+                } else if s.loading_updates {
+                    "checking for updates".into()
+                } else {
+                    String::new()
+                };
             }
+            return Task::batch(tasks);
+        }
+        Msg::Curated(curated, results) => {
+            if !curated.is_empty() {
+                s.curated = curated;
+            }
+            if !s.query.trim().is_empty() && !results.is_empty() {
+                s.results = results;
+            }
+        }
+        Msg::Installed(data) => {
+            let data = *data;
+            let has_flats = data.has_flats;
+            s.lists.installed = data.installed;
+            s.lists.pkgs = data.pkgs;
+            s.lists.flats = data.flats;
+            s.loading_installed = false;
+            s.loading_updates = true;
+            s.status = "checking for updates".into();
+            let installed = s.lists.installed.clone();
+            return Task::future(blocking(move || Msg::Updates(load_updates(&installed, has_flats))));
+        }
+        Msg::Updates(updates) => {
+            s.lists.updates = updates;
+            s.loading_updates = false;
+            s.status = String::new();
         }
         Msg::Results(g, rows) => {
             if g == s.generation {
                 s.results = rows;
             }
         }
-        Msg::Lists(l) => s.lists = *l,
         Msg::Confirm(id) => s.confirm = Some(id),
         Msg::Act(id, action) => {
             s.confirm = None;
@@ -303,9 +358,9 @@ fn update(s: &mut Apps, m: Msg) -> Task<Msg> {
                 match result {
                     Ok(()) => {
                         if action != Action::Open {
-                            let (cat, ok) = (s.cat.clone(), true);
-                            let _ = ok;
-                            tasks.push(Task::future(blocking(move || Msg::Lists(Box::new(load_lists(&cat))))));
+                            let cat = s.cat.clone();
+                            s.loading_installed = true;
+                            tasks.push(Task::future(blocking(move || Msg::Installed(Box::new(load_installed(&cat))))));
                         }
                         // Fluid: what you just got opens by itself.
                         if action == Action::Install {
@@ -619,6 +674,7 @@ fn resolve_alias(query: &str) -> Option<&'static Pick> {
 struct Ctx<'a> {
     cat: &'a Catalog,
     have_apk: bool,
+    verify_apk: bool,
 }
 
 impl Ctx<'_> {
@@ -633,8 +689,8 @@ fn pick_rows(p: &Pick, ctx: &Ctx, all: bool) -> Vec<Row> {
     for src in order {
         let row = match (src, p.alpine, p.flathub) {
             (Source::Alpine, Some(pkg), _) => {
-                let found = apk_lookup(pkg);
-                (found.is_some() || !ctx.have_apk).then(|| {
+                let found = if ctx.verify_apk { apk_lookup(pkg) } else { None };
+                (found.is_some() || !ctx.have_apk || !ctx.verify_apk).then(|| {
                     let mut row = pkg_row(pkg, p.desc, ctx);
                     row.size = found.and_then(|f| f.size).map(apk::size_words).unwrap_or_else(dash);
                     row
@@ -708,10 +764,20 @@ fn sentence(s: &str) -> String {
     title_case(s.trim().trim_end_matches('.'))
 }
 
-/// The Discover list: the curated names, from whichever source has each.
-fn build_curated(cat: &Catalog) -> Vec<Row> {
-    let ctx = Ctx { cat, have_apk: apk::which("apk") };
+/// Fast Discover list without blocking on apk lookups: shows cards immediately at boot.
+fn build_curated_fast(cat: &Catalog) -> Vec<Row> {
+    let ctx = Ctx { cat, have_apk: apk::which("apk"), verify_apk: false };
     PICKS.iter().filter(|p| p.curated).flat_map(|p| pick_rows(p, &ctx, false)).collect()
+}
+
+/// The Discover list: the curated names, from whichever source has each (checked in parallel).
+fn build_curated(cat: &Catalog) -> Vec<Row> {
+    let ctx = Ctx { cat, have_apk: apk::which("apk"), verify_apk: true };
+    let curated_picks: Vec<&Pick> = PICKS.iter().filter(|p| p.curated).collect();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = curated_picks.iter().map(|p| s.spawn(|| pick_rows(p, &ctx, false))).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    })
 }
 
 /// The suffixes of packages that are parts of an app, not apps.
@@ -735,7 +801,7 @@ const PARTS: &[&str] = &[
 ];
 
 fn search_rows(query: &str, cat: &Catalog) -> Vec<Row> {
-    let ctx = Ctx { cat, have_apk: apk::which("apk") };
+    let ctx = Ctx { cat, have_apk: apk::which("apk"), verify_apk: true };
     let q = query.trim();
     let pinned = resolve_alias(q).map(|p| pick_rows(p, &ctx, true)).unwrap_or_default();
     // Alpine: apps with a window, plus a package with exactly this name.
@@ -848,32 +914,23 @@ fn desktop_field(text: &str, field: &str) -> Option<String> {
 
 fn boot(query: &str, fetched: Option<bool>) -> Boot {
     let cat = Arc::new(Catalog::load());
-    let curated = build_curated(&cat);
+    let curated = build_curated_fast(&cat);
     let results = if query.trim().is_empty() { Vec::new() } else { search_rows(query, &cat) };
-    let lists = Some(load_lists(&cat));
-    Boot { cat, curated, results, lists, fetched: fetched.unwrap_or(false) }
+    Boot { cat, curated, results, fetched: fetched.unwrap_or(false) }
 }
 
-fn load_lists(cat: &Catalog) -> Lists {
+fn load_installed(cat: &Catalog) -> InstalledData {
     let pkgs: HashSet<String> =
         if apk::which("apk") { apk::installed_names().into_iter().collect() } else { HashSet::new() };
     let mut installed = alpine_installed();
-    let mut updates = Vec::new();
-    let alpine_up: HashSet<String> = parse_upgrades(&quiet::text(
-        quiet::command("apk").args(["version", "-l", "<"]),
-        std::time::Duration::from_secs(60),
-    ))
-    .into_iter()
-    .collect();
-    updates.extend(installed.iter().filter(|r| alpine_up.contains(&r.key)).cloned());
-
     let flat_out = quiet::text(
         quiet::command("flatpak").args(["list", "--user", "--app", "--columns=application,name,version,size"]),
         std::time::Duration::from_secs(30),
     );
     let flats_installed = store::parse_installed(&flat_out);
     let flats: HashSet<String> = flats_installed.iter().map(|i| i.id.clone()).collect();
-    let ctx = Ctx { cat, have_apk: true };
+    let has_flats = !flats.is_empty();
+    let ctx = Ctx { cat, have_apk: true, verify_apk: false };
     let flat_rows: Vec<Row> = flats_installed
         .iter()
         .map(|i| {
@@ -886,21 +943,43 @@ fn load_lists(cat: &Catalog) -> Lists {
             r
         })
         .collect();
-    let flat_up: HashSet<String> = if flats.is_empty() {
-        HashSet::new()
-    } else {
-        quiet::text(
-            quiet::command("flatpak").args(["remote-ls", "--user", "--updates", "--app", "--columns=application"]),
-            std::time::Duration::from_secs(60),
-        )
-        .lines()
-        .map(|l| l.trim().to_string())
-        .collect()
-    };
-    updates.extend(flat_rows.iter().filter(|r| flat_up.contains(&r.key)).cloned());
     installed.extend(flat_rows);
     installed.sort_by_key(|r| r.name.to_lowercase());
-    Lists { installed, updates, pkgs, flats }
+    InstalledData { installed, pkgs, flats, has_flats }
+}
+
+fn load_updates(installed: &[Row], has_flats: bool) -> Vec<Row> {
+    let (alpine_up, flat_up) = std::thread::scope(|s| {
+        let a = s.spawn(|| {
+            parse_upgrades(&quiet::text(
+                quiet::command("apk").args(["version", "-l", "<"]),
+                std::time::Duration::from_secs(60),
+            ))
+            .into_iter()
+            .collect::<HashSet<String>>()
+        });
+        let f = s.spawn(|| {
+            if !has_flats {
+                return HashSet::new();
+            }
+            quiet::text(
+                quiet::command("flatpak").args(["remote-ls", "--user", "--updates", "--app", "--columns=application"]),
+                std::time::Duration::from_secs(60),
+            )
+            .lines()
+            .map(|l| l.trim().to_string())
+            .collect::<HashSet<String>>()
+        });
+        (a.join().unwrap_or_default(), f.join().unwrap_or_default())
+    });
+    installed
+        .iter()
+        .filter(|r| match r.source {
+            Source::Alpine => alpine_up.contains(&r.key),
+            Source::Flathub => flat_up.contains(&r.key),
+        })
+        .cloned()
+        .collect()
 }
 
 /// Alpine apps with a launcher: the .desktop files in /usr/share/applications, each tied to
@@ -1026,7 +1105,9 @@ fn full_view(s: &Apps) -> El<'_, Msg> {
         let rows = shown(s);
         let list: El<'_, Msg> = if rows.is_empty() {
             let words = match (s.tab, s.query.trim().is_empty()) {
+                (Tab::Installed, true) if s.loading_installed => "CHECKING INSTALLED APPS",
                 (Tab::Installed, true) => "NO APPS INSTALLED YET",
+                (Tab::Updates, true) if s.loading_updates => "CHECKING FOR UPDATES",
                 (Tab::Updates, true) => "EVERYTHING IS UP TO DATE",
                 (_, true) if !s.status.is_empty() => "LOOKING",
                 _ => "NOTHING MATCHES",
@@ -1474,5 +1555,12 @@ mod tests {
     fn words_are_tidied() {
         assert_eq!(sentence("web browser."), "Web browser");
         assert_eq!(title_case("gimp"), "Gimp");
+    }
+
+    #[test]
+    fn curated_fast_populates_without_subprocess_waits() {
+        let cat = Catalog::default();
+        let rows = build_curated_fast(&cat);
+        assert_eq!(rows.len(), PICKS.iter().filter(|p| p.curated).count());
     }
 }
