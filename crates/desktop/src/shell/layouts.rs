@@ -31,7 +31,7 @@ use super::hypr;
 use super::overview::Act;
 use crate::kit::{self, El};
 use crate::theme::{LABEL, Mode, Palette};
-use iced::widget::{Space, button, column, container, mouse_area, responsive, row, stack, text};
+use iced::widget::{Space, button, column, container, image, mouse_area, responsive, row, stack, text};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, event, keyboard};
 
 const KEYS: [&str; 12] = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "="];
@@ -93,6 +93,16 @@ pub fn apply(n: usize) {
 pub struct Keypad {
     pub mode: Mode,
     hover: Option<usize>,
+    /// Pictures of this desktop's windows, the focused one first, shown in the cells.
+    thumbs: Vec<std::path::PathBuf>,
+}
+
+/// Live pictures of the windows on the focused desktop.
+pub fn thumbs() -> Vec<std::path::PathBuf> {
+    let Some(d) = super::overview::fetch() else { return Vec::new() };
+    let mut wins: Vec<_> = d.wins.iter().filter(|w| w.workspace == d.current && w.thumb.is_some()).collect();
+    wins.sort_by_key(|w| w.address != d.focused);
+    wins.into_iter().filter_map(|w| w.thumb.clone()).collect()
 }
 
 #[derive(Clone, Debug)]
@@ -100,12 +110,13 @@ pub enum Ev {
     Hover(Option<usize>),
     Pick(usize),
     Key(keyboard::Event),
+    Thumbs(Vec<std::path::PathBuf>),
     Close,
 }
 
 impl Keypad {
     pub fn new(mode: Mode) -> Self {
-        Keypad { mode, hover: None }
+        Keypad { mode, hover: None, thumbs: Vec::new() }
     }
 
     pub fn update(&mut self, ev: Ev) -> Act {
@@ -116,6 +127,7 @@ impl Keypad {
                 std::thread::spawn(move || apply(n));
                 return Act::Close;
             }
+            Ev::Thumbs(t) => self.thumbs = t,
             Ev::Close => return Act::Close,
             Ev::Key(keyboard::Event::KeyPressed { key, .. }) => match key.as_ref() {
                 keyboard::Key::Named(keyboard::key::Named::Escape) => return Act::Close,
@@ -148,15 +160,33 @@ fn hair(c: Color) -> Border {
 }
 
 /// The picture of one layout.
-fn picture<'a>(cells: &'static [(f32, f32, f32, f32)], hot: bool, p: &'static Palette) -> El<'a, Ev> {
+fn picture<'a>(
+    cells: &'static [(f32, f32, f32, f32)],
+    hot: bool,
+    p: &'static Palette,
+    thumbs: &'a [std::path::PathBuf],
+) -> El<'a, Ev> {
     responsive(move |size| {
         let mut layers = stack![Space::new().width(Length::Fill).height(Length::Fill)];
         for (i, &(x, y, w, h)) in cells.iter().enumerate() {
             let c = if hot && i == 0 { p.signal } else { p.line_strong };
-            let cell = container(Space::new())
+            let content: El<'a, Ev> = match thumbs.get(i % thumbs.len().max(1)) {
+                Some(path) => image(image::Handle::from_path(path))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(iced::ContentFit::Fill)
+                    .into(),
+                None => Space::new().into(),
+            };
+            let cell = container(content)
                 .width((w * size.width - 3.0).max(2.0))
                 .height((h * size.height - 3.0).max(2.0))
-                .style(move |_| fill(c));
+                .padding(1)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(c)),
+                    border: hair(c),
+                    ..Default::default()
+                });
             layers = layers.push(container(cell).padding(Padding {
                 left: x * size.width,
                 top: y * size.height,
@@ -178,7 +208,7 @@ pub fn view(k: &Keypad) -> El<'_, Ev> {
             let i = r * 4 + c;
             let hot = k.hover == Some(i);
             let key = button(
-                column![text(KEYS[i]).font(LABEL).size(9).color(p.dim), picture(LAYOUTS[i], hot, p)]
+                column![text(KEYS[i]).font(LABEL).size(9).color(p.dim), picture(LAYOUTS[i], hot, p, &k.thumbs)]
                     .spacing(8)
                     .padding(Padding { top: 6.0, right: 12.0, bottom: 12.0, left: 8.0 }),
             )
