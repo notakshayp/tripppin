@@ -56,7 +56,7 @@ const BRIEF: &str = "You are changing this computer's settings for the person, f
 settings: do not install, delete or browse. Use the setting tool for volume, brightness, mute and wifi. The look is \
 the JSON file ~/.config/tripppin/appearance.json (mode \"Dark\" or \"Light\", auto true/false, signal 0-4, motion 0 \
 fluid/1 quick/2 off, grid true/false): read it, change only what was asked and write it back. If a request needs \
-something these cannot do, say so in one sentence. Write a short plan first, do it, then reply in one sentence. \
+something these cannot do, say so in one sentence. Call plan first with the steps, then do them, then reply in one sentence. \
 Request: ";
 
 pub struct Run {
@@ -123,6 +123,32 @@ impl Ui for Agent {
     }
 }
 
+/// Makes every kind of change ask first while a request runs, then puts the person's choice back.
+struct AskAll(Option<String>);
+
+impl AskAll {
+    fn new() -> Self {
+        let file = trip::paths::config_dir().join("ask-before");
+        let prev = std::fs::read_to_string(&file).ok();
+        trip::tools::set_ask_before(&trip::tools::KINDS.map(|k| k.0.to_string()));
+        AskAll(prev)
+    }
+}
+
+impl Drop for AskAll {
+    fn drop(&mut self) {
+        let file = trip::paths::config_dir().join("ask-before");
+        match &self.0 {
+            Some(t) => {
+                let _ = std::fs::write(file, t);
+            }
+            None => {
+                let _ = std::fs::remove_file(file);
+            }
+        }
+    }
+}
+
 /// Starts the agent on a request; its events come back as `Msg::Ev`.
 pub fn start(request: String) -> (Run, Task<Msg>) {
     let (tx, rx) = iced::futures::channel::mpsc::unbounded();
@@ -144,6 +170,7 @@ pub fn start(request: String) -> (Run, Task<Msg>) {
         let mut session = Session::new("settings");
         session.ask(&format!("{BRIEF}{request}"));
         let mut ui = Agent { tx, answers, cancel: cancel.clone() };
+        let _ask = AskAll::new();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent::run(&mut session, &cancel, &mut ui)))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("something went wrong inside")));
         let _ = done.unbounded_send(Ev::Done(r.map(|d| d.answer).map_err(|e| format!("{e:#}"))));
@@ -184,8 +211,10 @@ pub fn view<'a>(r: &'a Run, p: &'static Palette) -> El<'a, Msg> {
             c = c.push(row![kit::led(if s.done { p.spark } else { p.dim }, 8.0), kit::body(&s.text, p)].spacing(10));
         }
     }
-    if let Some(s) = r.steps.last().filter(|_| r.busy()) {
-        c = c.push(kit::label(format!("Now: {}", kit::ellipsize(s, 90)), p));
+    if r.plan.is_empty() {
+        for s in r.steps.iter().filter(|s| !s.starts_with("plan")) {
+            c = c.push(kit::label(kit::ellipsize(s, 90), p));
+        }
     }
     if let Some((label, req)) = &r.ask {
         let mut ask =

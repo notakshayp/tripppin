@@ -25,7 +25,13 @@ fn ck(ok: Option<bool>, name: &'static str, detail: impl Into<String>) -> Check 
 }
 
 fn running(name: &str) -> bool {
-    quiet::command("pgrep").args(["-x", name]).out().is_ok_and(|o| o.status.success())
+    let Ok(dir) = std::fs::read_dir("/proc") else { return false };
+    dir.flatten().any(|e| {
+        let base = |t: &str| t.rsplit('/').next().unwrap_or("").to_string();
+        let cmd = std::fs::read(e.path().join("cmdline")).unwrap_or_default();
+        let first = String::from_utf8_lossy(cmd.split(|b| *b == 0).next().unwrap_or_default()).to_string();
+        base(&first) == name || std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == name)
+    })
 }
 
 fn read(path: impl AsRef<Path>) -> String {
@@ -84,9 +90,13 @@ fn checks() -> Vec<Check> {
     let swaps = read("/proc/swaps");
     let zram = swaps.lines().any(|l| l.contains("zram"));
     v.push(ck(Some(zram).filter(|z| *z), "zram", if zram { "swap on zram" } else { "no zram swap" }));
-    let doas = ["/etc/doas.conf", "/etc/doas.d/doas.conf"].iter().map(read).find(|t| !t.is_empty()).unwrap_or_default();
+    let doas = ["/etc/doas.conf", "/etc/doas.d/tripppin.conf"].iter().map(read).collect::<Vec<_>>().join("\n");
     let n = doas.lines().filter(|l| l.trim_start().starts_with("permit")).count();
-    v.push(ck(Some(n > 0), "doas", if n > 0 { format!("{n} permit rules") } else { "no readable rules".into() }));
+    v.push(if n > 0 {
+        ck(Some(true), "doas", format!("{n} permit rules"))
+    } else {
+        ck(None, "doas", "rules are root-only here, so they can't be checked")
+    });
     v
 }
 

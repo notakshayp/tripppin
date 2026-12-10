@@ -289,7 +289,8 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
             return open(i);
         }
         Msg::Ask(m) => {
-            if find::update(&mut s.run, m) {
+            let closing = matches!(m, find::Msg::Close);
+            if find::update(&mut s.run, m) || closing {
                 // The agent may have changed the look or hardware: read it all again.
                 s.look = Appearance::load();
                 persist::write();
