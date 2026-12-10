@@ -1910,7 +1910,7 @@ fn dock_key<'a>(s: &'a Shell, i: usize, k: &'a dock::Key) -> El<'a, Msg> {
             image(image::Handle::from_path(path)).width(size).height(size).into()
         }
     } else {
-        let initial = k.name.chars().next().unwrap_or('?').caps().to_string();
+        let initial = k.name.chars().next().unwrap_or('?').to_string().caps();
         container(text(initial).font(label_bold()).size(13.0 * scale.max(0.5)).color(p.muted))
             .width(size)
             .height(size)
