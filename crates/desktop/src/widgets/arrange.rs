@@ -279,7 +279,7 @@ pub fn panel<'a>(entries: &[Entry], confirm: Option<&str>, p: &'static Palette) 
     ]
     .align_y(Alignment::Center);
     let body = column![head, kit::rule(p.line), scrollable(list).height(Length::Fill)].spacing(12);
-    let card = kit::floating(container(body).padding(16).width(380).height(Length::Fill), p);
+    let card = kit::panel(container(body).padding(16).width(380).height(Length::Fill), p.inset, p.text);
     // Swallows clicks so they do not start a drag on a frame underneath.
     container(mouse_area(card).on_press(Ar::Noop))
         .width(Length::Fill)
