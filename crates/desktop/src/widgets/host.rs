@@ -121,6 +121,8 @@ struct Host {
     legacy: Legacy,
     arranging: Option<Arranging>,
     drag: Option<Drag>,
+    /// How far the canvas is scrolled up, in pixels.
+    scroll: i32,
 }
 
 #[to_layer_message(multi)]
@@ -135,6 +137,7 @@ enum Msg {
     W(String, W),
     Hit(String, chart::Hit),
     Hover(String, bool),
+    Scroll(i32),
     DragStart(String, Zone),
     DragPoll,
     DragEnd,
@@ -165,6 +168,7 @@ impl Host {
             legacy: Legacy::default(),
             arranging: None,
             drag: None,
+            scroll: 0,
         };
         let t = h.sync();
         (h, t)
@@ -175,8 +179,36 @@ impl Host {
     }
 
     fn clamp(&self, c: Cells) -> Cells {
-        let b = self.bounds;
+        let b = self.room();
         c.clamp_in(b.cols as i32, b.top_cell, b.bottom_cell)
+    }
+
+    /// The lowest cell row any widget reaches.
+    fn lowest(&self) -> i32 {
+        let live = self.live.values().map(|l| l.meta.y + l.meta.h as i32);
+        let frames = self.arranging.iter().flat_map(|a| a.frames.iter().map(|f| f.cells.y + f.cells.h as i32));
+        live.chain(frames).max().unwrap_or(0)
+    }
+
+    /// The screen's bounds, grown to hold the widgets and a few spare rows to drop one lower.
+    fn room(&self) -> Bounds {
+        let b = self.bounds;
+        Bounds { bottom_cell: b.bottom_cell.max(self.lowest() + 8), ..b }
+    }
+
+    fn max_scroll(&self) -> i32 {
+        let spare = if self.arranging.is_some() { 8 } else { 0 };
+        (self.lowest() + spare - self.bounds.bottom_cell).max(0) * webwidget::CELL as i32
+    }
+
+    /// Moves the canvas by `dy` pixels (within its length) and puts the widgets where it shows them.
+    fn scroll_by(&mut self, dy: i32) -> Task<Msg> {
+        let to = (self.scroll + dy).clamp(0, self.max_scroll());
+        if to == self.scroll {
+            return Task::none();
+        }
+        self.scroll = to;
+        Task::batch(self.live.values().map(|l| self.place(l.win, cells(&l.meta))))
     }
 
     fn layer(&self) -> Layer {
@@ -223,13 +255,14 @@ impl Host {
         if self.arranging.is_some() {
             self.rebuild_frames();
         }
+        tasks.push(self.scroll_by(0));
         Task::batch(tasks)
     }
 
     fn place(&self, win: Id, c: Cells) -> Task<Msg> {
         let (x, y, w, h) = c.px();
         Task::batch([
-            Task::done(Msg::MarginChange { id: win, margin: (y, 0, 0, x) }),
+            Task::done(Msg::MarginChange { id: win, margin: (y - self.scroll, 0, 0, x) }),
             Task::done(Msg::SizeChange { id: win, size: (w as u32, h as u32) }),
         ])
     }
@@ -261,7 +294,7 @@ impl Host {
                 layer: self.layer(),
                 anchor: Anchor::Top | Anchor::Left,
                 exclusive_zone: Some(-1),
-                margin: Some((y, 0, 0, x)),
+                margin: Some((y - self.scroll, 0, 0, x)),
                 keyboard_interactivity: KeyboardInteractivity::OnDemand,
                 namespace: Some("tripppin-widget".into()),
                 ..Default::default()
@@ -350,7 +383,7 @@ impl Host {
     fn pointer_drag(&mut self, cursor: (f64, f64)) -> Task<Msg> {
         let Some(d) = &self.drag else { return Task::none() };
         let (dx, dy) = (cursor.0 - d.from.0, cursor.1 - d.from.1);
-        let b = self.bounds;
+        let b = self.room();
         let target = match d.zone {
             Zone::Corner => trip::widgetgrid::resized_in(d.start, dx, dy, b.cols as i32, b.bottom_cell),
             _ => trip::widgetgrid::moved_in(d.start, dx, dy, b.cols as i32, b.top_cell, b.bottom_cell),
@@ -462,6 +495,7 @@ fn update(h: &mut Host, m: Msg) -> Task<Msg> {
                 return h.leave_arrange();
             }
         }
+        Msg::Scroll(dy) => return h.scroll_by(dy),
         Msg::Hover(id, on) => {
             if let Some(l) = h.live.get_mut(&id) {
                 l.hover = on;
@@ -604,6 +638,7 @@ fn on_arrange(h: &mut Host, a: Ar) -> Task<Msg> {
                 ar.confirm = None;
             }
         }
+        Ar::Scroll(dy) => return h.scroll_by(dy),
         Ar::Drag(i, target) => {
             let Some(ar) = &mut h.arranging else { return Task::none() };
             let busy = ar.frames.iter().enumerate().any(|(j, f)| j != i && f.cells.overlaps(target));
@@ -696,8 +731,10 @@ fn overlay_view<'a>(h: &'a Host, p: &'static Palette) -> El<'a, Msg> {
         .height(Length::Fill)
         .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() });
     // The live widgets at their (possibly being dragged) places, then the grid and frames over them.
-    let mut layers: Vec<El<'_, Ar>> =
-        vec![ground.into(), canvas(arrange::Grid { p }).width(Length::Fill).height(Length::Fill).into()];
+    let mut layers: Vec<El<'_, Ar>> = vec![
+        ground.into(),
+        canvas(arrange::Grid { p, scroll: h.scroll }).width(Length::Fill).height(Length::Fill).into(),
+    ];
     for f in &a.frames {
         let (x, y, w, hh) = f.cells.px();
         let inner: El<'_, Msg> = match h.live.get(&f.id) {
@@ -714,10 +751,12 @@ fn overlay_view<'a>(h: &'a Host, p: &'static Palette) -> El<'a, Msg> {
                 .into(),
         };
         let inner: El<'_, Ar> = inner.map(|_| Ar::Noop);
-        layers.push(pin(container(inner).width(w as f32).height(hh as f32)).x(x as f32).y(y as f32).into());
+        layers
+            .push(pin(container(inner).width(w as f32).height(hh as f32)).x(x as f32).y((y - h.scroll) as f32).into());
     }
-    let frames =
-        canvas(arrange::Program { frames: &a.frames, bounds: h.bounds, p }).width(Length::Fill).height(Length::Fill);
+    let frames = canvas(arrange::Program { frames: &a.frames, bounds: h.room(), scroll: h.scroll, p })
+        .width(Length::Fill)
+        .height(Length::Fill);
     layers.push(frames.into());
     layers.push(arrange::banner(p));
     if a.panel {
@@ -799,7 +838,11 @@ fn widget_view<'a>(h: &'a Host, l: &'a Live, p: &'static Palette) -> El<'a, Msg>
             column![strip, Space::new().height(Length::Fill), row![Space::new().width(Length::Fill), grip]].into(),
         );
     }
-    mouse_area(stack(layers)).on_enter(Msg::Hover(wid.clone(), true)).on_exit(Msg::Hover(wid, false)).into()
+    mouse_area(stack(layers))
+        .on_enter(Msg::Hover(wid.clone(), true))
+        .on_exit(Msg::Hover(wid, false))
+        .on_scroll(|d| Msg::Scroll(-arrange::scroll_px(d)))
+        .into()
 }
 
 // ---- subscriptions ----------------------------------------------------------------------

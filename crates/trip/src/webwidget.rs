@@ -252,7 +252,7 @@ pub fn save(w: &WebWidget) -> Result<(), String> {
 pub fn place_in(others: &[WebWidget], w: u32, h: u32, b: Bounds) -> (i32, i32) {
     let min_x = if b.cols.saturating_sub(w) >= 1 { 1 } else { 0 };
     let max_x = b.cols.saturating_sub(w).max(min_x) as i32;
-    let max_y = (b.bottom_cell - h as i32).max(b.top_cell);
+    let max_y = (b.bottom_cell - h as i32).max(b.top_cell) + 200;
     for y in b.top_cell..=max_y {
         for x in min_x as i32..=max_x {
             if !others.iter().any(|o| o.overlaps(x, y, w, h)) {
@@ -884,9 +884,9 @@ mod tests {
             state: None,
             ui: None,
         };
-        let (x, y) = place_in(&[full_row], 8, 4, b);
+        let (x, y) = place_in(std::slice::from_ref(&full_row), 8, 4, b);
         assert!(x >= 0 && x + 8 <= b.cols as i32);
-        assert!(y >= b.top_cell && y + 4 <= b.bottom_cell);
+        assert!(y >= b.top_cell && !full_row.overlaps(x, y, 8, 4));
     }
 
     #[test]
