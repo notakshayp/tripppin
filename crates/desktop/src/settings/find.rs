@@ -54,7 +54,7 @@ fn best_page(request: &str) -> Option<usize> {
 
 const BRIEF: &str = "You are changing this computer's settings for the person, from the Settings app. Only change \
 settings: do not install, delete or browse. Use the setting tool for volume, brightness, mute and wifi. The look is \
-the JSON file ~/.config/tripppin/appearance.json (mode \"Dark\" or \"Light\", auto true/false, signal 0-4, motion 0 \
+the JSON file ~/.config/tripppin/appearance.json (mode \"dark\" or \"light\", auto true/false, signal 0-4, motion 0 \
 fluid/1 quick/2 off, grid true/false): read it, change only what was asked and write it back. If a request needs \
 something these cannot do, say so in one sentence. Call plan first with the steps, then do them, then reply in one sentence. \
 Request: ";

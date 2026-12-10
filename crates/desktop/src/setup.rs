@@ -8,6 +8,16 @@ use iced::widget::{column, container, row, text};
 use iced::{Alignment, Background, Length, Padding, Task};
 use trip::models::{self, LocalModel};
 
+fn current_preset() -> Option<usize> {
+    let mut now = trip::tools::ask_before();
+    now.sort();
+    PRESETS.iter().position(|(_, _, kinds)| {
+        let mut k: Vec<String> = kinds.iter().map(|k| k.to_string()).collect();
+        k.sort();
+        k == now
+    })
+}
+
 fn marker() -> std::path::PathBuf {
     trip::paths::config_dir().join("setup-done")
 }
@@ -56,7 +66,8 @@ struct App {
     ready: bool,
     dl: Option<ui::Dl>,
     note: String,
-    preset: usize,
+    preset: Option<usize>,
+    signal: usize,
 }
 
 pub fn run(force: bool) -> anyhow::Result<()> {
@@ -76,7 +87,8 @@ pub fn run(force: bool) -> anyhow::Result<()> {
                 ready: false,
                 dl: None,
                 note: String::new(),
-                preset: 0,
+                preset: current_preset(),
+                signal: theme::load_signal(),
             };
             let models = ui::work(|| models::list().unwrap_or_default()).map(Msg::Models);
             (app, Task::batch([wifi::open().map(Msg::Wifi), models]))
@@ -93,7 +105,7 @@ pub fn run(force: bool) -> anyhow::Result<()> {
         iced::Subscription::batch([tick, kit::win_events().map(Msg::Ev), theme::watch().map(Msg::Look)])
     })
     .title("Set up Tripppin")
-    .theme(|a: &App| theme::iced_theme(a.mode))
+    .theme(|a: &App| theme::iced_theme_for(a.mode, a.signal))
     .font(theme::INTER)
     .font(theme::MONO)
     .default_font(theme::UI)
@@ -143,7 +155,7 @@ fn update(a: &mut App, m: Msg) -> Task<Msg> {
                 .spawn();
         }
         Msg::Preset(i) => {
-            a.preset = i;
+            a.preset = Some(i);
             let kinds: Vec<String> = PRESETS[i].2.iter().map(|k| k.to_string()).collect();
             trip::tools::set_ask_before(&kinds);
         }
@@ -159,7 +171,7 @@ fn update(a: &mut App, m: Msg) -> Task<Msg> {
 }
 
 fn view(a: &App) -> El<'_, Msg> {
-    let p = a.mode.palette();
+    let p = a.mode.palette_for(a.signal);
     let mut nav = column![].width(240);
     for (i, name) in STEPS.iter().enumerate() {
         let on = i == a.step;
@@ -260,8 +272,8 @@ fn page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
                         name,
                         row![
                             kit::key(
-                                if a.preset == i { "Chosen" } else { "Choose" },
-                                if a.preset == i { Key::Solid } else { Key::Ghost },
+                                if a.preset == Some(i) { "Chosen" } else { "Choose" },
+                                if a.preset == Some(i) { Key::Solid } else { Key::Ghost },
                                 Some(Msg::Preset(i)),
                                 p
                             ),
