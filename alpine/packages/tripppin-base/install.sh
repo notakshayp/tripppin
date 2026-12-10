@@ -167,7 +167,9 @@ prog 86
 step bootloader
 echo "$host" > /mnt/etc/hostname
 printf "vfat\nnls_cp437\nnls_iso8859-1\n" >> /mnt/etc/modules
-ruuid=$(blkid -s UUID -o value "$root"); euuid=$(blkid -s UUID -o value "$esp")
+# (busybox blkid ignores -o value, so pick the UUID out of its normal line)
+uuid_of() { blkid "$1" | sed -n 's/.* UUID="\([^"]*\)".*/\1/p'; }
+ruuid=$(uuid_of "$root"); euuid=$(uuid_of "$esp")
 cat > /mnt/etc/fstab <<FSTAB
 UUID=$ruuid / btrfs $opts,subvol=@ 0 0
 UUID=$ruuid /.snapshots btrfs $opts,subvol=@snapshots 0 0
@@ -193,7 +195,8 @@ step account
 chroot /mnt passwd -l root >>"$log" 2>&1
 # The live "trip" user is only for the live system; the installed one is the person.
 [ "$user" = trip ] || chroot /mnt deluser --remove-home trip >>"$log" 2>&1
-chroot /mnt adduser -D -s /bin/ash -g "$full" "$user" >>"$log" 2>&1 || die "could not create your account"
+# (A user named "trip" already exists from the package; keep it.)
+chroot /mnt id "$user" >/dev/null 2>&1 || chroot /mnt adduser -D -s /bin/ash -g "$full" "$user" >>"$log" 2>&1 || die "could not create your account"
 for g in wheel video audio input seat netdev plugdev; do
 	chroot /mnt addgroup -S "$g" >>"$log" 2>&1
 	chroot /mnt addgroup "$user" "$g" >>"$log" 2>&1
