@@ -224,6 +224,33 @@ impl Ui for Broadcast {
     }
 }
 
+/// The program file's identity (inode, change time): an upgrade replaces the file.
+fn exe_stamp() -> Option<(u64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(std::env::current_exe().ok()?.to_string_lossy().trim_end_matches(" (deleted)")).ok()?;
+    Some((m.ino(), m.ctime()))
+}
+
+/// Once trip is upgraded and no task is running, this tripd gives up its socket and exits; the
+/// next client starts the new one. A task running during the upgrade finishes here first.
+fn retire_when_upgraded(path: PathBuf) {
+    use std::os::unix::fs::MetadataExt;
+    let (Some(started), Ok(sock)) = (exe_stamp(), std::fs::metadata(&path).map(|m| m.ino())) else { return };
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            let idle = runs().lock().map(|r| r.is_empty()).unwrap_or(false);
+            if idle && exe_stamp().is_some_and(|now| now != started) {
+                if std::fs::metadata(&path).is_ok_and(|m| m.ino() == sock) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                crate::diag::log("tripd", "INFO", "upgraded; exiting", "");
+                std::process::exit(0);
+            }
+        }
+    });
+}
+
 /// `trip serve`: listens until killed. A second copy finds the socket answering and exits.
 pub fn serve() -> Result<()> {
     let path = socket_path();
@@ -240,6 +267,7 @@ pub fn serve() -> Result<()> {
         *env = own_env();
     }
     crate::diag::log("tripd", "INFO", "listening", &path.to_string_lossy());
+    retire_when_upgraded(path);
     for stream in listener.incoming().flatten() {
         std::thread::spawn(move || {
             if let Err(e) = client(stream) {
