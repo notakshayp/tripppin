@@ -95,10 +95,25 @@ pub struct ServePlan {
     /// Snapshots per conversation of the state that can't be rewound (recurrent layers,
     /// sliding windows), so a changed ending doesn't mean reading everything again.
     pub checkpoints: u32,
+    /// Seconds idle before the model is unloaded; shorter when memory is short.
+    pub idle_secs: u32,
+    /// Inference threads (`--threads`), leaving some for the desktop; `None` lets llama.cpp choose.
+    pub threads: Option<u32>,
     /// Estimated memory the model takes when its context is full, in bytes.
     pub estimate_bytes: u64,
     /// One line for the log: why these settings.
     pub why: String,
+}
+
+/// Memory to plan with when only `available` bytes are free right now (the desktop, a browser
+/// and the model share it): the total, or less when others hold more than their reserve.
+pub fn effective_memory(total: u64, available: u64) -> u64 {
+    total.min(available.saturating_add(desktop_reserve(total)))
+}
+
+/// Inference threads that leave two for the desktop, so pointer and UI stay responsive.
+pub fn inference_threads(cpu_threads: usize) -> Option<u32> {
+    (cpu_threads > 4).then(|| cpu_threads as u32 - 2)
 }
 
 /// Memory the desktop keeps for itself: a quarter of the RAM, at least 4 GiB.
@@ -121,7 +136,13 @@ pub fn kv_bytes(shape: &ModelShape, cache: CacheType, tokens: u32) -> u64 {
 pub fn plan(memory_bytes: u64, accel: Accel, shape: &ModelShape, model_bytes: u64, wanted: u32) -> ServePlan {
     let cache = CacheType::Q8_0;
     let big = memory_bytes >= 24 * GIB;
-    let cache_ram_mib = if big { 2048 } else { 1024 };
+    let cache_ram_mib = if big {
+        2048
+    } else if memory_bytes <= 16 * GIB {
+        256
+    } else {
+        1024
+    };
     let checkpoints = if big { 16 } else { 8 };
     // Each checkpoint holds the recurrent state and the sliding-window cache.
     let checkpoint_bytes =
@@ -192,6 +213,8 @@ pub fn plan(memory_bytes: u64, accel: Accel, shape: &ModelShape, model_bytes: u6
         cache,
         cache_ram_mib,
         checkpoints,
+        idle_secs: 300,
+        threads: None,
         estimate_bytes: cost(context),
         why: format!(
             "{why}; {:.1} GiB of {:.1} GiB memory for the model, {context} tokens of context",
@@ -235,6 +258,14 @@ mod tests {
     }
 
     #[test]
+    fn plans_for_what_is_free_and_keeps_threads_for_the_desktop() {
+        assert_eq!(effective_memory(16 * GIB, 15 * GIB), 16 * GIB);
+        assert_eq!(effective_memory(16 * GIB, 2 * GIB), 6 * GIB);
+        assert_eq!(inference_threads(16), Some(14));
+        assert_eq!(inference_threads(4), None);
+    }
+
+    #[test]
     fn reads_the_gpu_from_the_hardware() {
         let hw = laptop(RAM_16, vec![amd_igpu()]);
         assert_eq!(Accel::from_hardware(&hw, Some(8 * GIB)), Accel::Integrated { pool_bytes: 8 * GIB });
@@ -252,7 +283,7 @@ mod tests {
         assert_eq!(p.placement, Placement::Gpu { margin_mib: 2048 });
         assert_eq!(p.context, 32768);
         assert_eq!(p.cache, CacheType::Q8_0);
-        assert_eq!((p.cache_ram_mib, p.checkpoints), (1024, 8));
+        assert_eq!((p.cache_ram_mib, p.checkpoints), (256, 8));
         // The KV cache for 32k tokens is about half a gigabyte at q8_0.
         assert_eq!(kv_bytes(&qwen(), CacheType::Q8_0, 32768), 8 * 4 * 512 * 32768 * 34 / 32);
         assert!(p.estimate_bytes < 5 * GIB, "{}", p.estimate_bytes);

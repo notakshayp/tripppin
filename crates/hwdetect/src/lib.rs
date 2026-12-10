@@ -191,3 +191,17 @@ mod linux {
             .collect()
     }
 }
+
+/// `MemAvailable` from `/proc/meminfo` in bytes: what can be used without swapping.
+pub fn mem_available() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = text
+        .lines()
+        .find_map(|l| l.strip_prefix("MemAvailable:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kb * 1024)
+}

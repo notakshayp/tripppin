@@ -116,8 +116,10 @@ mod tests {
     }
 
     #[test]
-    fn small_machines_get_no_local_model() {
-        assert_eq!(pick(7.6, None), None);
+    fn small_machines_get_a_small_model_or_cloud() {
+        assert_eq!(pick(3.8, None), None);
+        assert_eq!(pick(7.6, None).as_deref(), Some("cpu-8"));
+        assert_eq!(pick(15.3, None).as_deref(), Some("cpu-16"));
     }
 
     #[test]
