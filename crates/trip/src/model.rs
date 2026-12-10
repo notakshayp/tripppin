@@ -1334,17 +1334,15 @@ pub fn ask(question: &str) -> Result<()> {
         ("required", false),
         4096,
         &AtomicBool::new(false),
-        |e| {
-            match e {
-                Event::Text(t) => {
-                    let _ = write!(out, "{t}");
-                    let _ = out.flush();
-                }
-                Event::Reading { total, done, .. } if total > 0 => {
-                    eprint!("\rreading the question {}%  ", done * 100 / total);
-                }
-                _ => {}
+        |e| match e {
+            Event::Text(t) => {
+                let _ = write!(out, "{t}");
+                let _ = out.flush();
             }
+            Event::Reading { total, done, .. } if total > 0 => {
+                eprint!("\rreading the question {}%  ", done * 100 / total);
+            }
+            _ => {}
         },
     )?;
     writeln!(out)?;
