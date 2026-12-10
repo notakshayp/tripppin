@@ -12,6 +12,9 @@ use trip::{agent, diag, logo, model};
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// Write a debug log for this run (~/.local/state/tripppin/logs), like TRIP_DEBUG=1.
+    #[arg(long, global = true)]
+    debug: bool,
 }
 
 #[derive(Subcommand)]
@@ -120,7 +123,7 @@ enum DebugCommand {
     Off,
     /// Show whether debug mode is on and where the log lives.
     Status,
-    /// Print recent lines from os-loop.log.
+    /// Print recent lines from the logs in ~/.local/state/tripppin/logs.
     Tail {
         #[arg(short = 'n', long, default_value_t = 80)]
         lines: usize,
@@ -136,7 +139,11 @@ struct HwReport<'a> {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    if cli.debug {
+        diag::force(1);
+    }
+    match cli.command {
         Command::Debug(cmd) => debug(cmd),
         Command::Hw { json } => hw(json),
         Command::Ask { words } => model::ask(&words.join(" ")),
@@ -189,7 +196,7 @@ fn debug(cmd: DebugCommand) -> Result<()> {
     match cmd {
         DebugCommand::On { verbose } => {
             diag::set_enabled(true, verbose)?;
-            println!("debug    on{} ({})", if verbose { " (verbose)" } else { "" }, diag::log_path().display());
+            println!("debug    on{} ({})", if verbose { " (verbose)" } else { "" }, diag::log_dir().display());
         }
         DebugCommand::Off => {
             diag::set_enabled(false, false)?;
@@ -203,7 +210,7 @@ fn debug(cmd: DebugCommand) -> Result<()> {
                 _ => "verbose",
             };
             println!("debug    {state}");
-            println!("log      {}", diag::log_path().display());
+            println!("log      {}", diag::log_dir().display());
         }
         DebugCommand::Tail { lines } => {
             let out = diag::tail(lines);
@@ -213,7 +220,7 @@ fn debug(cmd: DebugCommand) -> Result<()> {
         }
         DebugCommand::Clear => {
             diag::clear_logs()?;
-            println!("cleared  {}", diag::log_path().display());
+            println!("cleared  {}", diag::log_dir().display());
         }
     }
     Ok(())

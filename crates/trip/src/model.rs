@@ -1043,6 +1043,12 @@ fn stream_inner(
         attempt += 1;
         let Some(wait) = t.wait(attempt) else { return Err(err) };
         let status = t.status;
+        crate::diag::log(
+            "model",
+            "RETRY",
+            &format!("status={status}"),
+            &format!("attempt={attempt} wait={wait}s {}", t.message),
+        );
         for left in (1..=wait).rev() {
             on_event(Event::Retry { secs: left, status });
             for _ in 0..10 {
@@ -1095,12 +1101,20 @@ fn stream_once(
         }
         Err(e) => return Err(e).context("couldn't reach the model"),
     };
-    match resp.status().as_u16() {
+    let status = resp.status().as_u16();
+    crate::diag::log(
+        "model",
+        "HTTP",
+        &url,
+        &format!("status={status} ms={} model={}", start.elapsed().as_millis(), body["model"].as_str().unwrap_or("")),
+    );
+    match status {
         200 => {}
         503 if remote.is_none() => bail!("the model is still loading. try again in a few seconds."),
         status => {
             let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse().ok());
             let text = resp.body_mut().read_to_string().unwrap_or_default();
+            crate::diag::log("model", "ERROR", &format!("status={status}"), &text);
             let err = server_error(status, &text);
             if transient_status(status) && err.downcast_ref::<ContextFull>().is_none() {
                 return Err(Transient { status, retry_after, message: error_message(&text) }.into());
@@ -1167,6 +1181,19 @@ fn stream_once(
         first.map_or(0.0, |t: Duration| f64::from(pieces) / start.elapsed().saturating_sub(t).as_secs_f64().max(0.001));
     let tokens_per_sec = if usage.tokens_per_sec > 0.0 { usage.tokens_per_sec } else { measured };
     usage.tokens_per_sec = tokens_per_sec;
+    crate::diag::log(
+        "model",
+        "REPLY",
+        &format!("calls={} text={}", calls.len(), text.len()),
+        &format!(
+            "prompt={} cached={} completion={} first_ms={} total_ms={} cut_off={cut_off} cancelled={cancelled}",
+            usage.prompt,
+            usage.cached,
+            usage.completion,
+            first.map_or(0, |t| t.as_millis()),
+            start.elapsed().as_millis()
+        ),
+    );
     Ok(Reply { text, cut_off, calls, first_word: first, tokens_per_sec, cancelled, usage })
 }
 

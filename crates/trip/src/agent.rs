@@ -924,6 +924,7 @@ with {n}.",
                     // can never loop.
                     Some((n, s)) if gates < params.gates && !answer_now => {
                         gates += 1;
+                        crate::diag::log("agent", "GATE", &format!("step={n}"), &s.text);
                         ui.note(&format!("step {n} isn't done yet; carrying on"));
                         match params.tier {
                             Tier::Small => format!(
@@ -1014,6 +1015,7 @@ mark it blocked with the reason, or update the plan if it no longer applies; the
                     };
                     ui.result(&result);
                     let ok = outcome(&result);
+                    crate::diag::log("agent", "STEP", &label, &format!("ok={ok:?} {}", one_line(&detail)));
                     if let Some(ok) = ok {
                         ui.step_done(ok);
                     }
@@ -1029,6 +1031,7 @@ mark it blocked with the reason, or update the plan if it no longer applies; the
                 }
                 Err(problem) => {
                     broken = true;
+                    crate::diag::log("agent", "BAD_CALL", &call.name, &problem);
                     ui.note(&format!("bad {} call: {problem}", if call.name.is_empty() { "tool" } else { &call.name }));
                     format!("Error: this call was not run. {problem} Fix the call and send it again.")
                 }
@@ -1240,6 +1243,7 @@ fn shrink(session: &mut Session, ui: &mut dyn Ui, budget: &Budget, target: usize
         budget.context,
         what.join(", ")
     ));
+    crate::diag::log("agent", "COMPACT", &format!("{before}->{} tokens", dropped.tokens_after), &what.join(", "));
     session.dropped.push(dropped);
     session.save();
 }
