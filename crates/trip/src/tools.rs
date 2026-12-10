@@ -180,6 +180,21 @@ are). Its place on the desktop is kept.",
         ),
         t("widget_list", "List the widgets on the desktop: title, id, size, permissions.", &[], &[]),
         t(
+            "automation",
+            "Background alerts posted to the notification log. When a condition turns true it posts once.",
+            &[
+                ("action", "string", "add, list or remove."),
+                ("name", "string", "Short name."),
+                ("every", "string", "30m, 2h or 1d."),
+                ("cron", "string", "Or: 0 9 * * 1-5."),
+                ("when", "string", "battery<20, battery>80 or disk>90."),
+                ("message", "string", "Text; {battery} {disk} fill in."),
+                ("button", "string", "Optional button label."),
+                ("cmd", "string", "Optional: tripppin-desktop settings."),
+            ],
+            &["action"],
+        ),
+        t(
             "calendar_add",
             "Add an event to the calendar.",
             &[
@@ -222,6 +237,7 @@ pub const NAMES: &[&str] = &[
     "widget_update",
     "widget_remove",
     "widget_list",
+    "automation",
     "calendar_add",
     "setting",
     "model_switch",
@@ -244,6 +260,9 @@ pub fn example(name: &str) -> &'static str {
             r#"{"title": "disk", "w": 5, "h": 3, "sources": [{"name": "d", "cmd": "df / | awk 'NR==2{print $5}'", "every_secs": 60}], "ui": {"type": "col", "children": [{"type": "metric", "label": "DISK", "value": "$d"}, {"type": "bar", "value": "$d"}]}}"#
         }
         "widget_remove" => r#"{"name": "uptime"}"#,
+        "automation" => {
+            r#"{"action": "add", "name": "low-battery", "every": "5m", "when": "battery<20", "message": "Battery is at {battery}%", "button": "SETTINGS", "cmd": "tripppin-desktop settings"}"#
+        }
         "calendar_add" => r#"{"title": "dentist", "when": "2026-12-01 15:30"}"#,
         "setting" => r#"{"name": "volume", "value": "40"}"#,
         "model_switch" => r#"{"name": "9b"}"#,
@@ -312,6 +331,29 @@ pub fn check(name: &str, args: &Map<String, Value>) -> Result<Value, String> {
         }
         "widget_remove" => json!({"name": text("name")?}),
         "widget_list" => json!({}),
+        "automation" => {
+            let action = text("action")?.to_lowercase();
+            let opt = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
+            match action.as_str() {
+                "list" => json!({"action": "list"}),
+                "remove" => json!({"action": "remove", "name": text("name")?}),
+                "add" => {
+                    let name = text("name")?;
+                    let a = crate::automations::Automation {
+                        every: opt("every").map(Into::into),
+                        cron: opt("cron").map(Into::into),
+                        when: opt("when").map(Into::into),
+                        message: text("message")?,
+                        action: opt("button").map(Into::into),
+                        cmd: opt("cmd").map(Into::into),
+                        tone: None,
+                    };
+                    crate::automations::validate(&name, &a).map_err(|e| format!("{e}"))?;
+                    json!({"action": "add", "name": name, "spec": a})
+                }
+                _ => return Err("\"action\" must be add, list or remove.".into()),
+            }
+        }
         "calendar_add" => json!({"title": text("title")?, "when": text("when")?, "minutes": opt_num("minutes", 60)?}),
         "setting" => {
             let n = text("name")?.to_lowercase();
@@ -437,6 +479,7 @@ pub fn describe(name: &str, a: &Value) -> (String, String) {
         "service" => format!("{} {}", s(a, "name"), s(a, "action")),
         "widget_create" | "widget_update" => format!("{} {}x{} cells", s(a, "title"), a["w"], a["h"]),
         "widget_remove" | "model_switch" | "open_app" => s(a, "name").to_string(),
+        "automation" => format!("{} {}", s(a, "action"), s(a, "name")),
         "calendar_add" => format!("{} at {}", s(a, "title"), s(a, "when")),
         "setting" => format!("{} {}", s(a, "name"), s(a, "value")),
         _ => String::new(),
@@ -633,6 +676,23 @@ pub fn run(name: &str, a: &Value, _cancel: &AtomicBool, _ui: &mut dyn Ui) -> Str
             }
         }
         "widget_list" => webwidget::describe_all(),
+        "automation" => match s(a, "action") {
+            "list" => crate::automations::list(),
+            "remove" => match crate::automations::remove(s(a, "name")) {
+                Ok(()) => format!("Removed automation {}.", s(a, "name")),
+                Err(e) => format!("Error: {e:#}"),
+            },
+            _ => match serde_json::from_value::<crate::automations::Automation>(a["spec"].clone())
+                .map_err(anyhow::Error::from)
+                .and_then(|spec| crate::automations::add(s(a, "name"), &spec).map(|()| spec))
+            {
+                Ok(spec) => format!(
+                    "Added. {} It runs in the background and posts to the notification log.",
+                    crate::automations::describe(s(a, "name"), &spec)
+                ),
+                Err(e) => format!("Error: {e:#}"),
+            },
+        },
         "calendar_add" => widgets::add_event(s(a, "title"), s(a, "when"), a["minutes"].as_u64().unwrap_or(60) as u32)
             .unwrap_or_else(|e| format!("Error: {e}")),
         "setting" => setting(a),

@@ -42,6 +42,9 @@ enum Command {
     /// Manage local models.
     #[command(subcommand)]
     Model(ModelCommand),
+    /// Background alerts and schedules that post to the notification log.
+    #[command(subcommand)]
+    Automation(AutomationCommand),
     /// Find, install and remove apps (Flathub).
     #[command(subcommand)]
     Store(StoreCommand),
@@ -109,6 +112,16 @@ enum ModelCommand {
 }
 
 #[derive(Subcommand)]
+enum AutomationCommand {
+    /// Check automations in the background (started with the desktop).
+    Run,
+    /// List them.
+    List,
+    /// Remove one.
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
 enum DebugCommand {
     /// Turn on OS-level debug and profiler logging across the session.
     On {
@@ -144,6 +157,12 @@ fn main() -> Result<()> {
         Command::Model(ModelCommand::List) => model::list(),
         Command::Model(ModelCommand::Pull { tier }) => model::pull(tier.as_deref()),
         Command::Model(ModelCommand::Serve) => model::serve(),
+        Command::Automation(AutomationCommand::Run) => trip::automations::run(),
+        Command::Automation(AutomationCommand::List) => {
+            println!("{}", trip::automations::list());
+            Ok(())
+        }
+        Command::Automation(AutomationCommand::Remove { name }) => trip::automations::remove(&name),
         Command::Store(StoreCommand::Search { words }) => storecmd::search(&words),
         Command::Store(StoreCommand::Info { words }) => storecmd::info(&words),
         Command::Store(StoreCommand::Install { words }) => storecmd::install(&words),
