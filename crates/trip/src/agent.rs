@@ -265,12 +265,31 @@ fn base_tools() -> Value {
                     "required": ["path", "content"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "description": "Change part of a text file: replaces the exact text \"old\" with \"new\". \"old\" must \
+    appear exactly once (include a few lines around the change), unless \"all\" is true. Use it instead of rewriting \
+    a whole file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Path to the file; ~ is the home folder." },
+                        "old": { "type": "string", "description": "The exact text to replace, copied from the file." },
+                        "new": { "type": "string", "description": "What to put in its place." },
+                        "all": { "type": "boolean", "description": "Replace every occurrence. Default false." }
+                    },
+                    "required": ["path", "old", "new"]
+                }
+            }
         }
     ])
 }
 
 const TOOL_NAMES: &str = "reply, exec, job_wait, job_output, job_stop, plan, done, blocked, research, note, store_search, store_install, \
-read_file, write_file, web_search, web_read, pkg_search, pkg_add, pkg_remove, sys_info, list_files, service, \
+read_file, write_file, edit_file, load_skill, web_search, web_read, pkg_search, pkg_add, pkg_remove, sys_info, list_files, service, \
 widget_create, widget_update, widget_remove, widget_list, widget_read, widget_reload, widget_logs, calendar_add, setting and model_switch";
 
 /// A tool call that passed the checks.
@@ -325,6 +344,15 @@ pub enum Action {
     WriteFile {
         path: String,
         content: String,
+    },
+    EditFile {
+        path: String,
+        old: String,
+        new: String,
+        all: bool,
+    },
+    LoadSkill {
+        name: String,
     },
     /// One of the everyday tools in `tools.rs`, its arguments already checked.
     Ext {
@@ -478,6 +506,12 @@ pub fn verify(call: &ToolCall) -> Result<Action, String> {
         }
         "read_file" => Ok(Action::ReadFile { path: text("path", false)? }),
         "write_file" => Ok(Action::WriteFile { path: text("path", false)?, content: text("content", true)? }),
+        "edit_file" => {
+            let old = text("old", false)?;
+            let all = matches!(args.get("all"), Some(Value::Bool(true))) || args.get("all") == Some(&json!("true"));
+            Ok(Action::EditFile { path: text("path", false)?, old, new: text("new", true)?, all })
+        }
+        "load_skill" => Ok(Action::LoadSkill { name: text("name", false)? }),
         n if crate::tools::is_ext(n) => Ok(Action::Ext { name: n.to_string(), args: crate::tools::check(n, args)? }),
         "" => Err(format!("The tool call has no tool name. The tools are {TOOL_NAMES}.")),
         other => Err(format!("There's no tool called \"{other}\". The tools are {TOOL_NAMES}.")),
@@ -490,6 +524,8 @@ fn example(tool: &str) -> &'static str {
         "store_install" => r#"{"id": "org.videolan.VLC"}"#,
         "read_file" => r#"{"path": "~/notes.txt"}"#,
         "write_file" => r#"{"path": "~/notes.txt", "content": "hello"}"#,
+        "edit_file" => r#"{"path": "~/notes.txt", "old": "hello", "new": "hello world"}"#,
+        "load_skill" => r#"{"name": "apps"}"#,
         n if crate::tools::is_ext(n) => crate::tools::example(n),
         "job_wait" | "job_output" | "job_stop" => r#"{"job": 1}"#,
         "note" => r#"{"text": "the theme is set in ~/.config/gtk-4.0/settings.ini"}"#,
@@ -558,6 +594,7 @@ pub struct Done {
 /// half-finished tool turns in the conversation.
 pub fn run(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui) -> Result<Done> {
     let result = work(session, cancel, ui, &Profile::main());
+    model::set_override(None);
     match &result {
         Ok(done) => session.finish(Ok(&done.answer)),
         Err(e) => {
@@ -572,14 +609,15 @@ pub fn run(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui) -> Resul
 /// What a loop may use: the main agent has every tool and may hand work to a helper; a helper
 /// has a few and a short leash.
 struct Profile {
-    tools: Value,
+    /// `None`: the main agent's set, which follows the tier and the skills loaded.
+    tools: Option<Value>,
     max_steps: usize,
     helpers: bool,
 }
 
 impl Profile {
     fn main() -> Self {
-        Profile { tools: tools(), max_steps: MAX_STEPS, helpers: true }
+        Profile { tools: None, max_steps: MAX_STEPS, helpers: true }
     }
 
     fn research() -> Self {
@@ -590,8 +628,27 @@ impl Profile {
                 all.iter().filter(|t| keep.contains(&t["function"]["name"].as_str().unwrap_or(""))).cloned().collect()
             })
             .unwrap_or_default();
-        Profile { tools: Value::Array(tools), max_steps: RESEARCH_STEPS, helpers: false }
+        Profile { tools: Some(Value::Array(tools)), max_steps: RESEARCH_STEPS, helpers: false }
     }
+}
+
+/// The tools offered this turn. A large model gets them all; a small one the core tools and
+/// those of the skills it loaded, so its prompt stays short. Either may call any tool.
+fn offered(session: &Session, params: &Params) -> Value {
+    let skills = crate::skills::all();
+    let mut keep: Vec<String> = crate::skills::CORE.iter().map(|s| s.to_string()).collect();
+    for s in skills.iter().filter(|s| session.skills.contains(&s.name)) {
+        keep.extend(s.tools.iter().cloned());
+    }
+    let mut out: Vec<Value> = tools()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| params.tier == Tier::Large || keep.iter().any(|k| t["function"]["name"] == k.as_str()))
+        .cloned()
+        .collect();
+    out.push(crate::skills::schema());
+    Value::Array(out)
 }
 
 /// Steps a research helper may take before it has to answer.
@@ -638,7 +695,7 @@ impl Params {
             },
             Tier::Large => Params {
                 tier,
-                gates: 1,
+                gates: 0,
                 result_chars: LARGE_RESULT_CHARS,
                 compact_at: 92,
                 compact_to: 70,
@@ -693,14 +750,10 @@ impl Ui for Muted<'_> {
 }
 
 fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &Profile) -> Result<Done> {
-    let tools = &profile.tools;
-    let reply_only = Value::Array(
-        tools.as_array().into_iter().flatten().filter(|t| t["function"]["name"] == "reply").cloned().collect(),
-    );
-    let tools_chars = tools.to_string().len();
     let info = model::server_info();
-    let params = Params::new(info.tier(), &info.caps);
+    let mut params = Params::new(info.tier(), &info.caps);
     let mut budget = Budget::new(&info.caps, &params);
+    let mut escalated = false;
     let mut watch = Watch::default();
     let mut runs: HashMap<String, usize> = HashMap::new();
     let mut grew = false;
@@ -712,6 +765,27 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &P
     let mut step = 0;
     while step < max_steps(session).min(profile.max_steps.max(MAX_STEPS * usize::from(profile.helpers))) {
         step += 1;
+        // A small local model that is stuck hands the task to the bigger model set up for that.
+        if watch.must_answer()
+            && !escalated
+            && profile.helpers
+            && params.tier == Tier::Small
+            && let Some(big) = model::escalation()
+        {
+            escalated = true;
+            ui.note(&format!("the local model is stuck; handing this task to {}", big.model));
+            crate::diag::log("agent", "ESCALATE", &big.model, &format!("since_progress={}", watch.since_progress));
+            model::set_override(Some(big));
+            let info = model::server_info();
+            params = Params::new(info.tier(), &info.caps);
+            budget = Budget::new(&info.caps, &params);
+            watch = Watch::default();
+        }
+        let tools = &profile.tools.clone().unwrap_or_else(|| offered(session, &params));
+        let reply_only = Value::Array(
+            tools.as_array().into_iter().flatten().filter(|t| t["function"]["name"] == "reply").cloned().collect(),
+        );
+        let tools_chars = tools.to_string().len();
         let answer_now = watch.must_answer();
         if answer_now && !watch.told_to_stop {
             watch.told_to_stop = true;
@@ -896,6 +970,31 @@ mark it blocked with the reason, or update the plan if it no longer applies; the
                     text
                 }
                 Ok(Action::Research { .. }) => "Error: you are the research helper; search and read yourself.".into(),
+                Ok(Action::LoadSkill { name }) => {
+                    show_step(ui, "skill", &name);
+                    session.step_started("skill", &name);
+                    let result = match crate::skills::find(&name) {
+                        Some(sk) => {
+                            if !session.skills.contains(&sk.name) {
+                                session.skills.push(sk.name.clone());
+                            }
+                            let tools = if sk.tools.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\nIts tools are ready: {}.", sk.tools.join(", "))
+                            };
+                            format!("Skill {} loaded.{tools}\n{}", sk.name, sk.body)
+                        }
+                        None => format!(
+                            "Error: there's no skill \"{name}\". Skills: {}.",
+                            crate::skills::all().iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+                        ),
+                    };
+                    let ok = !result.starts_with("Error");
+                    session.step_finished(Some(ok), "");
+                    ui.step_done(ok);
+                    result
+                }
                 Ok(Action::Note { text }) => {
                     show_step(ui, "note", &text);
                     session.step_started("note", &text);
@@ -1201,7 +1300,8 @@ fn ask(
         let new = budget.tokens(chars).saturating_sub(budget.last_prompt).max(1);
         ui.waiting(&format!("reading {} tokens", thousands(new)));
     }
-    let reply = model::stream(&messages, tools, tool_choice, budget.reply, cancel, |event| match event {
+    let parallel = params.tier == Tier::Large;
+    let reply = model::stream(&messages, tools, (tool_choice, parallel), budget.reply, cancel, |event| match event {
         model::Event::Reading { total, cached, done } => {
             let todo = total.saturating_sub(cached).max(1);
             let read = done.saturating_sub(cached).min(todo);
@@ -1462,6 +1562,8 @@ fn describe_action(action: &Action) -> (String, String) {
         Action::StoreInstall { id } => ("store install".into(), id.clone()),
         Action::ReadFile { path } => ("read".into(), path.clone()),
         Action::WriteFile { path, .. } => ("write".into(), path.clone()),
+        Action::EditFile { path, .. } => ("edit".into(), path.clone()),
+        Action::LoadSkill { name } => ("skill".into(), name.clone()),
         Action::Ext { name, args } => crate::tools::describe(name, args),
     }
 }
@@ -1471,7 +1573,7 @@ fn describe_action(action: &Action) -> (String, String) {
 fn approval(action: &Action, label: &str, detail: &str, ui: &mut dyn Ui) -> Option<String> {
     let req = match action {
         Action::Exec { command, .. } => crate::tools::needs_ok_exec(command),
-        Action::WriteFile { path, .. } => crate::tools::needs_ok_write(path),
+        Action::WriteFile { path, .. } | Action::EditFile { path, .. } => crate::tools::needs_ok_write(path),
         Action::Ext { name, args } => crate::tools::needs_ok(name, args),
         _ => None,
     }?;
@@ -1498,6 +1600,7 @@ fn perform(action: &Action, cancel: &AtomicBool, ui: &mut dyn Ui) -> String {
         | Action::Done { .. }
         | Action::Blocked { .. }
         | Action::Reply { .. }
+        | Action::LoadSkill { .. }
         | Action::Research { .. } => "Noted.".into(),
         Action::Exec { command, wait_secs, background } => {
             show_step(ui, if *background { "exec in the background" } else { "exec" }, command);
@@ -1543,6 +1646,10 @@ fn perform(action: &Action, cancel: &AtomicBool, ui: &mut dyn Ui) -> String {
         Action::WriteFile { path, content } => {
             show_step(ui, "write", path);
             write_file(path, content)
+        }
+        Action::EditFile { path, old, new, all } => {
+            show_step(ui, "edit", path);
+            edit_file(path, old, new, *all)
         }
         Action::Ext { name, args } => {
             if let Some(command) = crate::tools::to_exec(name, args) {
@@ -1646,6 +1753,26 @@ fn write_file(path: &str, content: &str) -> String {
     }
     match std::fs::write(&p, content) {
         Ok(()) => format!("Wrote {} bytes to {path}.", content.len()),
+        Err(e) => format!("Error: can't write {path}: {e}"),
+    }
+}
+
+fn edit_file(path: &str, old: &str, new: &str, all: bool) -> String {
+    let text = read_file(path);
+    if text.starts_with("Error") {
+        return text;
+    }
+    let n = text.matches(old).count();
+    if n == 0 {
+        return format!("Error: \"old\" isn't in {path}. Read the file and copy the text exactly, spaces included.");
+    }
+    if n > 1 && !all {
+        return format!(
+            "Error: \"old\" appears {n} times in {path}. Include more lines around it, or set all to true."
+        );
+    }
+    match std::fs::write(expand(path), text.replace(old, new)) {
+        Ok(()) => format!("Replaced {n} place{} in {path}.", if n == 1 { "" } else { "s" }),
         Err(e) => format!("Error: can't write {path}: {e}"),
     }
 }

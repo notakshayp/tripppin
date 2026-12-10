@@ -25,12 +25,14 @@ const SYSTEM_PROMPT: &str = "You are the assistant built into Tripppin, a Linux 
 settings, an app launcher on Super+D). Apps open as windows, tiled. The person's own apps are Ask (this chat), Files, \
 Apps (the app store) and Settings (`tripppin-desktop ask|files|apps|settings`); the terminal is kitty. GUI apps come \
 from Alpine packages or from Flathub (`flatpak --user`). Never say there is no desktop or GUI: you can open windows. \
-You act only through tools, one call per turn. reply talks to the person (an answer, a report of what you \
+You act only through tools. reply talks to the person (an answer, a report of what you \
 did and how you checked it, a question, or what's blocking you) and ends your turn. exec runs shell commands, \
-read_file / write_file work with files, plan / done / blocked keep your task plan, note writes in your notebook, \
-research hands a research question to a helper, and there are typed tools for web_search, web_read, pkg_search, \
-pkg_add, pkg_remove, open_app, sys_info, list_files, service, setting, model_switch, widget_create / widget_update / widget_remove / widget_list / widget_read / \
-widget_reload / widget_logs (home-screen widgets; never edit their files or kill their host) and calendar_add (prefer a typed tool over a raw command when one fits). When they ask you to do \
+read_file / write_file / edit_file work with files (edit_file for a change to part of one), plan / done keep your task \
+plan, note writes in your notebook. More tools come in skills: load_skill apps (pkg_search, pkg_add, pkg_remove, \
+open_app, store_*), web (web_search, web_read, research), widgets (widget_create / update / read / reload / logs / \
+remove / list; never edit widget files or kill their host), system (sys_info, list_files, service, setting, \
+calendar_add, model_switch) or tasks (job_output, job_stop, blocked). Prefer a typed tool over a raw command when one \
+fits. When they ask you to do \
 something, do it with the tools instead of explaining how, check the result, and keep going until it's done or you're \
 truly stuck. Don't ask whether to do what they asked: do it (the system asks them itself before anything \
 risky). Ask only when the request is unclear. pkg_add opens an app it installs; open_app opens one that's already \
@@ -196,9 +198,28 @@ pub fn parse_endpoint(text: &str) -> Option<Endpoint> {
     (!e.url.is_empty()).then_some(e)
 }
 
+thread_local! {
+    /// This thread's agent was handed to another model for the rest of its run.
+    static OVERRIDE: std::cell::RefCell<Option<Endpoint>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Points this thread's requests at `e` instead of the saved choice (`None` to go back).
+pub fn set_override(e: Option<Endpoint>) {
+    OVERRIDE.with(|o| *o.borrow_mut() = e);
+}
+
 /// The other server, when one is set; `None` means the model on this computer.
 pub fn endpoint() -> Option<Endpoint> {
+    if let Some(e) = OVERRIDE.with(|o| o.borrow().clone()) {
+        return Some(e);
+    }
     parse_endpoint(&fs::read_to_string(endpoint_file()).ok()?)
+}
+
+/// The bigger model a stuck local one hands its task to (`~/.config/tripppin/ai-escalate`, the
+/// same format as `ai`), when one is set up.
+pub fn escalation() -> Option<Endpoint> {
+    parse_endpoint(&fs::read_to_string(endpoint_file().with_file_name("ai-escalate")).ok()?)
 }
 
 /// Saves (or, with `None`, forgets) the other server.
@@ -885,7 +906,7 @@ fn log_tail(path: &str, n: usize) -> String {
 pub fn stream(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
-    tool_choice: &str,
+    tool_choice: (&str, bool),
     max_tokens: usize,
     cancel: &AtomicBool,
     on_event: impl FnMut(Event),
@@ -908,7 +929,7 @@ pub fn stream(
 fn request_body(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
-    tool_choice: &str,
+    (tool_choice, parallel): (&str, bool),
     max_tokens: usize,
     remote: Option<&Endpoint>,
 ) -> serde_json::Value {
@@ -939,7 +960,7 @@ fn request_body(
         // the server constrains decoding to the tools' schemas, so a turn can't be prose or
         // broken JSON. "auto" leaves a capable model free to answer in words.
         body["tool_choice"] = tool_choice.into();
-        body["parallel_tool_calls"] = false.into();
+        body["parallel_tool_calls"] = parallel.into();
     }
     if let Some(e) = remote {
         if let Some(map) = body.as_object_mut() {
@@ -1007,7 +1028,7 @@ fn transient_status(status: u16) -> bool {
 fn stream_inner(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
-    tool_choice: &str,
+    tool_choice: (&str, bool),
     max_tokens: usize,
     cancel: &AtomicBool,
     mut on_event: impl FnMut(Event),
@@ -1037,7 +1058,7 @@ fn stream_inner(
 fn stream_once(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
-    tool_choice: &str,
+    tool_choice: (&str, bool),
     max_tokens: usize,
     cancel: &AtomicBool,
     on_event: &mut impl FnMut(Event),
@@ -1200,13 +1221,19 @@ fn error_message(body: &str) -> String {
 /// Sends one question and prints the streamed answer (`trip ask`, for scripts and testing).
 pub fn ask(question: &str) -> Result<()> {
     let mut out = io::stdout().lock();
-    let reply =
-        stream(&[Message::system(), Message::user(question)], None, "required", 4096, &AtomicBool::new(false), |e| {
+    let reply = stream(
+        &[Message::system(), Message::user(question)],
+        None,
+        ("required", false),
+        4096,
+        &AtomicBool::new(false),
+        |e| {
             if let Event::Text(t) = e {
                 let _ = write!(out, "{t}");
                 let _ = out.flush();
             }
-        })?;
+        },
+    )?;
     writeln!(out)?;
     if let Some(note) = reply.stats() {
         if io::stderr().is_terminal() {
@@ -1466,17 +1493,17 @@ mod tests {
             reasoning: Some(true),
             ..Default::default()
         };
-        let b = request_body(&msgs, Some(&tools), "auto", 16_384, Some(&router));
+        let b = request_body(&msgs, Some(&tools), ("auto", false), 16_384, Some(&router));
         assert_eq!(b["tool_choice"], "auto");
         assert_eq!(b["max_tokens"], 16_384);
         assert_eq!(b["reasoning"], serde_json::json!({"effort": "low", "exclude": true}));
         assert!(b.get("chat_template_kwargs").is_none() && b.get("cache_prompt").is_none());
-        let b = request_body(&msgs, Some(&tools), "required", 4_096, Some(&router));
+        let b = request_body(&msgs, Some(&tools), ("required", false), 4_096, Some(&router));
         assert_eq!(b["tool_choice"], "required");
         // Another provider is not sent OpenRouter's setting, and nor is a model that doesn't think.
         let other = Endpoint { url: "https://api.openai.com/v1".into(), reasoning: Some(true), ..router.clone() };
-        assert!(request_body(&msgs, None, "auto", 1, Some(&other)).get("reasoning").is_none());
+        assert!(request_body(&msgs, None, ("auto", false), 1, Some(&other)).get("reasoning").is_none());
         let quiet = Endpoint { reasoning: Some(false), ..router };
-        assert!(request_body(&msgs, None, "auto", 1, Some(&quiet)).get("reasoning").is_none());
+        assert!(request_body(&msgs, None, ("auto", false), 1, Some(&quiet)).get("reasoning").is_none());
     }
 }

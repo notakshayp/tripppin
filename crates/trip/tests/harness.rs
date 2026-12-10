@@ -209,6 +209,9 @@ fn a_large_model_may_answer_in_words_and_gets_its_own_reply_room() {
             assert_eq!(b["max_tokens"], 16_384);
             // Not OpenRouter, so no `reasoning` setting is sent.
             assert!(b.get("reasoning").is_none());
+            // Every tool up front, several per turn.
+            assert_eq!(b["parallel_tool_calls"], true);
+            assert!(b["tools"].to_string().contains("\"pkg_add\""));
         }
         // No plan and nothing dropped: the large model gets no notebook riding on its turns.
         assert!(!messages(&bodies[1]).contains("TASK NOTEBOOK"));
@@ -230,6 +233,32 @@ fn a_small_model_is_made_to_call_tools_and_gets_the_notebook() {
         // The context wasn't reported: a guess of 32K gives a quarter of it to the reply.
         assert!(bodies.iter().all(|b| b["max_tokens"] == 8_192));
         assert!(messages(&bodies[1]).contains("TASK NOTEBOOK"));
+    });
+}
+
+#[test]
+fn a_small_model_loads_skills_and_edits_files_in_place() {
+    isolated("a_small_model_loads_skills_and_edits_files_in_place", || {
+        let file = std::env::temp_dir().join(format!("trip-harness-edit-{}.txt", std::process::id()));
+        std::fs::write(&file, "a = 1\nb = 2\n").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let (url, seen) = server(vec![
+            Turn::Call("load_skill", json!({"name": "apps"})),
+            Turn::Call("edit_file", json!({"path": path, "old": "b = 2", "new": "b = 3"})),
+            Turn::Call("reply", json!({"message": "ok"})),
+        ]);
+        use_server(&url);
+        let mut s = Session::new("test");
+        s.ask("set b to 3");
+        agent::run(&mut s, &AtomicBool::new(false), &mut Quiet).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a = 1\nb = 3\n");
+        let bodies = seen.lock().unwrap();
+        let first = bodies[0]["tools"].to_string();
+        assert!(!first.contains("\"pkg_add\"") && first.contains("\"load_skill\""));
+        assert!(first.len() * 2 < trip::agent::tools().to_string().len(), "core tools are {} chars", first.len());
+        assert!(bodies[1]["tools"].to_string().contains("\"pkg_add\""));
+        assert!(bodies.iter().all(|b| b["parallel_tool_calls"] == false));
+        let _ = std::fs::remove_file(file);
     });
 }
 

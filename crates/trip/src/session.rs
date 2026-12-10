@@ -83,6 +83,9 @@ pub struct Session {
     pub prompt_tokens: u64,
     #[serde(default)]
     pub completion_tokens: u64,
+    /// Skills the model loaded (`load_skill`): their tools stay offered for the session.
+    #[serde(default)]
+    pub skills: Vec<String>,
 }
 
 /// One compaction: when, how much it saved and what went.
