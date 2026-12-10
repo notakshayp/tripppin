@@ -7,7 +7,7 @@ use super::launcher::{self, Launcher};
 use super::notify::{self, Note};
 use super::wm::{self, Ev as WmEv};
 use super::wmui;
-use super::{desk, dock, hypr, overview, short_date, status, systheme};
+use super::{assist, desk, dock, hypr, overview, short_date, status, systheme};
 use crate::kit::{self, El};
 use crate::spring::Spring;
 use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI};
@@ -99,6 +99,8 @@ enum Kind {
     Dictate,
     /// The desktops overview, full screen.
     Overview,
+    /// Shortcut assist: the list of Super combos, shown while Super is held.
+    Assist,
     /// The app launcher, full screen.
     Launcher,
     /// The strip of controls on the focused window.
@@ -169,6 +171,9 @@ struct Shell {
     ov: Option<(Id, overview::Overview)>,
     /// The app launcher, while it is open.
     apps: Option<(Id, Launcher)>,
+    /// Shortcut assist: Super is down and the hold timer runs; its surface and list once shown.
+    assist_wait: bool,
+    assist: Option<(Id, Vec<assist::Group>, Instant)>,
     /// The dock surface when visible (`None` when hidden in Settings -> Desktop).
     dock_id: Option<Id>,
     /// The dock key whose menu is open.
@@ -245,6 +250,8 @@ impl Shell {
             dict_id: None,
             ov: None,
             apps: None,
+            assist_wait: false,
+            assist: None,
             dock_id,
             dock_menu: None,
             wm: wm::Wm::new(),
@@ -471,6 +478,11 @@ enum Msg {
     Ov(overview::Ev),
     /// `tripppin-desktop shell --apps` (or the dock's last key): open the launcher, or close it.
     AppsToggle,
+    /// Super went down or up (from Hyprland), the hold elapsed, or something else ended the list.
+    AssistDown,
+    AssistUp,
+    AssistShow,
+    AssistHide,
     Apps(launcher::Ev),
     /// A right-click on a dock key.
     DockMenu(usize),
@@ -513,6 +525,35 @@ fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
         Msg::Wm(ev) => return wm_update(s, ev),
         Msg::OvToggle => return ov_toggle(s),
         Msg::AppsToggle => return apps_toggle(s),
+        Msg::AssistDown => {
+            s.assist_wait = s.assist.is_none() && s.ov.is_none() && s.apps.is_none() && assist::enabled();
+            return Task::none();
+        }
+        Msg::AssistUp | Msg::AssistHide => {
+            s.assist_wait = false;
+            return s.assist.take().map_or_else(Task::none, |(id, ..)| window::close(id));
+        }
+        Msg::AssistShow => {
+            if !std::mem::take(&mut s.assist_wait) || s.assist.is_some() {
+                return Task::none();
+            }
+            let id = Id::unique();
+            s.surfaces.insert(id, Kind::Assist);
+            s.assist = Some((id, assist::load(), Instant::now()));
+            let settings = NewLayerShellSettings {
+                size: Some((0, 0)),
+                layer: Layer::Overlay,
+                anchor: Anchor::all(),
+                exclusive_zone: Some(-1),
+                keyboard_interactivity: KeyboardInteractivity::Exclusive,
+                namespace: Some("tripppin-assist".into()),
+                ..Default::default()
+            };
+            return Task::done(Msg::NewLayerShell { settings, id });
+        }
+        Msg::HyprEvent if s.assist.as_ref().is_some_and(|a| a.2.elapsed() > std::time::Duration::from_millis(300)) => {
+            return Task::batch([update_main(s, Msg::HyprEvent), update(s, Msg::AssistHide)]);
+        }
         Msg::Apps(ev) => {
             let Some((id, l)) = &mut s.apps else { return Task::none() };
             let id = *id;
@@ -807,6 +848,9 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             }
             if s.dock_id == Some(id) {
                 s.dock_id = None;
+            }
+            if s.assist.as_ref().is_some_and(|a| a.0 == id) {
+                s.assist = None;
             }
             if s.open.as_ref().is_some_and(|o| o.panel == id) {
                 s.open = None;
@@ -1133,10 +1177,25 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
                 "dock-on" => Msg::DockSet(true),
                 "dock-off" => Msg::DockSet(false),
                 "look" => Msg::RefreshLook,
+                "assist-down" => Msg::AssistDown,
+                "assist-up" => Msg::AssistUp,
                 _ => Msg::OvToggle,
             })
         }),
     ];
+    if s.assist_wait {
+        subs.push(iced::time::every(assist::HOLD).map(|_| Msg::AssistShow));
+    }
+    if s.assist.is_some() {
+        subs.push(event::listen_with(|e, _, _| match e {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, repeat: false, .. })
+                if !matches!(key, keyboard::Key::Named(keyboard::key::Named::Super | keyboard::key::Named::Meta)) =>
+            {
+                Some(Msg::AssistHide)
+            }
+            _ => None,
+        }));
+    }
     if let Some((_, o)) = &s.ov {
         subs.push(overview::subscription(o, true).map(Msg::Ov));
     }
@@ -1614,6 +1673,10 @@ fn view(s: &Shell, id: Id) -> El<'_, Msg> {
         Some(Kind::Dictate) => dictate::view(&s.dict, s.p()),
         Some(Kind::Overview) => match &s.ov {
             Some((_, o)) => overview::view(o).map(Msg::Ov),
+            None => Space::new().into(),
+        },
+        Some(Kind::Assist) => match &s.assist {
+            Some((_, g, _)) => assist::view(g, s.p(), Msg::AssistHide),
             None => Space::new().into(),
         },
         Some(Kind::Launcher) => match &s.apps {

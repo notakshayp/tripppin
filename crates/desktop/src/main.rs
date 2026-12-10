@@ -68,6 +68,9 @@ enum What {
         /// Toggle focus mode: the focused window takes the screen, the rest go on a shelf (Super+F).
         #[arg(long)]
         focus: bool,
+        /// Super went `down` or `up` (Hyprland runs this for Shortcut assist).
+        #[arg(long, value_name = "down|up")]
+        assist: Option<String>,
     },
     /// The widget host: the widgets on the desktop (the session starts it).
     Widgets {
@@ -101,7 +104,11 @@ fn main() -> anyhow::Result<()> {
         What::Ask { prompt, widget } => ask::run(prompt, widget),
         What::Files { path } => files::run(path.as_deref()),
         What::Apps { query } => apps::run(query),
-        What::Shell { overview, layouts, apps, focus } => shell::run_with(overview, layouts, apps, focus),
+        What::Shell { assist: Some(a), .. } => {
+            shell::assist_signal(&a);
+            Ok(())
+        }
+        What::Shell { overview, layouts, apps, focus, .. } => shell::run_with(overview, layouts, apps, focus),
         What::Widgets { arrange } => widgets::run(arrange),
         What::Lock => lock::run(),
         What::Installer => installer::run(),
