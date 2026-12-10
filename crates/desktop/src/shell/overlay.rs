@@ -226,6 +226,7 @@ fn sample_overview() -> Option<overview::Data> {
         y,
         w,
         h,
+        ..Default::default()
     };
     Some(overview::Data {
         wins: vec![
@@ -257,7 +258,8 @@ enum KeyMsg {
 }
 
 fn key_boot() -> (KeyApp, Task<KeyMsg>) {
-    (KeyApp(Keypad::new(Mode::load())), crate::shot::take(KeyMsg::Shot))
+    let thumbs = Task::perform(async { layouts::thumbs() }, |t| KeyMsg::Ev(layouts::Ev::Thumbs(t)));
+    (KeyApp(Keypad::new(Mode::load())), Task::batch([thumbs, crate::shot::take(KeyMsg::Shot)]))
 }
 
 fn key_update(a: &mut KeyApp, m: KeyMsg) -> Task<KeyMsg> {

@@ -4,6 +4,7 @@
 // The drawing is Linux-only; on other systems the parts it uses (and their tests) still build.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+mod assist;
 mod desk;
 mod dictate;
 mod dock;
@@ -66,6 +67,11 @@ pub fn run() -> anyhow::Result<()> {
 pub fn run() -> anyhow::Result<()> {
     eprintln!("the shell runs on Linux (Wayland)");
     std::process::exit(1);
+}
+
+/// Tells the running shell that Super went `down` or `up` (Shortcut assist).
+pub fn assist_signal(state: &str) {
+    overview::signal("tripppin-shell", &format!("assist-{state}"));
 }
 
 /// What `tripppin-desktop shell` was asked: the shell itself, or one of its overlays.

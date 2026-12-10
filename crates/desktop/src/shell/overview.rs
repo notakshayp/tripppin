@@ -14,7 +14,9 @@ use crate::theme::Caps;
 use crate::theme::{Mode, Palette, label_bold, label_font, ui_bold};
 use iced::futures::{SinkExt, StreamExt};
 use iced::widget::{Space, button, column, container, image, mouse_area, pin, responsive, row, stack, svg, text};
-use iced::{Alignment, Background, Border, Color, Length, Padding, Point, Size, Subscription, event, keyboard, mouse};
+use iced::{
+    Alignment, Background, Border, Color, Element, Length, Padding, Point, Size, Subscription, event, keyboard, mouse,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -38,6 +40,9 @@ pub struct Win {
     pub class: String,
     pub title: String,
     pub workspace: i64,
+    /// Hyprland's stable id, which `grim -T` takes to capture the window.
+    pub stable: String,
+    pub thumb: Option<PathBuf>,
     pub x: f32,
     pub y: f32,
     pub w: f32,
@@ -72,6 +77,8 @@ pub fn parse_wins(s: &str) -> Vec<Win> {
                 class,
                 title: title.into(),
                 workspace: c["workspace"]["id"].as_i64().unwrap_or(0),
+                stable: c["stableId"].as_str().unwrap_or_default().into(),
+                thumb: None,
                 x: n(c, "at", 0),
                 y: n(c, "at", 1),
                 w: n(c, "size", 0),
@@ -80,6 +87,49 @@ pub fn parse_wins(s: &str) -> Vec<Win> {
         })
         .filter(|w| !w.class.is_empty() && w.workspace > 0)
         .collect()
+}
+
+/// A window's last capture and when it was taken, by stable id.
+static THUMBS: std::sync::Mutex<Vec<(String, Instant, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+static SHOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Gives every window a live picture of itself, taken with `grim -T` (the compositor's own toplevel
+/// capture, so it works for our windows, for ones on other desktops and under the overlay).
+/// A picture is reused for 2 s; a fresh one gets a new file name so the image cache never serves a stale one.
+fn capture(wins: &mut [Win]) {
+    let dir =
+        std::env::var_os("XDG_RUNTIME_DIR").map_or_else(std::env::temp_dir, PathBuf::from).join("tripppin-thumbs");
+    let _ = std::fs::create_dir_all(&dir);
+    let now = Instant::now();
+    let old = THUMBS.lock().map(|t| t.clone()).unwrap_or_default();
+    let mut at = vec![now; wins.len()];
+    std::thread::scope(|s| {
+        for (w, at) in wins.iter_mut().zip(at.iter_mut()).filter(|(w, _)| !w.stable.is_empty()) {
+            if let Some((_, t, p)) =
+                old.iter().find(|(id, t, _)| *id == w.stable && now.duration_since(*t) < Duration::from_secs(2))
+            {
+                (w.thumb, *at) = (Some(p.clone()), *t);
+                continue;
+            }
+            let n = SHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = dir.join(format!("{}-{n}.jpg", w.stable));
+            s.spawn(move || {
+                let ok = std::process::Command::new("grim")
+                    .args(["-T", &w.stable, "-s", "0.75", "-t", "jpeg", "-q", "80"])
+                    .arg(&path)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                w.thumb = ok.then_some(path);
+            });
+        }
+    });
+    let keep: Vec<_> = wins.iter().zip(at).filter_map(|(w, t)| Some((w.stable.clone(), t, w.thumb.clone()?))).collect();
+    for (_, _, p) in old.iter().filter(|(_, _, p)| !keep.iter().any(|k| k.2 == *p)) {
+        let _ = std::fs::remove_file(p);
+    }
+    if let Ok(mut t) = THUMBS.lock() {
+        *t = keep;
+    }
 }
 
 /// The focused monitor's logical size (pixels divided by its scale).
@@ -95,7 +145,8 @@ pub fn parse_monitor(s: &str) -> (f32, f32) {
 
 /// Asks Hyprland; `None` when it isn't running.
 pub fn fetch() -> Option<Data> {
-    let wins = parse_wins(&hypr::request("j/clients").ok()?);
+    let mut wins = parse_wins(&hypr::request("j/clients").ok()?);
+    capture(&mut wins);
     let workspaces = hypr::parse_workspaces(&hypr::request("j/workspaces").ok()?);
     let current = hypr::parse_active_workspace(&hypr::request("j/activeworkspace").ok()?);
     let monitor = parse_monitor(&hypr::request("j/monitors").ok()?);
@@ -418,6 +469,16 @@ fn icon<'a, M: 'a>(path: Option<&PathBuf>, size: f32, a: f32) -> El<'a, M> {
     }
 }
 
+/// A window's picture, filling its tile from the top left.
+fn live<'a, M: 'a>(path: &PathBuf, a: f32) -> El<'a, M> {
+    image(image::Handle::from_path(path))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .content_fit(iced::ContentFit::Fill)
+        .opacity(a)
+        .into()
+}
+
 pub fn view(o: &Overview) -> El<'_, Ev> {
     let p = o.mode.palette();
     let d = &o.data;
@@ -535,12 +596,15 @@ fn card<'a>(o: &'a Overview, p: &'static Palette, id: i64, new: bool, t: f32) ->
         let mut layers = stack![Space::new().width(Length::Fill).height(Length::Fill)];
         for (c, (x, y, ww, hh)) in wins.iter().zip(spots) {
             let ic = d.icons.get(&c.class.to_lowercase()).and_then(|i| i.as_ref());
-            let mini = container(
+            let label =
                 row![icon(ic, 14.0, t), text(c.class.caps()).font(label_font()).size(9).color(fade(p.muted, t))]
                     .spacing(6)
-                    .align_y(Alignment::Center),
-            )
-            .padding(6)
+                    .align_y(Alignment::Center);
+            let mini = container(match &c.thumb {
+                Some(path) => Element::from(live(path, t)),
+                None => label.into(),
+            })
+            .padding(if c.thumb.is_some() { 0 } else { 6 })
             .width((ww - 4.0).max(8.0))
             .height((hh - 4.0).max(8.0))
             .clip(true)
@@ -617,19 +681,22 @@ fn big_view<'a>(o: &'a Overview, p: &'static Palette, size: Size) -> El<'a, Ev> 
         .width(Length::Fill)
         .align_y(Alignment::Center)
         .style(move |_| fill(fade(bg, tile_a)));
-        let title =
-            container(text(c.title.clone()).font(label_font()).size(10.5).color(fade(p.muted, tile_a))).padding(10);
-        let win = mouse_area(
-            container(column![strip, title]).width((ww - 8.0).max(20.0)).height((hh - 8.0).max(20.0)).style(
+        let body: El<'_, Ev> = match &c.thumb {
+            Some(path) => live(path, tile_a),
+            None => container(text(c.title.clone()).font(label_font()).size(10.5).color(fade(p.muted, tile_a)))
+                .padding(10)
+                .into(),
+        };
+        let win =
+            mouse_area(container(column![strip, body]).width((ww - 8.0).max(20.0)).height((hh - 8.0).max(20.0)).style(
                 move |_| container::Style {
                     background: Some(Background::Color(fade(p.panel, tile_a))),
                     border: outline(fade(edge, tile_a)),
                     ..Default::default()
                 },
-            ),
-        )
-        .interaction(if lifted { mouse::Interaction::Grabbing } else { mouse::Interaction::Grab })
-        .on_press(Ev::PressWin { addr: c.address.clone(), label: short, from_ws: c.workspace });
+            ))
+            .interaction(if lifted { mouse::Interaction::Grabbing } else { mouse::Interaction::Grab })
+            .on_press(Ev::PressWin { addr: c.address.clone(), label: short, from_ws: c.workspace });
         layers = layers.push(container(win).padding(Padding {
             left: 8.0 + x + 4.0,
             top: 8.0 + y + 4.0,
