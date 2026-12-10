@@ -46,4 +46,5 @@ for p in $pids; do
 	d=$((a - b))
 	if [ "$d" -gt "${SMOKE_MAX_TICKS:-1200}" ]; then bad "idle cpu pid $p used $d ticks in 10s"; else ok "pid $p alive, $d ticks"; fi
 done
+[ "$fails" = 0 ] || tail -n 30 /run/user/*/hyprland.log 2>/dev/null | sed "s/^/SMOKE log /"
 if [ "$fails" = 0 ]; then say "SMOKE-PASS"; else say "SMOKE-FAIL $fails"; fi
