@@ -1133,7 +1133,7 @@ fn full_view(s: &Apps) -> El<'_, Msg> {
         };
         column![tabs(s, size.width < 900.0, p), kit::rule(p.line_strong), list, footer(s, p)].into()
     });
-    container(column![kit::title_strip(6, "Apps", s.focused, Msg::Win, p), body])
+    container(body)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })

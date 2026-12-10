@@ -204,17 +204,14 @@ pub fn enforce_limit(address: &str) -> Option<(i64, i64)> {
 
 // ---- who gets controls -----------------------------------------------------------------------
 
-/// Our own apps draw their own title strip.
-pub fn is_own(class: &str, title: &str) -> bool {
-    let first = title.split_whitespace().next().unwrap_or_default();
-    class.starts_with("tripppin")
-        || (class.is_empty()
-            && ["Ask", "Files", "Apps", "Settings", "Install"].iter().any(|t| first.eq_ignore_ascii_case(t)))
+/// The quick-ask popup and the installer: ours, but not windows to close or tile by hand.
+fn is_popup(title: &str) -> bool {
+    title == "Ask quick" || title.starts_with("Install")
 }
 
-/// A window the controls strip is for: not ours, on a real desktop, not fullscreen.
+/// A window the controls strip is for (ours and others alike): on a real desktop, not fullscreen.
 pub fn wants_controls(w: &Win) -> bool {
-    w.ws > 0 && w.fullscreen != 2 && !is_own(&w.class, &w.title)
+    w.ws > 0 && w.fullscreen != 2 && !is_popup(&w.title)
 }
 
 /// The tile under a point, other than `src`, on `ws`.
@@ -650,11 +647,9 @@ mod tests {
     }
 
     #[test]
-    fn our_apps_get_no_controls() {
-        assert!(is_own("tripppin-desktop", "Files"));
-        assert!(is_own("", "Settings"));
-        assert!(!is_own("kitty", "Files"));
-        assert!(!wants_controls(&Win { class: "tripppin-desktop".into(), ws: 1, ..Default::default() }));
+    fn controls_for_every_app_but_popups() {
+        assert!(wants_controls(&Win { class: "tripppin-desktop".into(), ws: 1, ..Default::default() }));
+        assert!(!wants_controls(&Win { title: "Ask quick".into(), ws: 1, ..Default::default() }));
         assert!(wants_controls(&win("0x1", 1, (0, 0), (1, 1))));
     }
 

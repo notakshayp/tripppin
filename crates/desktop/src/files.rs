@@ -1642,17 +1642,11 @@ fn full_view(s: &Files) -> El<'_, Msg> {
     if det > 0.0 {
         body = body.push(kit::vrule(p.line)).push(details(s, p));
     }
-    container(column![
-        kit::title_strip(2, "Files", s.focused, Msg::Win, p),
-        tabs(s, p),
-        toolbar(s, p),
-        kit::rule(p.line),
-        body.height(Length::Fill)
-    ])
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
-    .into()
+    container(column![tabs(s, p), toolbar(s, p), kit::rule(p.line), body.height(Length::Fill)])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
+        .into()
 }
 
 fn tabs<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {

@@ -377,7 +377,7 @@ fn full_view(s: &Settings) -> El<'_, Msg> {
         kit::set_layout(content < 560.0, content < 640.0);
         row![nav(s, p, rail), kit::vrule(p.line), page(s, p, content < 560.0)].height(Length::Fill).into()
     });
-    container(column![kit::title_strip(5, "Settings", s.focused, Msg::Win, p), body])
+    container(body)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })

@@ -44,7 +44,6 @@ const KEYS: [(&str, &str, &str); 3] = [
 #[derive(Clone, Debug)]
 pub enum Msg {
     Look(Mode),
-    Win(kit::Win),
     Ev(kit::WinEvent),
     Go(usize),
     Wifi(wifi::Msg),
@@ -117,7 +116,6 @@ pub fn run(force: bool) -> anyhow::Result<()> {
 fn update(a: &mut App, m: Msg) -> Task<Msg> {
     match m {
         Msg::Look(m) => a.mode = m,
-        Msg::Win(w) => return kit::win_task(w),
         Msg::Ev(kit::WinEvent::Focus(f)) => a.focused = f,
         Msg::Ev(_) => {}
         Msg::Go(i) => a.step = i.min(STEPS.len() - 1),
@@ -215,7 +213,7 @@ fn view(a: &App) -> El<'_, Msg> {
     ]
     .width(Length::Fill);
     let all = row![container(nav).padding(Padding { top: 8.0, ..Padding::ZERO }), kit::vrule(p.line), body];
-    container(column![kit::title_strip(0, "Set up", a.focused, Msg::Win, p), all])
+    container(all)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })

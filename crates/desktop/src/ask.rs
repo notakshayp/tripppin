@@ -1447,7 +1447,7 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
         column![tab_bar(a, narrow, size.width, p), kit::rule(p.line_strong), container(inner).height(Length::Fill)]
             .into()
     });
-    let base = container(column![kit::title_strip(1, "Ask", a.win_focus, Msg::Win, p), body])
+    let base = container(body)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() });
