@@ -518,6 +518,11 @@ fn hypr(args: &[&str]) {
     });
 }
 
+/// Brings this program's window to the front and gives it the keyboard.
+pub fn focus_self() {
+    hypr(&["focuswindow", &format!("pid:{}", std::process::id())]);
+}
+
 /// Does what a window key asks. Close and Drag go through iced; the rest through Hyprland.
 pub fn win_task<M: Send + 'static>(w: Win) -> Task<M> {
     match w {

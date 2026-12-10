@@ -733,7 +733,7 @@ fn in_use<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             let (led, why) = match &u.status {
                 Some(None) => (p.spark, None),
                 Some(Some(why)) => (p.signal, Some(why.clone())),
-                None => (p.dim, None),
+                None => (p.spark, None),
             };
             let provider = if u.provider.is_empty() { name.as_str() } else { u.provider.as_str() };
             let words = format!(
