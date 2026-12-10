@@ -423,8 +423,18 @@ fn connect() -> Option<UnixStream> {
     if std::env::var_os("TRIPPPIN_NO_DAEMON").is_some() {
         return None;
     }
-    if let Ok(s) = UnixStream::connect(&path) {
-        return Some(s);
+    // Where the tripd service is installed it respawns within a second or two (after an
+    // upgrade, say): wait for it rather than start a second copy.
+    let wait = if std::path::Path::new("/run/openrc/started/tripd").exists() { 4 } else { 0 };
+    let t = Instant::now();
+    loop {
+        if let Ok(s) = UnixStream::connect(&path) {
+            return Some(s);
+        }
+        if t.elapsed() >= Duration::from_secs(wait) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
     use std::os::unix::process::CommandExt;
     let spawned = std::process::Command::new(trip_bin())
