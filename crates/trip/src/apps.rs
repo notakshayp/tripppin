@@ -139,9 +139,10 @@ fn pick(all: &[Entry], query: &str) -> Result<Entry, String> {
 
 /// Opens `e` in the session and waits for its window. `Ok` says it's on screen.
 pub fn open(e: &Entry) -> Result<String, String> {
-    if std::env::var_os("SWAYSOCK").is_none()
-        && std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none()
-        && std::env::var_os("WAYLAND_DISPLAY").is_none()
+    use crate::daemon::env_var;
+    if env_var("SWAYSOCK").is_none()
+        && env_var("HYPRLAND_INSTANCE_SIGNATURE").is_none()
+        && env_var("WAYLAND_DISPLAY").is_none()
     {
         return Err("there's no screen session here (this is a text console), so apps can't open.".into());
     }
@@ -158,6 +159,7 @@ pub fn open(e: &Entry) -> Result<String, String> {
     // Its own process group, so it outlives trip; the session's environment comes with it.
     let mut child = std::process::Command::new("sh")
         .args(["-c", &format!("exec {}", e.exec)])
+        .envs(crate::daemon::session_env())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(log)
@@ -212,7 +214,7 @@ struct Window {
 }
 
 fn windows() -> Option<Vec<Window>> {
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+    if crate::daemon::env_var("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         let out =
             crate::quiet::run(crate::quiet::command("hyprctl").args(["clients", "-j"]), Duration::from_secs(5)).ok()?;
         return Some(hypr_windows(&serde_json::from_slice::<Value>(&out.stdout).ok()?));
@@ -273,7 +275,7 @@ fn is_of(w: &Window, e: &Entry) -> bool {
 /// Brings `e`'s window to the front when it already has one.
 fn focus_existing(e: &Entry) -> Option<String> {
     let w = windows()?.into_iter().find(|w| is_of(w, e))?;
-    let mut cmd = if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+    let mut cmd = if crate::daemon::env_var("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
         let mut c = crate::quiet::command("hyprctl");
         c.args(["dispatch", "focuswindow", &format!("pid:{}", w.pid)]);
         c

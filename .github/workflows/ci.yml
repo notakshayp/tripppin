@@ -1,9 +1,12 @@
 name: ci
 
 on:
+  # Docs, the site and brand assets can't break the build: don't spend minutes on them.
   pull_request:
+    paths-ignore: ["docs/**", "site/**", "brand/**", "**.md"]
   push:
     branches: [main]
+    paths-ignore: ["docs/**", "site/**", "brand/**", "**.md"]
   merge_group:
   schedule:
     - cron: "0 5 * * 1" # weekly: catch newly published advisories
@@ -37,13 +40,26 @@ jobs:
           sudo apt-get install -yq --no-install-recommends pkg-config clang libclang-dev \
             libwayland-dev libxkbcommon-dev libpam0g-dev wayland-protocols meson ninja-build \
             libgtk-4-dev libwebkitgtk-6.0-dev
-          # Ubuntu 24.04 doesn't package gtk4-layer-shell: build the release Alpine ships.
+      - name: gtk4-layer-shell cache
+        id: gls
+        uses: actions/cache@v4
+        with:
+          path: /tmp/gls-root
+          key: gtk4-layer-shell-1.3.0-${{ runner.os }}-${{ runner.arch }}-${{ matrix.os }}
+      - name: Build gtk4-layer-shell
+        # Ubuntu 24.04 doesn't package it: build the release Alpine ships, once (then cached).
+        if: steps.gls.outputs.cache-hit != 'true'
+        run: |
           curl -sfL -o /tmp/gls.tar.gz https://github.com/wmww/gtk4-layer-shell/archive/refs/tags/v1.3.0.tar.gz
           echo "1ebb01ab14e98afd1727f68f64981c37bd23305b1f131f5667c02b94cf593192  /tmp/gls.tar.gz" | sha256sum -c
           tar -xzf /tmp/gls.tar.gz -C /tmp
           cd /tmp/gtk4-layer-shell-1.3.0
           meson setup build --prefix=/usr -Dintrospection=false -Dvapi=false -Dexamples=false -Ddocs=false -Dtests=false
-          sudo ninja -C build install
+          DESTDIR=/tmp/gls-root ninja -C build install
+      - name: Install gtk4-layer-shell
+        run: |
+          sudo cp -a /tmp/gls-root/. /
+          sudo ldconfig
       - name: Format
         run: cargo fmt --all --check
       - name: Lint
@@ -53,6 +69,36 @@ jobs:
       - name: Run trip hw on the runner
         run: cargo run --locked -q -p trip -- hw
 
+
+  shell:
+    name: shell scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Syntax and shellcheck
+        run: |
+          files=$(git ls-files 'alpine/*.sh' 'alpine/mkimage/*.sh' 'scripts/*.sh' \
+            alpine/packages/tripppin-base/{install.sh,trip-update,session,live-installer,audio,autologin,setup-user,profile.sh,smoke,autoinstall,grub-snapshots,tripppin-base.post-install} \
+            'alpine/packages/tripppin-base/*.initd')
+          for f in $files; do sh -n "$f" || exit 1; done
+          # openrc-run scripts are sh with a different shebang and functions the init system calls.
+          shellcheck --shell=sh --severity=error $files
+
+  musl:
+    name: alpine (musl) build and ui smoke
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v4
+        with:
+          path: alpine/out/shot-cache
+          key: musl-${{ hashFiles('Cargo.lock') }}
+          restore-keys: musl-
+      # Builds the desktop for Alpine, then opens ask/files/apps/settings headless at 1280x720 and 1920x1080.
+      - name: Build and take a --shot of each app
+        env:
+          PODMAN_CONNECTION: local
+        run: alpine/shot-smoke.sh x86_64
 
   deny:
     name: vulnerabilities and licenses

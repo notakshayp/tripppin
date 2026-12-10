@@ -5,8 +5,10 @@
 pub mod agent;
 pub mod apk;
 pub mod apps;
+pub mod automations;
 pub mod builtins;
 pub mod caps;
+pub mod daemon;
 pub mod diag;
 pub mod dictate;
 pub mod install;
@@ -20,6 +22,7 @@ pub mod permissions;
 pub mod providers;
 pub mod quiet;
 pub mod session;
+pub mod skills;
 pub mod steps;
 pub mod store;
 pub mod sysx;

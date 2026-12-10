@@ -83,6 +83,9 @@ pub struct Session {
     pub prompt_tokens: u64,
     #[serde(default)]
     pub completion_tokens: u64,
+    /// Skills the model loaded (`load_skill`): their tools stay offered for the session.
+    #[serde(default)]
+    pub skills: Vec<String>,
 }
 
 /// One compaction: when, how much it saved and what went.
@@ -199,17 +202,24 @@ impl Session {
     /// Marks step `n` (from 1) done, noting how it was checked. The message is for the model:
     /// what's next, or what was wrong.
     pub fn finish_step(&mut self, n: usize, check: &str) -> Result<String, String> {
+        // A short task needs no plan: the check is kept as a note instead of failing the call.
         if self.plan.is_empty() {
-            return Err("There's no plan yet. Write one with the plan tool first.".into());
+            self.notes.push(format!("checked: {check}"));
+            return Ok(
+                "Noted (there's no plan, which is fine for a short task). Carry on, or reply if it's done.".into()
+            );
         }
         let len = self.plan.len();
         let Some(step) = n.checked_sub(1).and_then(|i| self.plan.get_mut(i)) else {
             return Err(format!("There's no step {n}; the plan has steps 1 to {len}."));
         };
         if step.settled() {
-            return Err(format!(
-                "Step {n} is already {}. Work on the next one.",
-                if step.done { "done" } else { "blocked" }
+            let next = self.current_step().map_or("Every step is settled; reply to the person.".into(), |(m, s)| {
+                format!("Now step {m}: {}", s.text)
+            });
+            return Ok(format!(
+                "Step {n} was already {}. {next}",
+                if self.plan[n - 1].done { "done" } else { "blocked" }
             ));
         }
         step.done = true;
@@ -289,6 +299,17 @@ impl Session {
                 let answer = if t.answer.is_empty() { &t.error } else { &t.answer };
                 let answer: String = answer.lines().next().unwrap_or("").chars().take(120).collect();
                 out.push_str(&format!("- {} → {answer}\n", one_line(&t.request, 120)));
+            }
+        }
+        // After an interruption ("continue"), where the last request got to.
+        if let Some(prev) = self.turns.len().checked_sub(2).map(|i| &self.turns[i]).filter(|t| t.ok == Some(false)) {
+            out.push_str(&format!(
+                "The previous request ({}) was interrupted: {}. Its last steps:\n",
+                one_line(&prev.request, 120),
+                one_line(&prev.error, 160)
+            ));
+            for s in &prev.steps[prev.steps.len().saturating_sub(4)..] {
+                out.push_str(&format!("  - {}\n", step_line(s)));
             }
         }
         out.push_str(&format!("Request: {}\n", turn.request));
@@ -554,7 +575,7 @@ mod tests {
         assert_eq!(s.current_step().map(|(n, _)| n), Some(1));
         let next = s.finish_step(1, "gsettings has color-scheme").unwrap();
         assert!(next.contains("Now step 2: switch it to dark"));
-        assert!(s.finish_step(1, "x").unwrap_err().contains("already done"));
+        assert!(s.finish_step(1, "x").unwrap().contains("already done. Now step 2"));
         assert!(s.finish_step(9, "x").unwrap_err().contains("steps 1 to 3"));
         let nb = s.notebook_with(&["you've been on step 2 a while".into()]);
         assert!(nb.contains("1. [done] find the theme setting"));
@@ -571,7 +592,7 @@ mod tests {
         s.finish_step(2, "ok").unwrap();
         s.ask("thanks");
         assert!(s.plan.is_empty());
-        assert!(s.finish_step(1, "x").unwrap_err().contains("no plan"));
+        assert!(s.finish_step(1, "x").unwrap().contains("no plan"));
     }
 
     #[test]

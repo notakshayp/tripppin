@@ -278,7 +278,7 @@ fn update(s: &mut Apps, m: Msg) -> Task<Msg> {
                 tasks.push(Task::future(blocking(move || Msg::Installed(Box::new(load_installed(&cat_inst))))));
             }
             // No Flathub catalogue yet: fetch it once so Flathub apps show up.
-            if s.cat.apps.is_empty() && !b.fetched && apk::which("flatpak") {
+            if s.cat.apps.is_empty() && !b.fetched && apk::which("flatpak") && trip::install::online() {
                 s.status = "fetching the Flathub catalogue".into();
                 let q = s.query.clone();
                 tasks.push(Task::future(blocking(move || {
@@ -959,7 +959,7 @@ fn load_updates(installed: &[Row], has_flats: bool) -> Vec<Row> {
             .collect::<HashSet<String>>()
         });
         let f = s.spawn(|| {
-            if !has_flats {
+            if !has_flats || !trip::install::reachable() {
                 return HashSet::new();
             }
             quiet::text(

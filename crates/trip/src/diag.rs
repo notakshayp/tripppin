@@ -1,8 +1,10 @@
-//! OS-level debug log and profiler (`TRIPPPIN_DEBUG=1` or `~/.config/tripppin/debug`).
+//! OS-level debug log and profiler: `--debug`, `TRIP_DEBUG=1` / `TRIPPPIN_DEBUG=1`, or
+//! `~/.config/tripppin/debug` (`trip debug on`, or the toggle in Settings).
 //!
 //! Zero cost when off (one atomic check, refreshed once a second so `trip debug on/off` takes
 //! effect in already-running `tripppin-desktop` and `tripppin-widgets` processes immediately).
-//! Logs go to `$XDG_RUNTIME_DIR/tripppin-debug/os-loop.log` with a 2 MiB rotation cap.
+//! Each program writes its own file in `~/.local/state/tripppin/logs/` (`agent.log` for trip
+//! and tripd, `desktop.log`, `widgets.log`), rotated at 2 MiB. Keys and tokens are redacted.
 
 use crate::{paths, timex};
 use std::fs::{self, OpenOptions};
@@ -18,6 +20,14 @@ const REFRESH_SECS: u64 = 1;
 static LEVEL: AtomicU8 = AtomicU8::new(0);
 static CHECKED_AT: AtomicU64 = AtomicU64::new(0);
 static LOG_LOCK: Mutex<()> = Mutex::new(());
+/// Set by `--debug`: on for this process whatever the files say (1 on, 2 verbose).
+static FORCED: AtomicU8 = AtomicU8::new(0);
+
+/// Turns debug logging on for this process only (`--debug`).
+pub fn force(level: u8) {
+    FORCED.store(level, Ordering::Relaxed);
+    refresh();
+}
 
 fn now_epoch_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())
@@ -37,7 +47,11 @@ fn parse_flag(s: &str) -> u8 {
 }
 
 fn detect_level() -> u8 {
-    if let Ok(v) = std::env::var("TRIPPPIN_DEBUG") {
+    let forced = FORCED.load(Ordering::Relaxed);
+    if forced > 0 {
+        return forced;
+    }
+    if let Ok(v) = std::env::var("TRIPPPIN_DEBUG").or_else(|_| std::env::var("TRIP_DEBUG")) {
         let lvl = parse_flag(&v);
         if lvl > 0 {
             return lvl;
@@ -82,18 +96,68 @@ pub fn refresh() -> u8 {
 }
 
 pub fn log_dir() -> PathBuf {
-    if let Some(run) = std::env::var_os("XDG_RUNTIME_DIR") {
-        return PathBuf::from(run).join("tripppin-debug");
-    }
-    let user_run = PathBuf::from(format!("/run/user/{}", crate::quiet::my_uid()));
-    if user_run.is_dir() {
-        return user_run.join("tripppin-debug");
-    }
-    PathBuf::from("/tmp").join("tripppin-debug")
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("tripppin/logs")
 }
 
+/// This program's log: named after it, so each one's lines stay apart.
 pub fn log_path() -> PathBuf {
-    log_dir().join("os-loop.log")
+    static NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    let name = NAME.get_or_init(|| {
+        let exe = std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()));
+        match exe.as_deref() {
+            Some("tripppin-desktop") => "desktop",
+            Some("tripppin-widgets") => "widgets",
+            _ => "agent",
+        }
+    });
+    log_dir().join(format!("{name}.log"))
+}
+
+/// Hides secrets in a log line: bearer tokens, `key=` values, API-key-looking words and the
+/// configured cloud key itself.
+pub fn redact(text: &str) -> String {
+    static KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let key = KEY.get_or_init(|| crate::model::endpoint().map(|e| e.key).filter(|k| k.len() >= 8));
+    let mut out = match key {
+        Some(k) => text.replace(k.as_str(), "[key]"),
+        None => text.to_string(),
+    };
+    let words: Vec<String> = out
+        .split_inclusive(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',')
+        .map(|w| {
+            let core = w.trim_end_matches(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',');
+            let tail = &w[core.len()..];
+            let lower = core.to_ascii_lowercase();
+            let secret = ["sk-", "sk_", "gsk_", "xai-", "hf_", "ghp_", "aiza"].iter().any(|p| lower.starts_with(p))
+                && core.len() >= 16;
+            match core.split_once('=') {
+                Some((k, v))
+                    if ["key", "token", "password", "api_key", "apikey"].contains(&k.to_ascii_lowercase().as_str())
+                        && !v.is_empty() =>
+                {
+                    format!("{k}=[redacted]{tail}")
+                }
+                _ if secret => format!("[redacted]{tail}"),
+                _ => w.to_string(),
+            }
+        })
+        .collect();
+    out = words.concat();
+    let mut res = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(i) = rest.to_ascii_lowercase().find("bearer ") {
+        res.push_str(&rest[..i + 7]);
+        let after = &rest[i + 7..];
+        let end = after.find(|c: char| c.is_whitespace() || c == '"').unwrap_or(after.len());
+        res.push_str("[redacted]");
+        rest = &after[end..];
+    }
+    res.push_str(rest);
+    res
 }
 
 /// Formats UTC `YYYY-MM-DD HH:MM:SS.mmm` for uniform cross-process sorting without spawning `date`.
@@ -130,7 +194,7 @@ pub fn log(component: &str, kind: &str, event: &str, detail: &str) {
     }
     let ts = format_ts(now_epoch_ms());
     let pid = std::process::id();
-    let clean = |s: &str| s.replace(['\n', '\r'], " ");
+    let clean = |s: &str| redact(&s.replace(['\n', '\r'], " "));
     let line = if detail.is_empty() {
         format!("[{ts}] pid={pid} [{component}] {kind} {}", clean(event))
     } else {
@@ -209,23 +273,33 @@ pub fn set_enabled(on: bool, is_verbose: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn log_files() -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(log_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.to_string_lossy().ends_with(".log") || p.to_string_lossy().ends_with(".log.1"))
+        .collect();
+    files.sort();
+    files
+}
+
 pub fn clear_logs() -> io::Result<()> {
-    let dir = log_dir();
-    for name in ["os-loop.log", "os-loop.log.1"] {
-        let p = dir.join(name);
-        if p.exists() {
-            fs::remove_file(p)?;
-        }
+    for p in log_files() {
+        fs::remove_file(p)?;
     }
     Ok(())
 }
 
+/// The newest `lines` lines of every program's log, merged in time order.
 pub fn tail(lines: usize) -> String {
-    let path = log_path();
-    let Ok(text) = fs::read_to_string(&path) else {
-        return String::new();
-    };
-    let all: Vec<&str> = text.lines().collect();
+    let mut all: Vec<String> = log_files()
+        .iter()
+        .filter(|p| !p.to_string_lossy().ends_with(".1"))
+        .flat_map(|p| fs::read_to_string(p).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>())
+        .collect();
+    all.sort();
     let start = all.len().saturating_sub(lines);
     all[start..].join("\n")
 }
@@ -242,6 +316,15 @@ mod tests {
         assert_eq!(parse_flag("on"), 1);
         assert_eq!(parse_flag("2"), 2);
         assert_eq!(parse_flag("verbose"), 2);
+    }
+
+    #[test]
+    fn hides_keys() {
+        let line = r#"Authorization: Bearer sk-or-v1-abcdef0123456789 key=hunter2 {"error":"bad key sk-ant-0123456789abcdef"}"#;
+        let r = redact(line);
+        assert!(!r.contains("abcdef0123456789") && !r.contains("hunter2") && !r.contains("sk-ant-0123"), "{r}");
+        assert!(r.contains("Bearer [redacted]"));
+        assert_eq!(redact("status=429 ms=120"), "status=429 ms=120");
     }
 
     #[test]

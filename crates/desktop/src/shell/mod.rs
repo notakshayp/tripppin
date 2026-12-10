@@ -13,6 +13,8 @@ mod layouts;
 mod notify;
 mod overlay;
 pub(crate) mod overview;
+#[cfg(test)]
+mod parity_tests;
 mod status;
 mod systheme;
 #[cfg(target_os = "linux")]
@@ -89,7 +91,35 @@ pub fn run_with(overview: bool, layouts: bool, apps: bool, focus: bool) -> anyho
         }
         return overlay::run_overview();
     }
+    if std::env::var_os("TRIPPPIN_SHELL_CHILD").is_none() && supervise() {
+        return Ok(());
+    }
     run()
+}
+
+/// Runs the shell as a child and restarts it after a crash (gives up after 5 crashes in 30 s).
+/// Returns false when it cannot spawn, so the caller runs the shell itself.
+fn supervise() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut crashes: Vec<std::time::Instant> = Vec::new();
+    loop {
+        let Ok(mut child) = std::process::Command::new(&exe).arg("shell").env("TRIPPPIN_SHELL_CHILD", "1").spawn()
+        else {
+            return false;
+        };
+        let ok = child.wait().is_ok_and(|s| s.success());
+        if ok {
+            return true;
+        }
+        let now = std::time::Instant::now();
+        crashes.retain(|t| now.duration_since(*t).as_secs() < 30);
+        crashes.push(now);
+        trip::diag::log("shell", "SUPERVISOR", "restart", "shell crashed");
+        if crashes.len() >= 5 {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
 /// "THU 03.12": the weekday and day.month the bar shows beside the clock.

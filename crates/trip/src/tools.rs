@@ -174,11 +174,49 @@ are). Its place on the desktop is kept.",
         ),
         t(
             "widget_remove",
-            "Take a widget off the desktop. It is only hidden: the person can add it back from arrange mode (Super+W).",
+            "Take a widget off the desktop. It is only hidden: the person can add it back in Settings, Widgets.",
             &[("name", "string", "Its title or id.")],
             &["name"],
         ),
-        t("widget_list", "List the widgets on the desktop: title, id, size, permissions.", &[], &[]),
+        t(
+            "widget_list",
+            "List the widgets on the desktop: title, id, size, permissions, and the desktop's size.",
+            &[],
+            &[],
+        ),
+        t(
+            "widget_read",
+            "Show a widget's current spec (sources, ui, state, permissions) and script, to change it with widget_update.",
+            &[("name", "string", "Its title or id.")],
+            &["name"],
+        ),
+        t(
+            "widget_reload",
+            "Load a widget again on the desktop (after fixing it, or when it looks stuck). Clears its error log.",
+            &[("name", "string", "Its title or id.")],
+            &["name"],
+        ),
+        t(
+            "widget_logs",
+            "The errors the desktop hit running a widget (script errors, failed data sources, bad output), newest last.",
+            &[("name", "string", "Its title or id.")],
+            &["name"],
+        ),
+        t(
+            "automation",
+            "Background alerts posted to the notification log. When a condition turns true it posts once.",
+            &[
+                ("action", "string", "add, list or remove."),
+                ("name", "string", "Short name."),
+                ("every", "string", "30m, 2h or 1d."),
+                ("cron", "string", "Or: 0 9 * * 1-5."),
+                ("when", "string", "battery<20, battery>80 or disk>90."),
+                ("message", "string", "Text; {battery} {disk} fill in."),
+                ("button", "string", "Optional button label."),
+                ("cmd", "string", "Optional: tripppin-desktop settings."),
+            ],
+            &["action"],
+        ),
         t(
             "calendar_add",
             "Add an event to the calendar.",
@@ -222,6 +260,10 @@ pub const NAMES: &[&str] = &[
     "widget_update",
     "widget_remove",
     "widget_list",
+    "widget_read",
+    "widget_reload",
+    "widget_logs",
+    "automation",
     "calendar_add",
     "setting",
     "model_switch",
@@ -243,7 +285,10 @@ pub fn example(name: &str) -> &'static str {
         "widget_create" | "widget_update" => {
             r#"{"title": "disk", "w": 5, "h": 3, "sources": [{"name": "d", "cmd": "df / | awk 'NR==2{print $5}'", "every_secs": 60}], "ui": {"type": "col", "children": [{"type": "metric", "label": "DISK", "value": "$d"}, {"type": "bar", "value": "$d"}]}}"#
         }
-        "widget_remove" => r#"{"name": "uptime"}"#,
+        "widget_remove" | "widget_read" | "widget_reload" | "widget_logs" => r#"{"name": "uptime"}"#,
+        "automation" => {
+            r#"{"action": "add", "name": "low-battery", "every": "5m", "when": "battery<20", "message": "Battery is at {battery}%", "button": "SETTINGS", "cmd": "tripppin-desktop settings"}"#
+        }
         "calendar_add" => r#"{"title": "dentist", "when": "2026-12-01 15:30"}"#,
         "setting" => r#"{"name": "volume", "value": "40"}"#,
         "model_switch" => r#"{"name": "9b"}"#,
@@ -310,8 +355,31 @@ pub fn check(name: &str, args: &Map<String, Value>) -> Result<Value, String> {
                 "state": spec.state, "ui": spec.ui, "script": spec.script, "permissions": spec.permissions,
                 "update": name == "widget_update"})
         }
-        "widget_remove" => json!({"name": text("name")?}),
+        "widget_remove" | "widget_read" | "widget_reload" | "widget_logs" => json!({"name": text("name")?}),
         "widget_list" => json!({}),
+        "automation" => {
+            let action = text("action")?.to_lowercase();
+            let opt = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
+            match action.as_str() {
+                "list" => json!({"action": "list"}),
+                "remove" => json!({"action": "remove", "name": text("name")?}),
+                "add" => {
+                    let name = text("name")?;
+                    let a = crate::automations::Automation {
+                        every: opt("every").map(Into::into),
+                        cron: opt("cron").map(Into::into),
+                        when: opt("when").map(Into::into),
+                        message: text("message")?,
+                        action: opt("button").map(Into::into),
+                        cmd: opt("cmd").map(Into::into),
+                        tone: None,
+                    };
+                    crate::automations::validate(&name, &a).map_err(|e| format!("{e}"))?;
+                    json!({"action": "add", "name": name, "spec": a})
+                }
+                _ => return Err("\"action\" must be add, list or remove.".into()),
+            }
+        }
         "calendar_add" => json!({"title": text("title")?, "when": text("when")?, "minutes": opt_num("minutes", 60)?}),
         "setting" => {
             let n = text("name")?.to_lowercase();
@@ -436,7 +504,10 @@ pub fn describe(name: &str, a: &Value) -> (String, String) {
         "list_files" => s(a, "path").to_string(),
         "service" => format!("{} {}", s(a, "name"), s(a, "action")),
         "widget_create" | "widget_update" => format!("{} {}x{} cells", s(a, "title"), a["w"], a["h"]),
-        "widget_remove" | "model_switch" | "open_app" => s(a, "name").to_string(),
+        "widget_remove" | "widget_read" | "widget_reload" | "widget_logs" | "model_switch" | "open_app" => {
+            s(a, "name").to_string()
+        }
+        "automation" => format!("{} {}", s(a, "action"), s(a, "name")),
         "calendar_add" => format!("{} at {}", s(a, "title"), s(a, "when")),
         "setting" => format!("{} {}", s(a, "name"), s(a, "value")),
         _ => String::new(),
@@ -565,6 +636,11 @@ pub fn needs_ok_write(path: &str) -> Option<Confirm> {
     Some(c).filter(asked)
 }
 
+fn desk_size() -> String {
+    let b = webwidget::desktop_bounds();
+    format!("the desktop is {}x{} cells, rows {} to {} free of the bars", b.cols, b.rows, b.top_cell, b.bottom_cell)
+}
+
 /// Runs the tools that aren't a shell command.
 pub fn run(name: &str, a: &Value, _cancel: &AtomicBool, _ui: &mut dyn Ui) -> String {
     match name {
@@ -613,12 +689,15 @@ pub fn run(name: &str, a: &Value, _cancel: &AtomicBool, _ui: &mut dyn Ui) -> Str
         }
         "widget_create" | "widget_update" => match widget_spec_of(a).and_then(|spec| webwidget::create_native(&spec)) {
             Ok(w) => format!(
-                "Put the {} widget \"{}\" on the desktop ({}x{} cells). The person can drag it in arrange mode \
-(Super+W) and resize it. If it doesn't appear within a few seconds, the widget host is not running.",
+                "Put the {} widget \"{}\" on the desktop ({}x{} cells at {},{}; {}). The person can move and resize it \
+in arrange mode (Settings, Widgets). Check widget_logs in a few seconds for errors.",
                 w.kind.name(),
                 w.title,
                 w.w,
-                w.h
+                w.h,
+                w.x,
+                w.y,
+                desk_size()
             ),
             Err(e) => format!("Error: {e}"),
         },
@@ -632,7 +711,30 @@ pub fn run(name: &str, a: &Value, _cancel: &AtomicBool, _ui: &mut dyn Ui) -> Str
                 format!("Error: no widget called \"{}\".", s(a, "name"))
             }
         }
-        "widget_list" => webwidget::describe_all(),
+        "widget_list" => format!("{}\n{}.", webwidget::describe_all(), desk_size()),
+        "widget_read" => webwidget::inspect(s(a, "name")).unwrap_or_else(|e| format!("Error: {e}")),
+        "widget_reload" => match webwidget::reload(s(a, "name")) {
+            Ok(t) => format!("Reloading \"{t}\". Check widget_logs in a few seconds."),
+            Err(e) => format!("Error: {e}"),
+        },
+        "widget_logs" => webwidget::errors(s(a, "name"), 20).unwrap_or_else(|e| format!("Error: {e}")),
+        "automation" => match s(a, "action") {
+            "list" => crate::automations::list(),
+            "remove" => match crate::automations::remove(s(a, "name")) {
+                Ok(()) => format!("Removed automation {}.", s(a, "name")),
+                Err(e) => format!("Error: {e:#}"),
+            },
+            _ => match serde_json::from_value::<crate::automations::Automation>(a["spec"].clone())
+                .map_err(anyhow::Error::from)
+                .and_then(|spec| crate::automations::add(s(a, "name"), &spec).map(|()| spec))
+            {
+                Ok(spec) => format!(
+                    "Added. {} It runs in the background and posts to the notification log.",
+                    crate::automations::describe(s(a, "name"), &spec)
+                ),
+                Err(e) => format!("Error: {e:#}"),
+            },
+        },
         "calendar_add" => widgets::add_event(s(a, "title"), s(a, "when"), a["minutes"].as_u64().unwrap_or(60) as u32)
             .unwrap_or_else(|e| format!("Error: {e}")),
         "setting" => setting(a),
@@ -757,7 +859,7 @@ mod tests {
             assert!(check(n, ex.as_object().unwrap()).is_ok(), "example for {n} fails its own check");
         }
         // Compact: all extra schemas together stay small for small models.
-        assert!(Value::Array(tools).to_string().len() < 9500);
+        assert!(Value::Array(tools).to_string().len() < 10_500);
     }
 
     #[test]

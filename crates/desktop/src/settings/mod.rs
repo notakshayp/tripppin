@@ -5,15 +5,18 @@ mod ai;
 mod battery;
 mod bluetooth;
 mod display;
+mod find;
 mod input;
 mod persist;
+#[cfg(test)]
+mod persist_tests;
 mod privacy;
 mod sound;
-mod ui;
+pub(crate) mod ui;
 mod updates;
 mod voice;
 mod widgets;
-mod wifi;
+pub(crate) mod wifi;
 mod windows;
 
 use crate::kit::{self, El, Key};
@@ -46,6 +49,9 @@ pub enum Msg {
     Look(Mode),
     Page(usize),
     Find(String),
+    FindGo,
+    Ask(find::Msg),
+    Goto(String),
     Theme(Option<Mode>),
     Signal(usize),
     Motion(usize),
@@ -109,6 +115,7 @@ pub struct Settings {
     focused: bool,
     page: usize,
     find: String,
+    run: Option<find::Run>,
     look: Appearance,
     wifi: wifi::State,
     bluetooth: bluetooth::State,
@@ -131,6 +138,7 @@ impl Settings {
             focused: true,
             page,
             find: String::new(),
+            run: None,
             look: Appearance::load(),
             wifi: Default::default(),
             bluetooth: Default::default(),
@@ -207,12 +215,19 @@ fn subscription(s: &Settings) -> iced::Subscription<Msg> {
     } else {
         iced::Subscription::none()
     };
-    iced::Subscription::batch([tick, kit::win_events().map(Msg::Ev), theme::watch().map(Msg::Look)])
+    let sock = iced::Subscription::run(|| {
+        iced::futures::StreamExt::map(crate::shell::overview::requests("tripppin-settings"), Msg::Goto)
+    });
+    iced::Subscription::batch([tick, sock, kit::win_events().map(Msg::Ev), theme::watch().map(Msg::Look)])
 }
 
 pub fn run(page: Option<&str>) -> anyhow::Result<()> {
+    // One Settings window: a running one is sent the page and brought forward.
+    if crate::shell::overview::signal("tripppin-settings", page.unwrap_or("")) {
+        return Ok(());
+    }
     let start =
-        page.and_then(|p| PAGES.iter().position(|n| n.to_lowercase().starts_with(&p.to_lowercase()))).unwrap_or(4);
+        page.and_then(|p| PAGES.iter().position(|n| n.to_lowercase().starts_with(&p.to_lowercase()))).unwrap_or(0);
     iced::application(
         move || (Settings::new(start), Task::batch([crate::shot::take(Msg::Shot), open(start)])),
         update,
@@ -243,6 +258,48 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
             s.look.signal = theme::load_signal();
         }
         Msg::Find(t) => s.find = t,
+        Msg::FindGo => {
+            let q = s.find.trim().to_string();
+            if q.is_empty() {
+                return Task::none();
+            }
+            if let Some(i) = find::first_match(&q) {
+                s.find.clear();
+                s.page = i;
+                s.run = None;
+                return open(i);
+            }
+            if s.run.as_ref().is_some_and(find::Run::busy) {
+                return Task::none();
+            }
+            s.find.clear();
+            let (run, t) = find::start(q);
+            s.run = Some(run);
+            return t.map(Msg::Ask);
+        }
+        Msg::Goto(page) => {
+            kit::focus_self();
+            if let Some(i) = PAGES.iter().position(|n| n.to_lowercase().starts_with(&page.to_lowercase())) {
+                s.page = i;
+                s.run = None;
+                return open(i);
+            }
+        }
+        Msg::Ask(find::Msg::Goto(i)) => {
+            s.run = None;
+            s.page = i;
+            return open(i);
+        }
+        Msg::Ask(m) => {
+            let closing = matches!(m, find::Msg::Close);
+            if find::update(&mut s.run, m) || closing {
+                // The agent may have changed the look or hardware: read it all again.
+                s.look = Appearance::load();
+                persist::write();
+                crate::shell::signal_look();
+                return open(s.page);
+            }
+        }
         Msg::Theme(mode) => {
             diag::log("settings", "THEME", "select", &format!("{mode:?}"));
             s.look.auto = mode.is_none();
@@ -352,6 +409,7 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
         kit::label_c("Find", p.spark),
         text_input("or say what to change", &s.find)
             .on_input(Msg::Find)
+            .on_submit(Msg::FindGo)
             .font(theme::LABEL)
             .size(crate::theme::T_LABEL)
             .padding(0)
@@ -367,10 +425,10 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
     .spacing(10)
     .align_y(Alignment::Center)
     .padding(Padding::from([16, 16]));
-    let q = s.find.to_lowercase();
+    let q = s.find.clone();
     let mut list = column![find, kit::rule(p.line)];
     for (i, name) in PAGES.iter().enumerate() {
-        if !q.is_empty() && !name.to_lowercase().contains(&q) {
+        if !find::matches(i, &q) {
             continue;
         }
         let on = i == s.page;
@@ -446,6 +504,9 @@ fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
     .spacing(16)
     .align_y(Alignment::End)
     .padding(if narrow { Padding::from([16, 18]) } else { Padding::from([22, 32]) });
+    if let Some(r) = &s.run {
+        return column![head, kit::rule(p.line), find::view(r, p).map(Msg::Ask)].width(Length::Fill).into();
+    }
     let content: El<'a, Msg> = match s.page {
         0 => wifi::view(&s.wifi, p).map(Msg::Wifi),
         1 => bluetooth::view(&s.bluetooth, p).map(Msg::Bluetooth),
@@ -547,17 +608,8 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
     ]
     .spacing(14)
     .align_y(Alignment::Center);
-    let corners = row![
-        container(Space::new().width(30).height(30)).style(move |_| container::Style {
-            border: Border { color: p.text, width: 2.0, radius: 0.0.into() },
-            ..Default::default()
-        }),
-        kit::mono("SHARP · 0 PX", crate::theme::T_LABEL, p.text),
-    ]
-    .spacing(14)
-    .align_y(Alignment::Center);
-    let lock = row![kit::mono("THE MARK, LARGE · READOUT ON", crate::theme::T_LABEL, p.text), kit::label("Edit ›", p)]
-        .spacing(14);
+    let corners = kit::mono("SHARP · 0 PX", crate::theme::T_LABEL, p.text);
+    let lock = kit::mono("THE MARK, LARGE · READOUT ON", crate::theme::T_LABEL, p.text);
 
     column![
         kit::spec_row("Theme", themes, p),

@@ -1,0 +1,21 @@
+#!/bin/sh
+# Unattended jobs for building disk images and testing, run only when the kernel command line asks:
+#   tripppin.autoinstall=/dev/DISK   install onto that disk (user "trip", password "tripppin",
+#                                    the documented test login), then power off
+#   tripppin.run=BASE64              run that shell script as root, print RUN-DONE, power off
+# Output goes to the console.
+cmdline=$(cat /proc/cmdline)
+dev=$(echo "$cmdline" | sed -n 's/.*tripppin\.autoinstall=\([^ ]*\).*/\1/p')
+job=$(echo "$cmdline" | sed -n 's/.*tripppin\.run=\([^ ]*\).*/\1/p')
+# The installer fetches what the medium lacks (the kernel): wait for the network first.
+n=0; while [ "$n" -lt 90 ] && ! wget -q --spider https://dl-cdn.alpinelinux.org/alpine/ 2>/dev/null; do sleep 2; n=$((n + 2)); done
+if [ -n "$dev" ]; then
+	echo tripppin | trip-install --disk "$dev" --user trip --name Tripppin --password-stdin --keyboard "${TRIPPPIN_KEYBOARD:-us}" >/dev/console 2>&1
+elif [ -n "$job" ]; then
+	echo "$job" | base64 -d | gunzip > /tmp/job.sh
+	sh /tmp/job.sh >/dev/console 2>&1
+	echo "RUN-DONE $?" >/dev/console
+else
+	exit 0
+fi
+poweroff

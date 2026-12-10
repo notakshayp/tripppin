@@ -38,11 +38,16 @@ EOF
 # LIVE IMAGE ONLY (this apkovl is never installed): the unprivileged live user may run the
 # installer and restart without a password (doas uses the LAST matching rule, so this file sorts last).
 # The live system installs from the stick first, then from the internet (apps, updates).
-cat > "$tmp"/etc/apk/repositories <<'EOF'
+# The channel (stable, beta, nightly) this image follows; the installer carries it to the disk.
+chan=${TRIPPPIN_CHANNEL:-nightly}
+case $chan in stable|beta) rp=$chan/ ;; nightly) rp= ;; *) echo "bad TRIPPPIN_CHANNEL $chan" >&2; exit 1 ;; esac
+mkdir -p "$tmp"/etc/tripppin
+echo "$chan" > "$tmp"/etc/tripppin/channel
+cat > "$tmp"/etc/apk/repositories <<EOF
 /media/cdrom/apks
 https://dl-cdn.alpinelinux.org/alpine/v3.24/main
 https://dl-cdn.alpinelinux.org/alpine/v3.24/community
-https://pub-052857967eb340c9b21102c25d478f53.r2.dev/repo/v3.24/tripppin
+https://pub-052857967eb340c9b21102c25d478f53.r2.dev/repo/${rp}v3.24/tripppin
 EOF
 
 mkdir -p "$tmp"/etc/doas.d
@@ -88,7 +93,7 @@ rc_add bootmisc boot
 rc_add syslog boot
 rc_add loopback boot
 
-for s in trip-runtime seatd dbus iwd bluetooth dhcpcd acpid chronyd tripppin-llm; do rc_add $s default; done
+for s in trip-runtime seatd dbus iwd bluetooth dhcpcd acpid chronyd tripppin-llm tripppin-smoke tripppin-autoinstall; do rc_add $s default; done
 
 rc_add mount-ro shutdown
 rc_add killprocs shutdown

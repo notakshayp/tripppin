@@ -1,0 +1,49 @@
+#!/bin/sh
+# Boot self-test for CI (and anyone debugging an image). Runs only when the kernel command line
+# has tripppin.smoke, prints one line per check to the serial console, then SMOKE-PASS or SMOKE-FAIL.
+#   SMOKE ok <what>     SMOKE FAIL <what>
+fails=0
+out=
+for t in /dev/ttyS0 /dev/ttyAMA0; do [ -w "$t" ] && out="$out $t"; done
+say() { echo "$*"; for t in $out; do echo "$*" >"$t"; done; }
+ok() { say "SMOKE ok $1"; }
+bad() { say "SMOKE FAIL $1"; fails=$((fails + 1)); }
+check() { n=$1; shift; if "$@" >/dev/null 2>&1; then ok "$n"; else bad "$n"; fi; }
+
+say "SMOKE info root $(awk '$2=="/"{print $3, $4}' /proc/mounts | tail -n 1 | tr ',' '\n' | grep -E '^(btrfs|ext4|subvol=.*)$' | tr '\n' ' ')"
+u=$(cat /etc/tripppin/user 2>/dev/null); [ -n "$u" ] || u=trip
+uid=$(id -u "$u" 2>/dev/null)
+
+# Services and the runtime directory.
+for s in trip-runtime seatd dbus; do check "service $s" rc-service "$s" status; done
+check "runtime dir" test -d "/run/user/$uid"
+# What the shell asks doas for runs without a prompt: harmless allowed commands must work for the user.
+check "doas -n rc-service" su -s /bin/sh "$u" -c "doas -n rc-service -l"
+check "doas -n trip-update" su -s /bin/sh "$u" -c "doas -n trip-update --channel"
+check "trip hw" su -s /bin/sh "$u" -c "trip hw"
+check "trip-update --channel" sh -c 'trip-update --channel | grep -qE "^(stable|beta|nightly)$"'
+
+# The desktop comes up and stays up: same processes after a pause, and not spinning.
+alive() { case $1 in Hyprland) pgrep -x Hyprland | head -n 1 ;; *) pgrep -f "$1" | head -n 1 ;; esac; }
+waitfor() { n=0; while [ "$n" -lt "${2:-120}" ]; do q=$(alive "$1"); [ -n "$q" ] && return 0; sleep 1; n=$((n + 1)); done; return 1; }
+cpu() { awk '{print $14 + $15}' "/proc/$1/stat" 2>/dev/null; }
+pids=
+for p in Hyprland "tripppin-desktop shell" "tripppin-desktop widgets"; do
+	if waitfor "$p"; then pids="$pids $(alive "$p")"; ok "running $p"; else bad "running $p"; fi
+done
+# Let start-up (and software rendering in a VM) settle before measuring.
+sleep 40
+before=; for p in $pids; do before="$before $(cpu "$p")"; done
+sleep 10
+i=0
+set -- $before
+for p in $pids; do
+	i=$((i + 1))
+	b=$(eval echo "\${$i}")
+	a=$(cpu "$p")
+	if [ -z "$a" ]; then bad "still running pid $p ($(tr '\0' ' ' </proc/"$p"/cmdline 2>/dev/null))"; continue; fi
+	# ticks of CPU over 10 s (100 per second per core): more than 12 s of CPU in 10 s is a spin
+	d=$((a - b))
+	if [ "$d" -gt "${SMOKE_MAX_TICKS:-1200}" ]; then bad "idle cpu pid $p used $d ticks in 10s"; else ok "pid $p alive, $d ticks"; fi
+done
+if [ "$fails" = 0 ]; then say "SMOKE-PASS"; else say "SMOKE-FAIL $fails"; fi

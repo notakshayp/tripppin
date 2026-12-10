@@ -265,13 +265,32 @@ fn base_tools() -> Value {
                     "required": ["path", "content"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "description": "Change part of a text file: replaces the exact text \"old\" with \"new\". \"old\" must \
+    appear exactly once (include a few lines around the change), unless \"all\" is true. Use it instead of rewriting \
+    a whole file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Path to the file; ~ is the home folder." },
+                        "old": { "type": "string", "description": "The exact text to replace, copied from the file." },
+                        "new": { "type": "string", "description": "What to put in its place." },
+                        "all": { "type": "boolean", "description": "Replace every occurrence. Default false." }
+                    },
+                    "required": ["path", "old", "new"]
+                }
+            }
         }
     ])
 }
 
 const TOOL_NAMES: &str = "reply, exec, job_wait, job_output, job_stop, plan, done, blocked, research, note, store_search, store_install, \
-read_file, write_file, web_search, web_read, pkg_search, pkg_add, pkg_remove, sys_info, list_files, service, \
-widget_create, widget_update, widget_remove, widget_list, calendar_add, setting and model_switch";
+read_file, write_file, edit_file, load_skill, web_search, web_read, pkg_search, pkg_add, pkg_remove, sys_info, list_files, service, \
+widget_create, widget_update, widget_remove, widget_list, widget_read, widget_reload, widget_logs, calendar_add, setting and model_switch";
 
 /// A tool call that passed the checks.
 #[derive(Debug, PartialEq)]
@@ -325,6 +344,15 @@ pub enum Action {
     WriteFile {
         path: String,
         content: String,
+    },
+    EditFile {
+        path: String,
+        old: String,
+        new: String,
+        all: bool,
+    },
+    LoadSkill {
+        name: String,
     },
     /// One of the everyday tools in `tools.rs`, its arguments already checked.
     Ext {
@@ -478,6 +506,12 @@ pub fn verify(call: &ToolCall) -> Result<Action, String> {
         }
         "read_file" => Ok(Action::ReadFile { path: text("path", false)? }),
         "write_file" => Ok(Action::WriteFile { path: text("path", false)?, content: text("content", true)? }),
+        "edit_file" => {
+            let old = text("old", false)?;
+            let all = matches!(args.get("all"), Some(Value::Bool(true))) || args.get("all") == Some(&json!("true"));
+            Ok(Action::EditFile { path: text("path", false)?, old, new: text("new", true)?, all })
+        }
+        "load_skill" => Ok(Action::LoadSkill { name: text("name", false)? }),
         n if crate::tools::is_ext(n) => Ok(Action::Ext { name: n.to_string(), args: crate::tools::check(n, args)? }),
         "" => Err(format!("The tool call has no tool name. The tools are {TOOL_NAMES}.")),
         other => Err(format!("There's no tool called \"{other}\". The tools are {TOOL_NAMES}.")),
@@ -490,6 +524,8 @@ fn example(tool: &str) -> &'static str {
         "store_install" => r#"{"id": "org.videolan.VLC"}"#,
         "read_file" => r#"{"path": "~/notes.txt"}"#,
         "write_file" => r#"{"path": "~/notes.txt", "content": "hello"}"#,
+        "edit_file" => r#"{"path": "~/notes.txt", "old": "hello", "new": "hello world"}"#,
+        "load_skill" => r#"{"name": "apps"}"#,
         n if crate::tools::is_ext(n) => crate::tools::example(n),
         "job_wait" | "job_output" | "job_stop" => r#"{"job": 1}"#,
         "note" => r#"{"text": "the theme is set in ~/.config/gtk-4.0/settings.ini"}"#,
@@ -558,6 +594,7 @@ pub struct Done {
 /// half-finished tool turns in the conversation.
 pub fn run(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui) -> Result<Done> {
     let result = work(session, cancel, ui, &Profile::main());
+    model::set_override(None);
     match &result {
         Ok(done) => session.finish(Ok(&done.answer)),
         Err(e) => {
@@ -572,14 +609,15 @@ pub fn run(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui) -> Resul
 /// What a loop may use: the main agent has every tool and may hand work to a helper; a helper
 /// has a few and a short leash.
 struct Profile {
-    tools: Value,
+    /// `None`: the main agent's set, which follows the tier and the skills loaded.
+    tools: Option<Value>,
     max_steps: usize,
     helpers: bool,
 }
 
 impl Profile {
     fn main() -> Self {
-        Profile { tools: tools(), max_steps: MAX_STEPS, helpers: true }
+        Profile { tools: None, max_steps: MAX_STEPS, helpers: true }
     }
 
     fn research() -> Self {
@@ -590,8 +628,27 @@ impl Profile {
                 all.iter().filter(|t| keep.contains(&t["function"]["name"].as_str().unwrap_or(""))).cloned().collect()
             })
             .unwrap_or_default();
-        Profile { tools: Value::Array(tools), max_steps: RESEARCH_STEPS, helpers: false }
+        Profile { tools: Some(Value::Array(tools)), max_steps: RESEARCH_STEPS, helpers: false }
     }
+}
+
+/// The tools offered this turn. A large model gets them all; a small one the core tools and
+/// those of the skills it loaded, so its prompt stays short. Either may call any tool.
+fn offered(session: &Session, params: &Params) -> Value {
+    let skills = crate::skills::all();
+    let mut keep: Vec<String> = crate::skills::CORE.iter().map(|s| s.to_string()).collect();
+    for s in skills.iter().filter(|s| session.skills.contains(&s.name)) {
+        keep.extend(s.tools.iter().cloned());
+    }
+    let mut out: Vec<Value> = tools()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| params.tier == Tier::Large || keep.iter().any(|k| t["function"]["name"] == k.as_str()))
+        .cloned()
+        .collect();
+    out.push(crate::skills::schema());
+    Value::Array(out)
 }
 
 /// Steps a research helper may take before it has to answer.
@@ -618,6 +675,8 @@ struct Params {
     nudges: bool,
     /// Prose is a valid reply (`tool_choice: auto`) rather than forcing a tool call each turn.
     auto_choice: bool,
+    /// Tool outputs kept in full; older ones are masked to one line.
+    keep_outputs: usize,
 }
 
 impl Params {
@@ -632,10 +691,11 @@ impl Params {
                 notebook_always: true,
                 nudges: true,
                 auto_choice: false,
+                keep_outputs: 3,
             },
             Tier::Large => Params {
                 tier,
-                gates: 1,
+                gates: 0,
                 result_chars: LARGE_RESULT_CHARS,
                 compact_at: 92,
                 compact_to: 70,
@@ -643,6 +703,7 @@ impl Params {
                 nudges: false,
                 // Only for a model that is reported to handle tools well.
                 auto_choice: caps.tools,
+                keep_outputs: 8,
             },
         }
     }
@@ -689,14 +750,10 @@ impl Ui for Muted<'_> {
 }
 
 fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &Profile) -> Result<Done> {
-    let tools = &profile.tools;
-    let reply_only = Value::Array(
-        tools.as_array().into_iter().flatten().filter(|t| t["function"]["name"] == "reply").cloned().collect(),
-    );
-    let tools_chars = tools.to_string().len();
     let info = model::server_info();
-    let params = Params::new(info.tier(), &info.caps);
+    let mut params = Params::new(info.tier(), &info.caps);
     let mut budget = Budget::new(&info.caps, &params);
+    let mut escalated = false;
     let mut watch = Watch::default();
     let mut runs: HashMap<String, usize> = HashMap::new();
     let mut grew = false;
@@ -708,6 +765,27 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &P
     let mut step = 0;
     while step < max_steps(session).min(profile.max_steps.max(MAX_STEPS * usize::from(profile.helpers))) {
         step += 1;
+        // A small local model that is stuck hands the task to the bigger model set up for that.
+        if watch.must_answer()
+            && !escalated
+            && profile.helpers
+            && params.tier == Tier::Small
+            && let Some(big) = model::escalation()
+        {
+            escalated = true;
+            ui.note(&format!("the local model is stuck; handing this task to {}", big.model));
+            crate::diag::log("agent", "ESCALATE", &big.model, &format!("since_progress={}", watch.since_progress));
+            model::set_override(Some(big));
+            let info = model::server_info();
+            params = Params::new(info.tier(), &info.caps);
+            budget = Budget::new(&info.caps, &params);
+            watch = Watch::default();
+        }
+        let tools = &profile.tools.clone().unwrap_or_else(|| offered(session, &params));
+        let reply_only = Value::Array(
+            tools.as_array().into_iter().flatten().filter(|t| t["function"]["name"] == "reply").cloned().collect(),
+        );
+        let tools_chars = tools.to_string().len();
         let answer_now = watch.must_answer();
         if answer_now && !watch.told_to_stop {
             watch.told_to_stop = true;
@@ -719,6 +797,10 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &P
         let choice = if answer_now { "required" } else { params.tool_choice() };
         let fixed = prompt_chars(&prompt(session, &hints, &params)) - prompt_chars(&session.history)
             + offered.map_or(0, |_| tools_chars);
+        let masked = mask(&mut session.history, params.keep_outputs);
+        if masked > 0 {
+            crate::diag::log("agent", "MASK", &format!("outputs={masked}"), &format!("keep={}", params.keep_outputs));
+        }
         let estimate = budget.tokens(prompt_chars(&session.history) + fixed);
         if estimate > budget.compact_at() {
             shrink(session, ui, &budget, budget.compact_to(), fixed);
@@ -842,6 +924,7 @@ with {n}.",
                     // can never loop.
                     Some((n, s)) if gates < params.gates && !answer_now => {
                         gates += 1;
+                        crate::diag::log("agent", "GATE", &format!("step={n}"), &s.text);
                         ui.note(&format!("step {n} isn't done yet; carrying on"));
                         match params.tier {
                             Tier::Small => format!(
@@ -888,6 +971,31 @@ mark it blocked with the reason, or update the plan if it no longer applies; the
                     text
                 }
                 Ok(Action::Research { .. }) => "Error: you are the research helper; search and read yourself.".into(),
+                Ok(Action::LoadSkill { name }) => {
+                    show_step(ui, "skill", &name);
+                    session.step_started("skill", &name);
+                    let result = match crate::skills::find(&name) {
+                        Some(sk) => {
+                            if !session.skills.contains(&sk.name) {
+                                session.skills.push(sk.name.clone());
+                            }
+                            let tools = if sk.tools.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\nIts tools are ready: {}.", sk.tools.join(", "))
+                            };
+                            format!("Skill {} loaded.{tools}\n{}", sk.name, sk.body)
+                        }
+                        None => format!(
+                            "Error: there's no skill \"{name}\". Skills: {}.",
+                            crate::skills::all().iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+                        ),
+                    };
+                    let ok = !result.starts_with("Error");
+                    session.step_finished(Some(ok), "");
+                    ui.step_done(ok);
+                    result
+                }
                 Ok(Action::Note { text }) => {
                     show_step(ui, "note", &text);
                     session.step_started("note", &text);
@@ -907,6 +1015,7 @@ mark it blocked with the reason, or update the plan if it no longer applies; the
                     };
                     ui.result(&result);
                     let ok = outcome(&result);
+                    crate::diag::log("agent", "STEP", &label, &format!("ok={ok:?} {}", one_line(&detail)));
                     if let Some(ok) = ok {
                         ui.step_done(ok);
                     }
@@ -922,6 +1031,7 @@ mark it blocked with the reason, or update the plan if it no longer applies; the
                 }
                 Err(problem) => {
                     broken = true;
+                    crate::diag::log("agent", "BAD_CALL", &call.name, &problem);
                     ui.note(&format!("bad {} call: {problem}", if call.name.is_empty() { "tool" } else { &call.name }));
                     format!("Error: this call was not run. {problem} Fix the call and send it again.")
                 }
@@ -1111,6 +1221,10 @@ fn report_usage(session: &mut Session, ui: &mut dyn Ui, budget: &Budget, reply: 
 fn shrink(session: &mut Session, ui: &mut dyn Ui, budget: &Budget, target: usize, fixed: usize) {
     let before = budget.tokens(prompt_chars(&session.history) + fixed);
     let Some(mut dropped) = compact(session, budget.chars(target).saturating_sub(fixed)) else { return };
+    // The cache is lost anyway: the rules go back in fresh (permissions may have changed).
+    if let Some(first) = session.history.first_mut().filter(|m| m.0["role"] == "system") {
+        *first = Message::system();
+    }
     dropped.tokens_before = before;
     dropped.tokens_after = budget.tokens(prompt_chars(&session.history) + fixed);
     let mut what = Vec::new();
@@ -1129,6 +1243,7 @@ fn shrink(session: &mut Session, ui: &mut dyn Ui, budget: &Budget, target: usize
         budget.context,
         what.join(", ")
     ));
+    crate::diag::log("agent", "COMPACT", &format!("{before}->{} tokens", dropped.tokens_after), &what.join(", "));
     session.dropped.push(dropped);
     session.save();
 }
@@ -1152,7 +1267,8 @@ fn prompt(session: &Session, hints: &[String], params: &Params) -> Vec<Message> 
             || !session.plan.is_empty()
     } else {
         !session.plan.is_empty() || !session.dropped.is_empty()
-    } || !hints.is_empty();
+    } || !hints.is_empty()
+        || session.turns.len().checked_sub(2).is_some_and(|i| session.turns[i].ok == Some(false));
     if !has_work {
         return messages;
     }
@@ -1188,7 +1304,8 @@ fn ask(
         let new = budget.tokens(chars).saturating_sub(budget.last_prompt).max(1);
         ui.waiting(&format!("reading {} tokens", thousands(new)));
     }
-    let reply = model::stream(&messages, tools, tool_choice, budget.reply, cancel, |event| match event {
+    let parallel = params.tier == Tier::Large;
+    let reply = model::stream(&messages, tools, (tool_choice, parallel), budget.reply, cancel, |event| match event {
         model::Event::Reading { total, cached, done } => {
             let todo = total.saturating_sub(cached).max(1);
             let read = done.saturating_sub(cached).min(todo);
@@ -1199,6 +1316,11 @@ fn ask(
             });
         }
         model::Event::Writing => ui.waiting("writing"),
+        model::Event::Retry { secs, status } => ui.waiting(&match status {
+            0 => format!("connection dropped; retrying in {secs}s"),
+            429 => format!("rate limited (429); retrying in {secs}s"),
+            s => format!("the model server is busy ({s}); retrying in {secs}s"),
+        }),
         // The person hears from the model only through `reply`; text it writes beside a tool
         // call is its own working, kept in the conversation but not shown.
         model::Event::Text(_) => {}
@@ -1367,6 +1489,56 @@ fn compact(session: &mut Session, budget: usize) -> Option<Dropped> {
     Some(report)
 }
 
+/// Outputs shorter than this are left alone: a stub wouldn't be shorter.
+const MASK_MIN_CHARS: usize = 400;
+const MASKED: &str = "[old output masked";
+
+/// Observation masking: once more than `2 × keep` tool outputs are in full, all but the newest
+/// `keep` become one-line stubs (what ran, how it ended, the error line, the log). Masking in
+/// such epochs leaves the prompt's start unchanged between them, so the server's cache holds.
+/// Returns how many were masked.
+fn mask(history: &mut [Message], keep: usize) -> usize {
+    let full: Vec<usize> = (0..history.len())
+        .filter(|&i| {
+            let c = history[i].0["content"].as_str().unwrap_or("");
+            history[i].0["role"] == "tool" && c.len() >= MASK_MIN_CHARS && !c.starts_with(MASKED) && c != TRIMMED
+        })
+        .collect();
+    if full.len() <= 2 * keep {
+        return 0;
+    }
+    let n = full.len() - keep;
+    for &i in &full[..n] {
+        // The call is in the assistant message just before this run of results.
+        let call = history[..i]
+            .iter()
+            .rev()
+            .find(|m| m.0.get("tool_calls").is_some())
+            .map(|a| {
+                let ids = a.0["tool_calls"].as_array().cloned().unwrap_or_default();
+                let lines = describe_calls(a);
+                let pos = ids.iter().position(|c| c["id"] == history[i].0["tool_call_id"]).unwrap_or(0);
+                lines.get(pos).cloned().unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let m = &mut history[i].0;
+        let content = m["content"].as_str().unwrap_or("").to_string();
+        let head: String = content.lines().next().unwrap_or("").chars().take(160).collect();
+        let mut stub = format!("{MASKED}: {call} → {head}");
+        if outcome(&content) == Some(false)
+            && let Some(last) = content.lines().rev().map(str::trim).find(|l| !l.is_empty() && !head.contains(l))
+        {
+            stub.push_str(&format!(" | last line: {}", last.chars().take(200).collect::<String>()));
+        }
+        if let Some(log) = content.split("all of it is in ").nth(1).and_then(|r| r.split(')').next()) {
+            stub.push_str(&format!(" | full log: {log}"));
+        }
+        stub.push(']');
+        m["content"] = Value::String(stub);
+    }
+    n
+}
+
 /// Shows the step on one line, cut to a readable length.
 fn show_step(ui: &mut dyn Ui, tool: &str, detail: &str) {
     let line = detail.lines().next().unwrap_or("");
@@ -1394,6 +1566,8 @@ fn describe_action(action: &Action) -> (String, String) {
         Action::StoreInstall { id } => ("store install".into(), id.clone()),
         Action::ReadFile { path } => ("read".into(), path.clone()),
         Action::WriteFile { path, .. } => ("write".into(), path.clone()),
+        Action::EditFile { path, .. } => ("edit".into(), path.clone()),
+        Action::LoadSkill { name } => ("skill".into(), name.clone()),
         Action::Ext { name, args } => crate::tools::describe(name, args),
     }
 }
@@ -1403,7 +1577,7 @@ fn describe_action(action: &Action) -> (String, String) {
 fn approval(action: &Action, label: &str, detail: &str, ui: &mut dyn Ui) -> Option<String> {
     let req = match action {
         Action::Exec { command, .. } => crate::tools::needs_ok_exec(command),
-        Action::WriteFile { path, .. } => crate::tools::needs_ok_write(path),
+        Action::WriteFile { path, .. } | Action::EditFile { path, .. } => crate::tools::needs_ok_write(path),
         Action::Ext { name, args } => crate::tools::needs_ok(name, args),
         _ => None,
     }?;
@@ -1430,6 +1604,7 @@ fn perform(action: &Action, cancel: &AtomicBool, ui: &mut dyn Ui) -> String {
         | Action::Done { .. }
         | Action::Blocked { .. }
         | Action::Reply { .. }
+        | Action::LoadSkill { .. }
         | Action::Research { .. } => "Noted.".into(),
         Action::Exec { command, wait_secs, background } => {
             show_step(ui, if *background { "exec in the background" } else { "exec" }, command);
@@ -1475,6 +1650,10 @@ fn perform(action: &Action, cancel: &AtomicBool, ui: &mut dyn Ui) -> String {
         Action::WriteFile { path, content } => {
             show_step(ui, "write", path);
             write_file(path, content)
+        }
+        Action::EditFile { path, old, new, all } => {
+            show_step(ui, "edit", path);
+            edit_file(path, old, new, *all)
         }
         Action::Ext { name, args } => {
             if let Some(command) = crate::tools::to_exec(name, args) {
@@ -1582,6 +1761,26 @@ fn write_file(path: &str, content: &str) -> String {
     }
 }
 
+fn edit_file(path: &str, old: &str, new: &str, all: bool) -> String {
+    let text = read_file(path);
+    if text.starts_with("Error") {
+        return text;
+    }
+    let n = text.matches(old).count();
+    if n == 0 {
+        return format!("Error: \"old\" isn't in {path}. Read the file and copy the text exactly, spaces included.");
+    }
+    if n > 1 && !all {
+        return format!(
+            "Error: \"old\" appears {n} times in {path}. Include more lines around it, or set all to true."
+        );
+    }
+    match std::fs::write(expand(path), text.replace(old, new)) {
+        Ok(()) => format!("Replaced {n} place{} in {path}.", if n == 1 { "" } else { "s" }),
+        Err(e) => format!("Error: can't write {path}: {e}"),
+    }
+}
+
 /// Cuts long text from the middle, keeping the start and the end (where errors usually are).
 fn clip(text: &str, limit: usize) -> String {
     let count = text.chars().count();
@@ -1595,13 +1794,12 @@ fn clip(text: &str, limit: usize) -> String {
     format!("{head}\n… ({} characters cut) …\n{tail}", count - head_n - tail_n)
 }
 
-/// `trip do <task>`: one task without the interactive shell, for scripts and testing.
+/// `trip do <task>`: one task without the interactive shell, for scripts and testing. It runs
+/// in tripd, so it carries on if this terminal goes.
 pub fn once(task: &str) -> Result<()> {
     let cancel = AtomicBool::new(false);
-    let mut session = Session::new("terminal");
-    session.ask(task);
     let mut ui = Terminal::new(None);
-    let done = run(&mut session, &cancel, &mut ui);
+    let (_, done) = crate::daemon::run(None, "terminal", task, &cancel, &mut ui, &mut |_| {});
     ui.finish(done.as_ref().ok().and_then(|d| d.stats.as_deref()));
     done.map(|_| ())
 }

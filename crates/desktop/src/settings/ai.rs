@@ -40,6 +40,8 @@ pub struct Data {
     pub error: Option<String>,
     pub connected: Vec<String>,
     pub in_use: Option<InUse>,
+    /// `.gguf` files found on USB sticks and in Downloads.
+    pub found: Vec<String>,
 }
 
 #[derive(Default)]
@@ -47,6 +49,8 @@ pub struct State {
     data: Data,
     loaded: bool,
     dl: Option<Dl>,
+    /// Path typed into the import field.
+    import_path: String,
     busy: bool,
     msg: String,
     tab: Tab,
@@ -81,6 +85,9 @@ pub enum Msg {
     Loaded(Data),
     Use(String),
     Download(String),
+    ImportPath(String),
+    /// Copies a `.gguf` (from a USB stick or anywhere) into the models folder.
+    Import(String),
     Cancel,
     Delete(String),
     Finished(Result<(), String>),
@@ -152,7 +159,8 @@ fn load() -> Data {
     });
     let connected = providers::saved().into_iter().map(|s| s.url).chain(endpoint.map(|e| e.url)).collect();
     models::forget_label();
-    Data { label: models::model_label(), models, error, connected, in_use }
+    let found = models::find_importable().iter().map(|p| p.display().to_string()).collect();
+    Data { label: models::model_label(), models, error, connected, in_use, found }
 }
 
 pub fn open() -> Task<Msg> {
@@ -259,6 +267,22 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             s.msg.clear();
             task.map(Msg::Finished)
         }
+        Msg::ImportPath(p) => {
+            s.import_path = p;
+            Task::none()
+        }
+        Msg::Import(path) => {
+            let path = path.trim().trim_matches('\'').to_string();
+            if s.dl.is_some() || path.is_empty() {
+                return Task::none();
+            }
+            let (dl, task) = Dl::start("import", move |cancel, on| {
+                models::import(std::path::Path::new(&path), cancel, on).map(|_| ())
+            });
+            s.dl = Some(dl);
+            s.msg.clear();
+            task.map(Msg::Finished)
+        }
         Msg::Cancel => {
             if let Some(d) = &s.dl {
                 d.stop();
@@ -275,8 +299,13 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             .map(Msg::Done)
         }
         Msg::Finished(r) => {
+            let imported = s.dl.as_ref().is_some_and(|d| d.id == "import");
             s.dl = None;
             s.msg = match r {
+                Ok(()) if imported => {
+                    s.import_path.clear();
+                    "imported · press use to switch to it".into()
+                }
                 Ok(()) => "downloaded · press use to switch to it".into(),
                 Err(e) => e,
             };
@@ -506,7 +535,7 @@ fn local_table<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             let mut keys: Vec<El<'a, Msg>> = Vec::new();
             let idle = !s.busy && s.dl.is_none();
             if downloading.is_some() {
-                keys.push(kit::ikey(Icon::Stop, "Cancel", Key::Ghost, Some(Msg::Cancel), p));
+                keys.push(kit::ikey(Icon::Stop, "Pause", Key::Ghost, Some(Msg::Cancel), p));
             } else if m.installed {
                 if !m.active {
                     keys.push(kit::ikey(Icon::Check, "Use", Key::Solid, idle.then(|| Msg::Use(id.clone())), p));
@@ -555,7 +584,42 @@ fn local_table<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     }
     let mut c = column![ui::table(lines, p)].spacing(10);
     if s.dl.is_some() {
-        c = c.push(ui::muted("a download is running: cancel it to switch or delete models", p));
+        c = c.push(ui::muted("a download is running: pause it to switch or delete models (it resumes later)", p));
+    }
+    let idle = !s.busy && s.dl.is_none();
+    let importing = s.dl.as_ref().filter(|d| d.id == "import");
+    c = c.push(ui::muted("Import a .gguf from a USB stick or a file", p));
+    c = c.push(ui::wrap_row(vec![
+        ui::field(
+            "/media/usb/model.gguf",
+            &s.import_path,
+            false,
+            Msg::ImportPath,
+            Some(Msg::Import(s.import_path.clone())),
+            p,
+        ),
+        kit::ikey(
+            Icon::Download,
+            "Import",
+            Key::Ghost,
+            (idle && !s.import_path.trim().is_empty()).then(|| Msg::Import(s.import_path.clone())),
+            p,
+        ),
+    ]));
+    if let Some(d) = importing {
+        c = c.push(
+            row![ui::progress(d, p), kit::ikey(Icon::Stop, "Cancel", Key::Ghost, Some(Msg::Cancel), p)].spacing(10),
+        );
+    }
+    for f in &s.data.found {
+        c = c.push(
+            row![
+                ui::muted(f.clone(), p),
+                kit::ikey(Icon::Download, "Import", Key::Ghost, idle.then(|| Msg::Import(f.clone())), p)
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
     }
     c.into()
 }
@@ -733,7 +797,7 @@ fn in_use<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             let (led, why) = match &u.status {
                 Some(None) => (p.spark, None),
                 Some(Some(why)) => (p.signal, Some(why.clone())),
-                None => (p.dim, None),
+                None => (p.spark, None),
             };
             let provider = if u.provider.is_empty() { name.as_str() } else { u.provider.as_str() };
             let words = format!(

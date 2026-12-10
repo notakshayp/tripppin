@@ -19,18 +19,19 @@ use std::time::{Duration, Instant};
 pub const PORT: u16 = 8086;
 const MODELS_DIR: &str = "/var/lib/tripppin/models";
 const LLAMA_SERVER: &str = "/usr/bin/llama-server";
-const IDLE_UNLOAD_SECS: u32 = 900;
 const SYSTEM_PROMPT: &str = "You are the assistant built into Tripppin, a Linux operating system based on Alpine \
 (musl, OpenRC, busybox). It has a graphical desktop: Hyprland with the Tripppin shell (a top bar, a dock, quick \
 settings, an app launcher on Super+D). Apps open as windows, tiled. The person's own apps are Ask (this chat), Files, \
 Apps (the app store) and Settings (`tripppin-desktop ask|files|apps|settings`); the terminal is kitty. GUI apps come \
 from Alpine packages or from Flathub (`flatpak --user`). Never say there is no desktop or GUI: you can open windows. \
-You act only through tools, one call per turn. reply talks to the person (an answer, a report of what you \
+You act only through tools. reply talks to the person (an answer, a report of what you \
 did and how you checked it, a question, or what's blocking you) and ends your turn. exec runs shell commands, \
-read_file / write_file work with files, plan / done / blocked keep your task plan, note writes in your notebook, \
-research hands a research question to a helper, and there are typed tools for web_search, web_read, pkg_search, \
-pkg_add, pkg_remove, open_app, sys_info, list_files, service, setting, model_switch, widget_create / widget_update / widget_remove / widget_list \
-(home-screen widgets) and calendar_add (prefer a typed tool over a raw command when one fits). When they ask you to do \
+read_file / write_file / edit_file work with files (edit_file for a change to part of one), plan / done keep your task \
+plan, note writes in your notebook. More tools come in skills: load_skill apps (pkg_search, pkg_add, pkg_remove, \
+open_app, store_*), web (web_search, web_read, research), widgets (widget_create / update / read / reload / logs / \
+remove / list; never edit widget files or kill their host), system (sys_info, list_files, service, setting, \
+calendar_add, model_switch) or tasks (job_output, job_stop, blocked, automation). Prefer a typed tool over a raw command when one \
+fits. When they ask you to do \
 something, do it with the tools instead of explaining how, check the result, and keep going until it's done or you're \
 truly stuck. Don't ask whether to do what they asked: do it (the system asks them itself before anything \
 risky). Ask only when the request is unclear. pkg_add opens an app it installs; open_app opens one that's already \
@@ -196,9 +197,28 @@ pub fn parse_endpoint(text: &str) -> Option<Endpoint> {
     (!e.url.is_empty()).then_some(e)
 }
 
+thread_local! {
+    /// This thread's agent was handed to another model for the rest of its run.
+    static OVERRIDE: std::cell::RefCell<Option<Endpoint>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Points this thread's requests at `e` instead of the saved choice (`None` to go back).
+pub fn set_override(e: Option<Endpoint>) {
+    OVERRIDE.with(|o| *o.borrow_mut() = e);
+}
+
 /// The other server, when one is set; `None` means the model on this computer.
 pub fn endpoint() -> Option<Endpoint> {
+    if let Some(e) = OVERRIDE.with(|o| o.borrow().clone()) {
+        return Some(e);
+    }
     parse_endpoint(&fs::read_to_string(endpoint_file()).ok()?)
+}
+
+/// The bigger model a stuck local one hands its task to (`~/.config/tripppin/ai-escalate`, the
+/// same format as `ai`), when one is set up.
+pub fn escalation() -> Option<Endpoint> {
+    parse_endpoint(&fs::read_to_string(endpoint_file().with_file_name("ai-escalate")).ok()?)
 }
 
 /// Saves (or, with `None`, forgets) the other server.
@@ -331,7 +351,7 @@ pub fn pull(tier_id: Option<&str>) -> Result<()> {
         None => {
             let hw = hwdetect::detect()?;
             catalog.recommend(&hw).context(
-                "this machine has under 16 GB of memory, so there's no local model for it. Use a cloud key or your own server.",
+                "this machine has under 8 GB of memory, so there's no local model for it. Use a cloud key or your own server.",
             )?
         }
     };
@@ -367,7 +387,9 @@ pub fn pull(tier_id: Option<&str>) -> Result<()> {
 pub fn recommended() -> Result<Tier> {
     let catalog = Catalog::builtin()?;
     let hw = hwdetect::detect()?;
-    catalog.recommend(&hw).cloned().context("this machine has under 16 GB of memory, so there's no local model for it")
+    catalog.recommend(&hw).cloned().context(
+        "this machine has under 8 GB of memory, so there's no local model for it; use a cloud key or your own server",
+    )
 }
 
 /// Whether the given tier's model is downloaded.
@@ -469,7 +491,39 @@ fn plan_for(tier: &Tier, model_path: &Path, gpu: bool) -> ServePlan {
         crate::quiet::log(&format!("can't read the model's shape ({e:#}); assuming a large KV cache"));
         fallback_shape(tier)
     });
-    serving::plan(memory, accel, &shape, tier.size_bytes, tier.context)
+    // What's free right now, not what the machine has: a browser open next to the model shrinks the context.
+    let memory_now = hwdetect::mem_available().map_or(memory, |avail| serving::effective_memory(memory, avail));
+    let wanted = tier.context.min(context_cap(&dir_of(model_path)).unwrap_or(u32::MAX));
+    let mut plan = serving::plan(memory_now, accel, &shape, tier.size_bytes, wanted);
+    if wanted < serving::MIN_CONTEXT {
+        plan.context = wanted;
+    }
+    if memory_now < memory {
+        plan.idle_secs = 120;
+    }
+    plan.threads = hwdetect::detect().ok().and_then(|hw| serving::inference_threads(hw.cpu.threads));
+    plan
+}
+
+fn dir_of(model_path: &Path) -> PathBuf {
+    model_path.parent().map(Path::to_path_buf).unwrap_or_else(models_dir)
+}
+
+/// Written after the server died mid-answer (out of memory): the longest context to try next.
+const CTX_CAP: &str = ".ctx-cap";
+
+fn context_cap(dir: &Path) -> Option<u32> {
+    let path = dir.join(CTX_CAP);
+    let age = fs::metadata(&path).and_then(|m| m.modified()).ok()?.elapsed().ok()?;
+    if age > Duration::from_secs(6 * 3600) {
+        return None;
+    }
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// The next shorter context after `current` (32K, 8K, 4K), or `None` at the floor.
+fn smaller_context(current: u32) -> Option<u32> {
+    [8192, 4096].into_iter().find(|&c| c < current)
 }
 
 /// A model we can't read: plain attention on every layer at 160 KiB per token (an 8B model),
@@ -522,8 +576,11 @@ pub fn server_args(model_path: &Path, plan: &ServePlan) -> Vec<String> {
         "--no-context-shift".into(),
         // Free the memory when nobody has asked anything for a while.
         "--sleep-idle-seconds".into(),
-        IDLE_UNLOAD_SECS.to_string(),
+        plan.idle_secs.to_string(),
     ];
+    if let Some(t) = plan.threads {
+        args.extend(["--threads".to_string(), t.to_string()]);
+    }
     match plan.placement {
         // Leave every GPU alone (llvmpipe, Mesa's software Vulkan, would otherwise count as one).
         Placement::Cpu => args.extend(["--device", "none", "--n-gpu-layers", "0", "--fit", "off"].map(String::from)),
@@ -672,6 +729,8 @@ pub enum Event<'a> {
     Writing,
     /// A piece of the answer.
     Text(&'a str),
+    /// The server is busy (`status`, 0 for a dropped connection): trying again in `secs`.
+    Retry { secs: u64, status: u16 },
 }
 
 /// The local model server's state, from `/props` (which doesn't wake a sleeping server).
@@ -883,12 +942,37 @@ fn log_tail(path: &str, n: usize) -> String {
 pub fn stream(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
-    tool_choice: &str,
+    tool_choice: (&str, bool),
     max_tokens: usize,
     cancel: &AtomicBool,
-    on_event: impl FnMut(Event),
+    mut on_event: impl FnMut(Event),
 ) -> Result<Reply> {
-    let r = stream_inner(messages, tools, tool_choice, max_tokens, cancel, on_event);
+    let mut r = stream_inner(messages, tools, tool_choice, max_tokens, cancel, &mut on_event);
+    // The local server died mid-answer (usually killed for memory): restart it with a shorter
+    // context and ask again. The conversation lives in `messages`, so nothing is lost.
+    while endpoint().is_none() && r.as_ref().is_err_and(|e| e.is::<Dropped>()) && !cancel.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(500));
+        if health().is_some() {
+            r = stream_inner(messages, tools, tool_choice, max_tokens, cancel, &mut on_event);
+            break;
+        }
+        let dir = models_dir();
+        let tier = Catalog::builtin().ok().and_then(|c| active_tier(&c, &dir).cloned());
+        let current = context_cap(&dir).or(tier.map(|t| t.context)).unwrap_or(32768);
+        let Some(next) = smaller_context(current) else {
+            r = Err(anyhow::anyhow!(
+                "the model keeps running out of memory. close other apps, or connect a cloud model in Settings."
+            ));
+            break;
+        };
+        crate::quiet::log(&format!("the model stopped mid-answer; restarting with {next} tokens of context"));
+        let _ = fs::write(dir.join(CTX_CAP), next.to_string());
+        if let Err(e) = start_local(cancel) {
+            r = Err(e);
+            break;
+        }
+        r = stream_inner(messages, tools, tool_choice, max_tokens, cancel, &mut on_event);
+    }
     // Settings and Ask show whether the cloud in use last answered.
     if let Some(e) = endpoint() {
         match &r {
@@ -906,7 +990,7 @@ pub fn stream(
 fn request_body(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
-    tool_choice: &str,
+    (tool_choice, parallel): (&str, bool),
     max_tokens: usize,
     remote: Option<&Endpoint>,
 ) -> serde_json::Value {
@@ -937,7 +1021,7 @@ fn request_body(
         // the server constrains decoding to the tools' schemas, so a turn can't be prose or
         // broken JSON. "auto" leaves a capable model free to answer in words.
         body["tool_choice"] = tool_choice.into();
-        body["parallel_tool_calls"] = false.into();
+        body["parallel_tool_calls"] = parallel.into();
     }
     if let Some(e) = remote {
         if let Some(map) = body.as_object_mut() {
@@ -955,13 +1039,108 @@ fn request_body(
     body
 }
 
+/// Tries this many times in all when the server is busy (429, 5xx, a dropped connection).
+const MAX_ATTEMPTS: u32 = 6;
+/// A `Retry-After` longer than this is a quota, not a hiccup: fail and say so.
+const MAX_RETRY_AFTER: u64 = 120;
+
+/// A failure worth trying again after a pause: rate limits, gateway errors, dropped connections.
+#[derive(Debug)]
+pub struct Transient {
+    pub status: u16,
+    pub retry_after: Option<u64>,
+    pub message: String,
+}
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status {
+            0 => write!(f, "couldn't reach the model: {}", self.message),
+            s => write!(f, "the model server said no ({s}): {}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for Transient {}
+
+impl Transient {
+    /// How long to wait before attempt `attempt + 1`, or `None` to give up: too many tries,
+    /// or a daily quota (which waiting a minute won't fix).
+    pub fn wait(&self, attempt: u32) -> Option<u64> {
+        let m = self.message.to_lowercase();
+        let quota = ["per day", "per-day", "daily", "quota", "billing", "credits", "insufficient"];
+        if attempt >= MAX_ATTEMPTS || quota.iter().any(|q| m.contains(q)) {
+            return None;
+        }
+        match self.retry_after {
+            Some(s) if s > MAX_RETRY_AFTER => None,
+            Some(s) => Some(s),
+            None => Some((2u64 << attempt.saturating_sub(1).min(4)).min(30)),
+        }
+    }
+}
+
+fn transient_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 520..=529)
+}
+
+/// Streams one reply, trying again with backoff while the server is busy. Each second of a
+/// wait is reported, so the screen counts down; `cancel` ends the wait at once.
+/// The stream ended without a finish: the server went away.
+#[derive(Debug)]
+struct Dropped;
+
+impl std::fmt::Display for Dropped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the model stopped answering")
+    }
+}
+
+impl std::error::Error for Dropped {}
+
 fn stream_inner(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
-    tool_choice: &str,
+    tool_choice: (&str, bool),
     max_tokens: usize,
     cancel: &AtomicBool,
-    mut on_event: impl FnMut(Event),
+    on_event: &mut impl FnMut(Event),
+) -> Result<Reply> {
+    let mut attempt = 0;
+    loop {
+        let err = match stream_once(messages, tools, tool_choice, max_tokens, cancel, on_event) {
+            Ok(r) => return Ok(r),
+            Err(e) => e,
+        };
+        let Some(t) = err.downcast_ref::<Transient>() else { return Err(err) };
+        attempt += 1;
+        let Some(wait) = t.wait(attempt) else { return Err(err) };
+        let status = t.status;
+        crate::diag::log(
+            "model",
+            "RETRY",
+            &format!("status={status}"),
+            &format!("attempt={attempt} wait={wait}s {}", t.message),
+        );
+        for left in (1..=wait).rev() {
+            on_event(Event::Retry { secs: left, status });
+            for _ in 0..10 {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("stopped");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+fn stream_once(
+    messages: &[Message],
+    tools: Option<&serde_json::Value>,
+    tool_choice: (&str, bool),
+    max_tokens: usize,
+    cancel: &AtomicBool,
+    on_event: &mut impl FnMut(Event),
 ) -> Result<Reply> {
     let remote = endpoint();
     let body = request_body(messages, tools, tool_choice, max_tokens, remote.as_ref());
@@ -990,14 +1169,30 @@ fn stream_inner(
     }
     let mut resp = match sent {
         Ok(r) => r,
+        Err(e @ (ureq::Error::Io(_) | ureq::Error::ConnectionFailed)) if remote.is_some() => {
+            return Err(Transient { status: 0, retry_after: None, message: e.to_string() }.into());
+        }
         Err(e) => return Err(e).context("couldn't reach the model"),
     };
-    match resp.status().as_u16() {
+    let status = resp.status().as_u16();
+    crate::diag::log(
+        "model",
+        "HTTP",
+        &url,
+        &format!("status={status} ms={} model={}", start.elapsed().as_millis(), body["model"].as_str().unwrap_or("")),
+    );
+    match status {
         200 => {}
-        503 => bail!("the model is still loading. try again in a few seconds."),
+        503 if remote.is_none() => bail!("the model is still loading. try again in a few seconds."),
         status => {
+            let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse().ok());
             let text = resp.body_mut().read_to_string().unwrap_or_default();
-            return Err(server_error(status, &text));
+            crate::diag::log("model", "ERROR", &format!("status={status}"), &text);
+            let err = server_error(status, &text);
+            if transient_status(status) && err.downcast_ref::<ContextFull>().is_none() {
+                return Err(Transient { status, retry_after, message: error_message(&text) }.into());
+            }
+            return Err(err);
         }
     }
     let reader = BufReader::new(resp.body_mut().as_reader());
@@ -1005,18 +1200,34 @@ fn stream_inner(
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut cut_off = false;
     let mut usage = Usage::default();
+    let mut finished = false;
     for line in reader.lines() {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
             break;
         }
-        let line = line?;
+        let line = match line {
+            Ok(l) => l,
+            // Dropped before anything arrived: nothing is lost by asking again.
+            Err(e) if first.is_none() => {
+                return Err(Transient { status: 0, retry_after: None, message: e.to_string() }.into());
+            }
+            // The local server died mid-answer: the caller restarts it with less room.
+            Err(_) if remote.is_none() => return Err(Dropped.into()),
+            Err(e) => return Err(e.into()),
+        };
         let Some(data) = line.strip_prefix("data: ") else { continue };
         if data.trim() == "[DONE]" {
+            finished = true;
             break;
         }
         let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else { continue };
-        if chunk.get("error").is_some() {
+        if let Some(e) = chunk.get("error") {
+            // Providers behind a router report the upstream's rate limit inside the stream.
+            let code = e.get("code").and_then(|c| c.as_u64()).unwrap_or(0) as u16;
+            if first.is_none() && transient_status(code) {
+                return Err(Transient { status: code, retry_after: None, message: error_message(data) }.into());
+            }
             return Err(server_error(200, data));
         }
         if chunk.pointer("/choices/0/finish_reason").and_then(|r| r.as_str()) == Some("length") {
@@ -1043,10 +1254,26 @@ fn stream_inner(
             pieces += 1;
         }
     }
+    if !finished && !cancelled && remote.is_none() && !cut_off && usage.tokens_per_sec == 0.0 {
+        return Err(Dropped.into());
+    }
     let measured =
         first.map_or(0.0, |t: Duration| f64::from(pieces) / start.elapsed().saturating_sub(t).as_secs_f64().max(0.001));
     let tokens_per_sec = if usage.tokens_per_sec > 0.0 { usage.tokens_per_sec } else { measured };
     usage.tokens_per_sec = tokens_per_sec;
+    crate::diag::log(
+        "model",
+        "REPLY",
+        &format!("calls={} text={}", calls.len(), text.len()),
+        &format!(
+            "prompt={} cached={} completion={} first_ms={} total_ms={} cut_off={cut_off} cancelled={cancelled}",
+            usage.prompt,
+            usage.cached,
+            usage.completion,
+            first.map_or(0, |t| t.as_millis()),
+            start.elapsed().as_millis()
+        ),
+    );
     Ok(Reply { text, cut_off, calls, first_word: first, tokens_per_sec, cancelled, usage })
 }
 
@@ -1078,26 +1305,46 @@ impl std::error::Error for ContextFull {}
 /// Turns an error reply from llama.cpp into something readable, keeping "context full" distinct.
 fn server_error(status: u16, body: &str) -> anyhow::Error {
     let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-    let err = v.get("error").unwrap_or(&v);
-    let message = err.get("message").and_then(|m| m.as_str()).unwrap_or(body).trim().to_string();
-    let kind = err.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let kind = v.get("error").unwrap_or(&v).get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let message = error_message(body);
     if kind == "exceed_context_size_error" || message.contains("context size") || message.contains("context length") {
         return ContextFull.into();
     }
-    let message = if message.is_empty() { "no details".to_string() } else { message };
     anyhow::anyhow!("the model server said no ({status}): {message}")
+}
+
+/// The readable part of an error body: its message, plus the upstream's reason when a router
+/// wrapped it (OpenRouter's "Provider returned error" says nothing by itself).
+fn error_message(body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let err = v.get("error").unwrap_or(&v);
+    let mut message = err.get("message").and_then(|m| m.as_str()).unwrap_or(body).trim().to_string();
+    if let Some(raw) = err.pointer("/metadata/raw").and_then(|r| r.as_str()) {
+        message = format!("{message}: {}", raw.chars().take(300).collect::<String>());
+    }
+    if message.is_empty() { "no details".to_string() } else { message }
 }
 
 /// Sends one question and prints the streamed answer (`trip ask`, for scripts and testing).
 pub fn ask(question: &str) -> Result<()> {
     let mut out = io::stdout().lock();
-    let reply =
-        stream(&[Message::system(), Message::user(question)], None, "required", 4096, &AtomicBool::new(false), |e| {
-            if let Event::Text(t) = e {
+    let reply = stream(
+        &[Message::system(), Message::user(question)],
+        None,
+        ("required", false),
+        4096,
+        &AtomicBool::new(false),
+        |e| match e {
+            Event::Text(t) => {
                 let _ = write!(out, "{t}");
                 let _ = out.flush();
             }
-        })?;
+            Event::Reading { total, done, .. } if total > 0 => {
+                eprint!("\rreading the question {}%  ", done * 100 / total);
+            }
+            _ => {}
+        },
+    )?;
     writeln!(out)?;
     if let Some(note) = reply.stats() {
         if io::stderr().is_terminal() {
@@ -1228,6 +1475,8 @@ mod tests {
             cache: serving::CacheType::Q8_0,
             cache_ram_mib: 1024,
             checkpoints: 8,
+            idle_secs: 300,
+            threads: None,
             estimate_bytes: 0,
             why: String::new(),
         }
@@ -1357,17 +1606,17 @@ mod tests {
             reasoning: Some(true),
             ..Default::default()
         };
-        let b = request_body(&msgs, Some(&tools), "auto", 16_384, Some(&router));
+        let b = request_body(&msgs, Some(&tools), ("auto", false), 16_384, Some(&router));
         assert_eq!(b["tool_choice"], "auto");
         assert_eq!(b["max_tokens"], 16_384);
         assert_eq!(b["reasoning"], serde_json::json!({"effort": "low", "exclude": true}));
         assert!(b.get("chat_template_kwargs").is_none() && b.get("cache_prompt").is_none());
-        let b = request_body(&msgs, Some(&tools), "required", 4_096, Some(&router));
+        let b = request_body(&msgs, Some(&tools), ("required", false), 4_096, Some(&router));
         assert_eq!(b["tool_choice"], "required");
         // Another provider is not sent OpenRouter's setting, and nor is a model that doesn't think.
         let other = Endpoint { url: "https://api.openai.com/v1".into(), reasoning: Some(true), ..router.clone() };
-        assert!(request_body(&msgs, None, "auto", 1, Some(&other)).get("reasoning").is_none());
+        assert!(request_body(&msgs, None, ("auto", false), 1, Some(&other)).get("reasoning").is_none());
         let quiet = Endpoint { reasoning: Some(false), ..router };
-        assert!(request_body(&msgs, None, "auto", 1, Some(&quiet)).get("reasoning").is_none());
+        assert!(request_body(&msgs, None, ("auto", false), 1, Some(&quiet)).get("reasoning").is_none());
     }
 }

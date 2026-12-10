@@ -5,11 +5,14 @@ mod ask;
 mod files;
 mod installer;
 // The toolkit is shared by every screen; each uses part of it.
+#[cfg(test)]
+mod contract_tests;
 #[allow(dead_code)]
 mod kit;
 mod lock;
 mod picker;
 mod settings;
+mod setup;
 mod shell;
 mod shot;
 #[allow(dead_code)]
@@ -76,6 +79,12 @@ enum What {
     Lock,
     /// The installer (the live ISO opens it on start).
     Installer,
+    /// First-boot setup (shown once; the session starts it).
+    Setup {
+        /// Show it even if it was done before.
+        #[arg(long)]
+        force: bool,
+    },
     /// Settings.
     Settings {
         /// The page to open, e.g. appearance.
@@ -96,6 +105,7 @@ fn main() -> anyhow::Result<()> {
         What::Widgets { arrange } => widgets::run(arrange),
         What::Lock => lock::run(),
         What::Installer => installer::run(),
+        What::Setup { force } => setup::run(force),
         What::Settings { page } => settings::run(page.as_deref()),
     }
 }

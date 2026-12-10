@@ -1,7 +1,7 @@
 //! 14 About: what this machine is and which versions it runs.
 
 use super::ui::{self, work};
-use crate::kit::El;
+use crate::kit::{self, El, Icon, Key};
 use crate::theme::Palette;
 use iced::Task;
 use trip::quiet::{self, Limited};
@@ -22,11 +22,17 @@ pub struct Data {
 pub struct State {
     data: Data,
     loaded: bool,
+    debug: bool,
+    export: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub enum Msg {
     Loaded(Data),
+    /// Debug logging on or off for the whole session (`trip debug on/off`).
+    Debug,
+    Export,
+    Exported(Result<String, String>),
 }
 
 /// `apk info -v trip tripppin-base`: one "name-version" per line.
@@ -75,14 +81,41 @@ fn load() -> Data {
     }
 }
 
+/// `trip doctor --export`, from next to this program when it is there, else from PATH.
+fn export() -> Result<String, String> {
+    let sibling = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("trip"))).filter(|p| p.exists());
+    let out = quiet::command(&sibling.map_or("trip".into(), |p| p.display().to_string()))
+        .args(["doctor", "--export"])
+        .out()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(format!("saved {}", String::from_utf8_lossy(&out.stdout).trim()))
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().chars().take(120).collect())
+    }
+}
+
 pub fn open() -> Task<Msg> {
     work(load).map(Msg::Loaded)
 }
 
 pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
-    let Msg::Loaded(d) = m;
-    s.data = d;
-    s.loaded = true;
+    match m {
+        Msg::Loaded(d) => {
+            s.data = d;
+            s.loaded = true;
+            s.debug = trip::diag::refresh() > 0;
+        }
+        Msg::Debug => {
+            let _ = trip::diag::set_enabled(!s.debug, false);
+            s.debug = trip::diag::refresh() > 0;
+        }
+        Msg::Export => {
+            s.export = Some("writing...".into());
+            return work(export).map(Msg::Exported);
+        }
+        Msg::Exported(r) => s.export = Some(r.unwrap_or_else(|e| format!("failed: {e}"))),
+    }
     Task::none()
 }
 
@@ -105,6 +138,28 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             ui::spec("Storage", v(&d.disk), p),
             ui::spec("Kernel", ui::value(if d.kernel.is_empty() { unknown } else { d.kernel.as_str() }, p), p),
             ui::spec("Versions", ui::table(d.versions.iter().map(|x| ui::value(x, p)).collect(), p), p),
+            ui::spec(
+                "Debug log",
+                ui::line(vec![
+                    crate::kit::toggle(s.debug, Msg::Debug, p),
+                    ui::muted(trip::diag::log_dir().display(), p),
+                ]),
+                p,
+            ),
+            ui::spec(
+                "Diagnostics",
+                ui::wrap_row(vec![
+                    kit::ikey(
+                        Icon::Download,
+                        "Export diagnostics",
+                        Key::Ghost,
+                        s.export.as_deref().is_none_or(|e| e != "writing...").then_some(Msg::Export),
+                        p,
+                    ),
+                    ui::muted(s.export.as_deref().unwrap_or("redacted logs and settings, no keys"), p),
+                ]),
+                p,
+            ),
         ],
         p,
     )

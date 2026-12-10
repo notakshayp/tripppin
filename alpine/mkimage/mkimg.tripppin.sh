@@ -38,15 +38,19 @@ profile_tripppin() {
 		$tripppin_firmware
 		mesa-vulkan-ati mesa-vulkan-virtio vulkan-tools
 		tripppin-base trip llama-cpp-vulkan whisper-cpp"
+	# TRIPPPIN_VARIANT=full: the offline ISO (a starter model is added to it afterwards).
+	[ "${TRIPPPIN_VARIANT:-core}" != full ] || apks="$apks playerctl power-profiles-daemon"
 	case "$ARCH" in
 	x86_64)
-		apks="$apks mesa-vulkan-intel amd-ucode intel-ucode"
+		apks="$apks mesa-vulkan-intel mesa-vulkan-nouveau amd-ucode intel-ucode"
 		# A serial console too (for testing); tty1 last so it stays the primary console.
 		kernel_cmdline="loglevel=3 console=ttyS0 console=tty1"
 		boot_addons="amd-ucode intel-ucode"
 		initrd_ucode="/boot/amd-ucode.img /boot/intel-ucode.img"
 		;;
 	aarch64)
+		# Raspberry Pi 4/5 and Rockchip boards with UEFI firmware use the same image.
+		apks="$apks mesa-vulkan-broadcom mesa-vulkan-panfrost"
 		kernel_cmdline="$kernel_cmdline console=ttyAMA0"
 		;;
 	esac

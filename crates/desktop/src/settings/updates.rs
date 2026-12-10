@@ -63,6 +63,9 @@ pub fn count_lines(out: &str) -> usize {
 /// How many installed packages have a newer version, after refreshing the indexes; `None`
 /// when that couldn't be checked (offline, or no permission).
 fn count_updates() -> Option<usize> {
+    if !trip::install::reachable() {
+        return None;
+    }
     let refreshed =
         quiet::run(quiet::root("apk").arg("update"), Duration::from_secs(120)).is_ok_and(|o| o.status.success());
     if !refreshed {
@@ -114,10 +117,14 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
         }
         Msg::Checked(n) => {
             s.phase = Phase::Idle;
-            s.available = n;
+            // Offline: keep what the last check found.
+            if n.is_some() {
+                s.available = n;
+            }
             s.msg = match n {
                 Some(0) => "everything is up to date".into(),
                 Some(n) => format!("{n} updates available"),
+                None if !trip::install::online() => "offline: showing the last check".into(),
                 None => "couldn't check (offline, or no permission)".into(),
             };
             Task::none()

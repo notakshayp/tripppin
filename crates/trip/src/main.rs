@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use hwdetect::{Catalog, Hardware, Tier};
 use serde::Serialize;
 
+mod doctor;
 mod storecmd;
 
 use trip::{agent, diag, logo, model};
@@ -12,6 +13,9 @@ use trip::{agent, diag, logo, model};
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// Write a debug log for this run (~/.local/state/tripppin/logs), like TRIP_DEBUG=1.
+    #[arg(long, global = true)]
+    debug: bool,
 }
 
 #[derive(Subcommand)]
@@ -39,9 +43,15 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true)]
         words: Vec<String>,
     },
+    /// Run tripd, the agent daemon Ask and `trip do` talk to (used by the tripd service).
+    #[command(hide = true)]
+    Serve,
     /// Manage local models.
     #[command(subcommand)]
     Model(ModelCommand),
+    /// Background alerts and schedules that post to the notification log.
+    #[command(subcommand)]
+    Automation(AutomationCommand),
     /// Find, install and remove apps (Flathub).
     #[command(subcommand)]
     Store(StoreCommand),
@@ -53,6 +63,12 @@ enum Command {
         /// Started by the Ask app: report there even if another window is in front.
         #[arg(long, hide = true)]
         from_ask: bool,
+    },
+    /// Check this machine's health; `--export` writes a redacted diagnostic bundle.
+    Doctor {
+        /// Folder for the bundle (default: Downloads); prints its path.
+        #[arg(long, num_args = 0..=1, value_name = "DIR")]
+        export: Option<Option<std::path::PathBuf>>,
     },
     /// Show the tripppin logo with a short system summary.
     Logo {
@@ -104,8 +120,20 @@ enum ModelCommand {
         /// A tier id from `trip model list`, such as cpu-16.
         tier: Option<String>,
     },
+    /// Add a .gguf from a file or USB stick.
+    Import { path: std::path::PathBuf },
     /// Run the model server (used by tripppin-llm.service).
     Serve,
+}
+
+#[derive(Subcommand)]
+enum AutomationCommand {
+    /// Check automations in the background (started with the desktop).
+    Run,
+    /// List them.
+    List,
+    /// Remove one.
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -120,7 +148,7 @@ enum DebugCommand {
     Off,
     /// Show whether debug mode is on and where the log lives.
     Status,
-    /// Print recent lines from os-loop.log.
+    /// Print recent lines from the logs in ~/.local/state/tripppin/logs.
     Tail {
         #[arg(short = 'n', long, default_value_t = 80)]
         lines: usize,
@@ -136,14 +164,31 @@ struct HwReport<'a> {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let cli = Cli::parse();
+    if cli.debug {
+        diag::force(1);
+    }
+    match cli.command {
         Command::Debug(cmd) => debug(cmd),
         Command::Hw { json } => hw(json),
-        Command::Ask { words } => model::ask(&words.join(" ")),
+        Command::Doctor { export } => doctor::run(export),
+        Command::Ask { words } => ask(&words.join(" ")),
         Command::Do { words } => agent::once(&words.join(" ")),
+        Command::Serve => trip::daemon::serve(),
         Command::Model(ModelCommand::List) => model::list(),
         Command::Model(ModelCommand::Pull { tier }) => model::pull(tier.as_deref()),
+        Command::Model(ModelCommand::Import { path }) => {
+            let name = trip::models::import(&path, &std::sync::atomic::AtomicBool::new(false), &mut |_| {})?;
+            println!("Imported {name}.");
+            Ok(())
+        }
         Command::Model(ModelCommand::Serve) => model::serve(),
+        Command::Automation(AutomationCommand::Run) => trip::automations::run(),
+        Command::Automation(AutomationCommand::List) => {
+            println!("{}", trip::automations::list());
+            Ok(())
+        }
+        Command::Automation(AutomationCommand::Remove { name }) => trip::automations::remove(&name),
         Command::Store(StoreCommand::Search { words }) => storecmd::search(&words),
         Command::Store(StoreCommand::Info { words }) => storecmd::info(&words),
         Command::Store(StoreCommand::Install { words }) => storecmd::install(&words),
@@ -154,6 +199,26 @@ fn main() -> Result<()> {
             let info = if bare { Vec::new() } else { summary() };
             Ok(logo::show(&info, !still)?)
         }
+    }
+}
+
+/// `trip ask`: through tripd, or straight to the model when it can't be reached.
+fn ask(question: &str) -> Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    match trip::daemon::ask(question, &mut |t| {
+        let _ = write!(out, "{t}");
+        let _ = out.flush();
+    }) {
+        Ok(stats) => {
+            writeln!(out)?;
+            if let Some(s) = stats {
+                eprintln!("{s}");
+            }
+            Ok(())
+        }
+        Err(e) if e.to_string() == "no daemon" => model::ask(question),
+        Err(e) => Err(e),
     }
 }
 
@@ -189,7 +254,7 @@ fn debug(cmd: DebugCommand) -> Result<()> {
     match cmd {
         DebugCommand::On { verbose } => {
             diag::set_enabled(true, verbose)?;
-            println!("debug    on{} ({})", if verbose { " (verbose)" } else { "" }, diag::log_path().display());
+            println!("debug    on{} ({})", if verbose { " (verbose)" } else { "" }, diag::log_dir().display());
         }
         DebugCommand::Off => {
             diag::set_enabled(false, false)?;
@@ -203,7 +268,7 @@ fn debug(cmd: DebugCommand) -> Result<()> {
                 _ => "verbose",
             };
             println!("debug    {state}");
-            println!("log      {}", diag::log_path().display());
+            println!("log      {}", diag::log_dir().display());
         }
         DebugCommand::Tail { lines } => {
             let out = diag::tail(lines);
@@ -213,7 +278,7 @@ fn debug(cmd: DebugCommand) -> Result<()> {
         }
         DebugCommand::Clear => {
             diag::clear_logs()?;
-            println!("cleared  {}", diag::log_path().display());
+            println!("cleared  {}", diag::log_dir().display());
         }
     }
     Ok(())
@@ -247,7 +312,7 @@ fn render(hw: &Hardware, tier: Option<&Tier>) -> String {
     }
     out += &match tier {
         Some(t) => format!("model    {} · {:.1} GB download · on this machine\n", t.model, t.download_gb()),
-        None => "model    needs a cloud key or your own server (under 16 GB)\n".to_string(),
+        None => "model    needs a cloud key or your own server (under 7 GB)\n".to_string(),
     };
     out
 }

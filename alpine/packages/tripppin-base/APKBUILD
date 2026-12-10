@@ -1,7 +1,7 @@
 # Maintainer: Tripppin <hello@trippp.in>
 pkgname=tripppin-base
 pkgver=0.1.0
-pkgrel=8
+pkgrel=12
 pkgdesc="Tripppin base system: desktop session with a sway fallback, foot, autologin, fonts, tuning"
 url="https://trippp.in"
 arch="noarch"
@@ -54,6 +54,8 @@ depends="
 	gsettings-desktop-schemas
 	xdg-desktop-portal
 	xdg-desktop-portal-gtk
+	power-profiles-daemon
+	playerctl
 	libinput
 	libinput-libs
 	mkinitfs
@@ -63,7 +65,7 @@ depends="
 # and falls back to pixman, which is what virtual machines get.
 # Hardware-specific Vulkan drivers (mesa-vulkan-intel, mesa-vulkan-ati, mesa-vulkan-virtio)
 # are pulled in per architecture by the image profile.
-install="$pkgname.post-install"
+install="$pkgname.post-install $pkgname.post-upgrade"
 options="!check"
 source="
 	sway.conf
@@ -75,6 +77,11 @@ source="
 	sysctl.conf
 	doas.conf
 	trip-update
+	grub-snapshots
+	smoke
+	autoinstall
+	tripppin-autoinstall.initd
+	tripppin-smoke.initd
 	iwd.conf
 	session
 	live-installer
@@ -85,7 +92,9 @@ source="
 	profile.sh
 	trip-runtime.initd
 	tripppin-llm.initd
+	tripppin-zram.initd
 	tripppin-llm.confd
+	tripd.initd
 	pam-tripppin-lock
 	"
 
@@ -108,10 +117,17 @@ package() {
 	install -Dm755 "$srcdir"/install.sh "$pkgdir"/usr/bin/trip-install
 	install -Dm644 "$srcdir"/pam-tripppin-lock "$pkgdir"/etc/pam.d/tripppin-lock
 	install -Dm755 "$srcdir"/trip-update "$pkgdir"/usr/bin/trip-update
+	install -Dm755 "$srcdir"/smoke "$pkgdir"/usr/libexec/tripppin/smoke
+	install -Dm755 "$srcdir"/tripppin-smoke.initd "$pkgdir"/etc/init.d/tripppin-smoke
+	install -Dm755 "$srcdir"/autoinstall "$pkgdir"/usr/libexec/tripppin/autoinstall
+	install -Dm755 "$srcdir"/tripppin-autoinstall.initd "$pkgdir"/etc/init.d/tripppin-autoinstall
+	install -Dm755 "$srcdir"/grub-snapshots "$pkgdir"/etc/grub.d/41_tripppin_snapshots
 	install -Dm644 "$srcdir"/profile.sh "$pkgdir"/etc/profile.d/tripppin.sh
 	install -Dm755 "$srcdir"/trip-runtime.initd "$pkgdir"/etc/init.d/trip-runtime
 	install -Dm755 "$srcdir"/tripppin-llm.initd "$pkgdir"/etc/init.d/tripppin-llm
+	install -Dm755 "$srcdir"/tripppin-zram.initd "$pkgdir"/etc/init.d/tripppin-zram
 	install -Dm644 "$srcdir"/tripppin-llm.confd "$pkgdir"/etc/conf.d/tripppin-llm
+	install -Dm755 "$srcdir"/tripd.initd "$pkgdir"/etc/init.d/tripd
 }
 
 sha512sums="SKIP"

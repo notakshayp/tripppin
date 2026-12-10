@@ -78,8 +78,8 @@ size=$(( $(cat "/sys/block/$name/size") * 512 ))
 [ "$size" -ge 8000000000 ] || die "the disk is smaller than 8 GB"
 
 case $arch in
-	x86_64) grubtarget=x86_64-efi; extra="mesa-vulkan-intel amd-ucode intel-ucode"; cons="console=ttyS0 " ;;
-	aarch64) grubtarget=arm64-efi; extra=""; cons="" ;;
+	x86_64) grubtarget=x86_64-efi; extra="mesa-vulkan-intel mesa-vulkan-nouveau amd-ucode intel-ucode" ;;
+	aarch64) grubtarget=arm64-efi; extra="mesa-vulkan-broadcom mesa-vulkan-panfrost" ;;
 	*) die "unsupported processor $arch" ;;
 esac
 
@@ -125,9 +125,12 @@ cp /etc/apk/keys/* /mnt/etc/apk/keys/
 # kms: the real GPU driver (and its firmware) loads in the initramfs, so the screen never
 # changes hands from the firmware framebuffer (simpledrm) to it after the session started.
 echo "features=\"ata base ext4 btrfs kms mmc nvme scsi usb virtio\"" > /mnt/etc/mkinitfs/mkinitfs.conf
+# The full (offline) ISO carries a starter model and a few extra apps.
+models=$(ls -d /media/*/models 2>/dev/null | head -n 1)
+bundle=; [ -z "$models" ] || bundle="playerctl power-profiles-daemon"
 pkgs="alpine-base alpine-conf linux-lts mkinitfs grub-efi efibootmgr btrfs-progs
 	mesa-vulkan-ati mesa-vulkan-virtio
-	tripppin-base trip llama-cpp-vulkan whisper-cpp tripppin-firmware $extra"
+	tripppin-base trip llama-cpp-vulkan whisper-cpp tripppin-firmware $extra $bundle"
 rcf=/tmp/trip-install.rc
 # Everything is on the medium, so try without the network first; fall back to it for anything missing.
 runapk() {
@@ -151,17 +154,22 @@ if ! runapk --no-network --no-cache --repository "$repo"; then
 		--repository https://dl-cdn.alpinelinux.org/alpine/v3.24/community \
 		|| die "could not install the system (see $log)"
 fi
-cat > /mnt/etc/apk/repositories <<'REPOS'
+# The channel this image was built for (stable, beta or nightly) is the one it keeps updating from.
+chan=$(cat /etc/tripppin/channel 2>/dev/null); case $chan in stable|beta) rp=$chan/ ;; *) chan=nightly; rp= ;; esac
+mkdir -p /mnt/etc/tripppin; echo "$chan" > /mnt/etc/tripppin/channel
+cat > /mnt/etc/apk/repositories <<REPOS
 https://dl-cdn.alpinelinux.org/alpine/v3.24/main
 https://dl-cdn.alpinelinux.org/alpine/v3.24/community
-https://pub-052857967eb340c9b21102c25d478f53.r2.dev/repo/v3.24/tripppin
+https://pub-052857967eb340c9b21102c25d478f53.r2.dev/repo/${rp}v3.24/tripppin
 REPOS
 prog 86
 
 step bootloader
 echo "$host" > /mnt/etc/hostname
 printf "vfat\nnls_cp437\nnls_iso8859-1\n" >> /mnt/etc/modules
-ruuid=$(blkid -s UUID -o value "$root"); euuid=$(blkid -s UUID -o value "$esp")
+# (busybox blkid ignores -o value, so pick the UUID out of its normal line)
+uuid_of() { blkid "$1" | sed -n 's/.* UUID="\([^"]*\)".*/\1/p'; }
+ruuid=$(uuid_of "$root"); euuid=$(uuid_of "$esp")
 cat > /mnt/etc/fstab <<FSTAB
 UUID=$ruuid / btrfs $opts,subvol=@ 0 0
 UUID=$ruuid /.snapshots btrfs $opts,subvol=@snapshots 0 0
@@ -187,7 +195,8 @@ step account
 chroot /mnt passwd -l root >>"$log" 2>&1
 # The live "trip" user is only for the live system; the installed one is the person.
 [ "$user" = trip ] || chroot /mnt deluser --remove-home trip >>"$log" 2>&1
-chroot /mnt adduser -D -s /bin/ash -g "$full" "$user" >>"$log" 2>&1 || die "could not create your account"
+# (A user named "trip" already exists from the package; keep it.)
+chroot /mnt id "$user" >/dev/null 2>&1 || chroot /mnt adduser -D -s /bin/ash -g "$full" "$user" >>"$log" 2>&1 || die "could not create your account"
 for g in wheel video audio input seat netdev plugdev; do
 	chroot /mnt addgroup -S "$g" >>"$log" 2>&1
 	chroot /mnt addgroup "$user" "$g" >>"$log" 2>&1
@@ -196,6 +205,10 @@ done
 mkdir -p /mnt/var/lib/tripppin/models
 chroot /mnt chown root:wheel /var/lib/tripppin /var/lib/tripppin/models >>"$log" 2>&1
 chmod 2775 /mnt/var/lib/tripppin /mnt/var/lib/tripppin/models
+if [ -n "$models" ]; then
+	cp "$models"/*.gguf /mnt/var/lib/tripppin/models/ >>"$log" 2>&1 || die "could not copy the bundled model"
+	chroot /mnt rc-update add power-profiles-daemon default >>"$log" 2>&1
+fi
 # The password travels through a pipe only.
 printf '%s:%s\n' "$user" "$pw" | chroot /mnt chpasswd -c sha512 || die "could not set your password"
 unset pw

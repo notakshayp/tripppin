@@ -105,6 +105,7 @@ pub fn start(command: &str, foreground: bool) -> Result<usize, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("TRIPPPIN_IN_SHELL", "1")
+        .envs(crate::daemon::session_env())
         .spawn()
         .map_err(|e| format!("couldn't start bash: {e}"))?;
     let log = log_dir().map(|d| d.join(format!("{}-{id}.log", std::process::id())));

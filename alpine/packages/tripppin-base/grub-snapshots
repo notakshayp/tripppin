@@ -1,0 +1,22 @@
+#!/bin/sh
+# grub-mkconfig fragment: one boot menu entry per pre-update snapshot (see trip-update).
+# Does nothing unless the root is btrfs with snapshots.
+snaps=/.snapshots
+[ "$(stat -f -c %T / 2>/dev/null)" = btrfs ] && [ -d "$snaps" ] || exit 0
+uuid=${GRUB_DEVICE_UUID:-$(blkid -s UUID -o value "$(awk '$2=="/"{d=$1} END{print d}' /proc/mounts)")}
+[ -n "$uuid" ] || exit 0
+for s in $(ls -1r "$snaps" | grep '^pre-update-'); do
+	kern=$(ls "$snaps/$s"/boot/vmlinuz-* 2>/dev/null | head -n 1) || true
+	[ -n "$kern" ] || continue
+	flavor=${kern##*/vmlinuz-}
+	[ -f "$snaps/$s/boot/initramfs-$flavor" ] || continue
+	when=${s#pre-update-}
+	cat <<ENTRY
+menuentry "Tripppin (before update $when)" {
+	insmod btrfs
+	search --no-floppy --fs-uuid --set=root $uuid
+	linux /@snapshots/$s/boot/vmlinuz-$flavor root=UUID=$uuid rootfstype=btrfs rootflags=subvol=@snapshots/$s modules=btrfs ${GRUB_CMDLINE_LINUX_DEFAULT:-quiet loglevel=3 console=tty1}
+	initrd /@snapshots/$s/boot/initramfs-$flavor
+}
+ENTRY
+done
