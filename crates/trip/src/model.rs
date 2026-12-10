@@ -672,6 +672,8 @@ pub enum Event<'a> {
     Writing,
     /// A piece of the answer.
     Text(&'a str),
+    /// The server is busy (`status`, 0 for a dropped connection): trying again in `secs`.
+    Retry { secs: u64, status: u16 },
 }
 
 /// The local model server's state, from `/props` (which doesn't wake a sleeping server).
@@ -955,6 +957,53 @@ fn request_body(
     body
 }
 
+/// Tries this many times in all when the server is busy (429, 5xx, a dropped connection).
+const MAX_ATTEMPTS: u32 = 6;
+/// A `Retry-After` longer than this is a quota, not a hiccup: fail and say so.
+const MAX_RETRY_AFTER: u64 = 120;
+
+/// A failure worth trying again after a pause: rate limits, gateway errors, dropped connections.
+#[derive(Debug)]
+pub struct Transient {
+    pub status: u16,
+    pub retry_after: Option<u64>,
+    pub message: String,
+}
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status {
+            0 => write!(f, "couldn't reach the model: {}", self.message),
+            s => write!(f, "the model server said no ({s}): {}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for Transient {}
+
+impl Transient {
+    /// How long to wait before attempt `attempt + 1`, or `None` to give up: too many tries,
+    /// or a daily quota (which waiting a minute won't fix).
+    pub fn wait(&self, attempt: u32) -> Option<u64> {
+        let m = self.message.to_lowercase();
+        let quota = ["per day", "per-day", "daily", "quota", "billing", "credits", "insufficient"];
+        if attempt >= MAX_ATTEMPTS || quota.iter().any(|q| m.contains(q)) {
+            return None;
+        }
+        match self.retry_after {
+            Some(s) if s > MAX_RETRY_AFTER => None,
+            Some(s) => Some(s),
+            None => Some((2u64 << attempt.saturating_sub(1).min(4)).min(30)),
+        }
+    }
+}
+
+fn transient_status(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 520..=529)
+}
+
+/// Streams one reply, trying again with backoff while the server is busy. Each second of a
+/// wait is reported, so the screen counts down; `cancel` ends the wait at once.
 fn stream_inner(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
@@ -962,6 +1011,36 @@ fn stream_inner(
     max_tokens: usize,
     cancel: &AtomicBool,
     mut on_event: impl FnMut(Event),
+) -> Result<Reply> {
+    let mut attempt = 0;
+    loop {
+        let err = match stream_once(messages, tools, tool_choice, max_tokens, cancel, &mut on_event) {
+            Ok(r) => return Ok(r),
+            Err(e) => e,
+        };
+        let Some(t) = err.downcast_ref::<Transient>() else { return Err(err) };
+        attempt += 1;
+        let Some(wait) = t.wait(attempt) else { return Err(err) };
+        let status = t.status;
+        for left in (1..=wait).rev() {
+            on_event(Event::Retry { secs: left, status });
+            for _ in 0..10 {
+                if cancel.load(Ordering::Relaxed) {
+                    bail!("stopped");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+fn stream_once(
+    messages: &[Message],
+    tools: Option<&serde_json::Value>,
+    tool_choice: &str,
+    max_tokens: usize,
+    cancel: &AtomicBool,
+    on_event: &mut impl FnMut(Event),
 ) -> Result<Reply> {
     let remote = endpoint();
     let body = request_body(messages, tools, tool_choice, max_tokens, remote.as_ref());
@@ -990,14 +1069,22 @@ fn stream_inner(
     }
     let mut resp = match sent {
         Ok(r) => r,
+        Err(e @ (ureq::Error::Io(_) | ureq::Error::ConnectionFailed)) if remote.is_some() => {
+            return Err(Transient { status: 0, retry_after: None, message: e.to_string() }.into());
+        }
         Err(e) => return Err(e).context("couldn't reach the model"),
     };
     match resp.status().as_u16() {
         200 => {}
-        503 => bail!("the model is still loading. try again in a few seconds."),
+        503 if remote.is_none() => bail!("the model is still loading. try again in a few seconds."),
         status => {
+            let retry_after = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()?.trim().parse().ok());
             let text = resp.body_mut().read_to_string().unwrap_or_default();
-            return Err(server_error(status, &text));
+            let err = server_error(status, &text);
+            if transient_status(status) && err.downcast_ref::<ContextFull>().is_none() {
+                return Err(Transient { status, retry_after, message: error_message(&text) }.into());
+            }
+            return Err(err);
         }
     }
     let reader = BufReader::new(resp.body_mut().as_reader());
@@ -1010,13 +1097,25 @@ fn stream_inner(
             cancelled = true;
             break;
         }
-        let line = line?;
+        let line = match line {
+            Ok(l) => l,
+            // Dropped before anything arrived: nothing is lost by asking again.
+            Err(e) if first.is_none() => {
+                return Err(Transient { status: 0, retry_after: None, message: e.to_string() }.into());
+            }
+            Err(e) => return Err(e.into()),
+        };
         let Some(data) = line.strip_prefix("data: ") else { continue };
         if data.trim() == "[DONE]" {
             break;
         }
         let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else { continue };
-        if chunk.get("error").is_some() {
+        if let Some(e) = chunk.get("error") {
+            // Providers behind a router report the upstream's rate limit inside the stream.
+            let code = e.get("code").and_then(|c| c.as_u64()).unwrap_or(0) as u16;
+            if first.is_none() && transient_status(code) {
+                return Err(Transient { status: code, retry_after: None, message: error_message(data) }.into());
+            }
             return Err(server_error(200, data));
         }
         if chunk.pointer("/choices/0/finish_reason").and_then(|r| r.as_str()) == Some("length") {
@@ -1078,14 +1177,24 @@ impl std::error::Error for ContextFull {}
 /// Turns an error reply from llama.cpp into something readable, keeping "context full" distinct.
 fn server_error(status: u16, body: &str) -> anyhow::Error {
     let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-    let err = v.get("error").unwrap_or(&v);
-    let message = err.get("message").and_then(|m| m.as_str()).unwrap_or(body).trim().to_string();
-    let kind = err.get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let kind = v.get("error").unwrap_or(&v).get("type").and_then(|t| t.as_str()).unwrap_or("");
+    let message = error_message(body);
     if kind == "exceed_context_size_error" || message.contains("context size") || message.contains("context length") {
         return ContextFull.into();
     }
-    let message = if message.is_empty() { "no details".to_string() } else { message };
     anyhow::anyhow!("the model server said no ({status}): {message}")
+}
+
+/// The readable part of an error body: its message, plus the upstream's reason when a router
+/// wrapped it (OpenRouter's "Provider returned error" says nothing by itself).
+fn error_message(body: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let err = v.get("error").unwrap_or(&v);
+    let mut message = err.get("message").and_then(|m| m.as_str()).unwrap_or(body).trim().to_string();
+    if let Some(raw) = err.pointer("/metadata/raw").and_then(|r| r.as_str()) {
+        message = format!("{message}: {}", raw.chars().take(300).collect::<String>());
+    }
+    if message.is_empty() { "no details".to_string() } else { message }
 }
 
 /// Sends one question and prints the streamed answer (`trip ask`, for scripts and testing).

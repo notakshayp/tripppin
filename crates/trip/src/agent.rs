@@ -1152,7 +1152,8 @@ fn prompt(session: &Session, hints: &[String], params: &Params) -> Vec<Message> 
             || !session.plan.is_empty()
     } else {
         !session.plan.is_empty() || !session.dropped.is_empty()
-    } || !hints.is_empty();
+    } || !hints.is_empty()
+        || session.turns.len().checked_sub(2).is_some_and(|i| session.turns[i].ok == Some(false));
     if !has_work {
         return messages;
     }
@@ -1199,6 +1200,11 @@ fn ask(
             });
         }
         model::Event::Writing => ui.waiting("writing"),
+        model::Event::Retry { secs, status } => ui.waiting(&match status {
+            0 => format!("connection dropped; retrying in {secs}s"),
+            429 => format!("rate limited (429); retrying in {secs}s"),
+            s => format!("the model server is busy ({s}); retrying in {secs}s"),
+        }),
         // The person hears from the model only through `reply`; text it writes beside a tool
         // call is its own working, kept in the conversation but not shown.
         model::Event::Text(_) => {}

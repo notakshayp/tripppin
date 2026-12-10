@@ -13,6 +13,8 @@ use trip::session::Session;
 enum Turn {
     Call(&'static str, Value),
     Text(&'static str),
+    /// An error status with a `Retry-After` of one second and this message.
+    Status(u16, &'static str),
 }
 
 /// Serves `turns` in order as streamed chat completions; returns the base URL and the
@@ -44,6 +46,15 @@ fn server(turns: Vec<Turn>) -> (String, Arc<Mutex<Vec<Value>>>) {
                 Turn::Call(name, args) => json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c",
                     "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}}]}),
                 Turn::Text(t) => json!({"choices": [{"delta": {"content": t}}]}),
+                Turn::Status(code, message) => {
+                    let body = json!({"error": {"message": message}}).to_string();
+                    let out = format!(
+                        "HTTP/1.1 {code} Busy\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(out.as_bytes()).unwrap();
+                    continue;
+                }
             };
             let out = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n"
@@ -219,5 +230,29 @@ fn a_small_model_is_made_to_call_tools_and_gets_the_notebook() {
         // The context wasn't reported: a guess of 32K gives a quarter of it to the reply.
         assert!(bodies.iter().all(|b| b["max_tokens"] == 8_192));
         assert!(messages(&bodies[1]).contains("TASK NOTEBOOK"));
+    });
+}
+
+#[test]
+fn a_busy_server_is_retried_but_a_daily_quota_is_not() {
+    isolated("a_busy_server_is_retried_but_a_daily_quota_is_not", || {
+        let (url, seen) = server(vec![
+            Turn::Status(429, "Rate limit exceeded"),
+            Turn::Status(502, "Bad gateway"),
+            Turn::Call("reply", json!({"message": "hi"})),
+            Turn::Status(429, "Rate limit exceeded: free-models-per-day"),
+        ]);
+        use_server(&url);
+        let mut s = Session::new("test");
+        s.ask("say hi");
+        assert_eq!(agent::run(&mut s, &AtomicBool::new(false), &mut Quiet).unwrap().answer, "hi");
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        s.ask("again");
+        let e = agent::run(&mut s, &AtomicBool::new(false), &mut Quiet).err().unwrap();
+        assert!(format!("{e:#}").contains("per-day"), "{e:#}");
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        // The interrupted request is shown to the next one.
+        s.ask("continue");
+        assert!(s.notebook().contains("The previous request (again) was interrupted"));
     });
 }
