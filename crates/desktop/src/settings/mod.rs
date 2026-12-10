@@ -106,7 +106,10 @@ impl Appearance {
     fn save(&self) {
         let _ = std::fs::create_dir_all(trip::paths::config_dir());
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(Self::path(), s);
+            let tmp = Self::path().with_extension("tmp");
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(tmp, Self::path());
+            }
         }
     }
 }
@@ -254,8 +257,8 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
         }
         Msg::Tick => {}
         Msg::Look(m) => {
+            s.look = Appearance::load();
             s.look.mode = m;
-            s.look.signal = theme::load_signal();
         }
         Msg::Find(t) => s.find = t,
         Msg::FindGo => {

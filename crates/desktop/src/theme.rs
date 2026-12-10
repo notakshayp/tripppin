@@ -2,6 +2,7 @@
 //! desktop draws comes from a `Palette`, so dark and light are the same design.
 
 use iced::{Color, Font, font};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// The interface face (Inter Tight) and the label face (JetBrains Mono), bundled.
 pub const INTER: &[u8] = include_bytes!("../fonts/InterTight.ttf");
@@ -154,12 +155,17 @@ impl Mode {
 
     /// The saved choice (Settings → Appearance), dark when there is none.
     pub fn load() -> Mode {
-        let path = trip::paths::config_dir().join("appearance.json");
-        std::fs::read_to_string(path)
+        static LAST: AtomicU8 = AtomicU8::new(0);
+        // A file caught mid-write or missing keeps what was last read, rather than flipping to dark.
+        let Some(v) = std::fs::read_to_string(trip::paths::config_dir().join("appearance.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| serde_json::from_value(v["mode"].clone()).ok())
-            .unwrap_or_default()
+        else {
+            return if LAST.load(Ordering::Relaxed) == 1 { Mode::Light } else { Mode::Dark };
+        };
+        let mode: Mode = serde_json::from_value(v["mode"].clone()).unwrap_or_default();
+        LAST.store((mode == Mode::Light) as u8, Ordering::Relaxed);
+        mode
     }
 }
 
