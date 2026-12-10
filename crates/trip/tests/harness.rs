@@ -277,7 +277,15 @@ fn old_outputs_are_masked_in_epochs_keeping_errors() {
             "seq 7 206",
             "seq 8 207",
         ];
-        let mut turns: Vec<Turn> = cmds.iter().map(|c| Turn::Call("exec", json!({"command": c}))).collect();
+        // Long lines, so each output is worth masking.
+        let mut turns: Vec<Turn> = cmds
+            .iter()
+            .map(|c| {
+                let (run, rest) = c.split_once(';').unwrap_or((c, ""));
+                let rest = if rest.is_empty() { String::new() } else { format!(";{rest}") };
+                Turn::Call("exec", json!({"command": format!("{run} | sed 's/$/ of a long line of output/'{rest}")}))
+            })
+            .collect();
         turns.push(Turn::Call("reply", json!({"message": "done"})));
         let (url, seen) = server(turns);
         use_server(&url);
