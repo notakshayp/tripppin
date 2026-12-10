@@ -48,6 +48,9 @@ enum Command {
     /// Manage local models.
     #[command(subcommand)]
     Model(ModelCommand),
+    /// Background alerts and schedules that post to the notification log.
+    #[command(subcommand)]
+    Automation(AutomationCommand),
     /// Find, install and remove apps (Flathub).
     #[command(subcommand)]
     Store(StoreCommand),
@@ -110,8 +113,20 @@ enum ModelCommand {
         /// A tier id from `trip model list`, such as cpu-16.
         tier: Option<String>,
     },
+    /// Add a .gguf from a file or USB stick.
+    Import { path: std::path::PathBuf },
     /// Run the model server (used by tripppin-llm.service).
     Serve,
+}
+
+#[derive(Subcommand)]
+enum AutomationCommand {
+    /// Check automations in the background (started with the desktop).
+    Run,
+    /// List them.
+    List,
+    /// Remove one.
+    Remove { name: String },
 }
 
 #[derive(Subcommand)]
@@ -154,7 +169,18 @@ fn main() -> Result<()> {
         Command::Serve => trip::daemon::serve(),
         Command::Model(ModelCommand::List) => model::list(),
         Command::Model(ModelCommand::Pull { tier }) => model::pull(tier.as_deref()),
+        Command::Model(ModelCommand::Import { path }) => {
+            let name = trip::models::import(&path, &std::sync::atomic::AtomicBool::new(false), &mut |_| {})?;
+            println!("Imported {name}.");
+            Ok(())
+        }
         Command::Model(ModelCommand::Serve) => model::serve(),
+        Command::Automation(AutomationCommand::Run) => trip::automations::run(),
+        Command::Automation(AutomationCommand::List) => {
+            println!("{}", trip::automations::list());
+            Ok(())
+        }
+        Command::Automation(AutomationCommand::Remove { name }) => trip::automations::remove(&name),
         Command::Store(StoreCommand::Search { words }) => storecmd::search(&words),
         Command::Store(StoreCommand::Info { words }) => storecmd::info(&words),
         Command::Store(StoreCommand::Install { words }) => storecmd::install(&words),
@@ -278,7 +304,7 @@ fn render(hw: &Hardware, tier: Option<&Tier>) -> String {
     }
     out += &match tier {
         Some(t) => format!("model    {} · {:.1} GB download · on this machine\n", t.model, t.download_gb()),
-        None => "model    needs a cloud key or your own server (under 16 GB)\n".to_string(),
+        None => "model    needs a cloud key or your own server (under 7 GB)\n".to_string(),
     };
     out
 }

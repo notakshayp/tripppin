@@ -57,9 +57,9 @@ changing one, check widget_logs; fix what it reports with widget_update.",
     ),
     (
         "tasks",
-        "check or stop background jobs, mark a plan step blocked",
-        &["job_output", "job_stop", "blocked"],
-        "job_output checks a job without waiting; job_stop ends it; blocked marks a plan step that can't be done.",
+        "check or stop background jobs, mark a plan step blocked, schedule automations",
+        &["job_output", "job_stop", "blocked", "automation"],
+        "job_output checks a job without waiting; job_stop ends it; blocked marks a plan step that can't be done; automation adds, lists or removes background automations.",
     ),
 ];
 

@@ -15,6 +15,6 @@ fi
 if command -v rc-update >/dev/null 2>&1; then
     for s in devfs dmesg udev udev-trigger; do rc-update -q add $s sysinit; done
     for s in modules sysctl hostname bootmisc syslog loopback; do rc-update -q add $s boot; done
-    for s in trip-runtime seatd dbus iwd bluetooth dhcpcd acpid chronyd tripppin-llm tripd; do rc-update -q add $s default; done
+    for s in trip-runtime seatd dbus iwd bluetooth dhcpcd acpid chronyd tripppin-zram tripppin-llm tripd; do rc-update -q add $s default; done
 fi
 exit 0

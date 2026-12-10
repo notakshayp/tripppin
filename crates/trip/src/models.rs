@@ -289,6 +289,9 @@ fn write_chosen(dir: &Path, id: &str) -> Result<()> {
 /// Deletes a model's file and any unfinished download of it. When it was the one in use, the
 /// service moves to another downloaded model, or stops when none is left.
 pub fn delete(t: &Tier) -> Result<()> {
+    if t.id.starts_with("custom-") {
+        forget_custom(&t.id);
+    }
     let catalog = Catalog::builtin()?;
     let dir = model::models_dir();
     let was_active = model::active_tier(&catalog, &dir).is_some_and(|a| a.id == t.id);
@@ -311,6 +314,125 @@ pub fn delete(t: &Tier) -> Result<()> {
             systemctl("stop")
         }
     }
+}
+
+/// Adds a `.gguf` from a file or USB stick. A file matching a catalog model's checksum becomes
+/// that model; anything else is registered as a custom model of its own. Returns its name.
+pub fn import(src: &Path, cancel: &AtomicBool, on_progress: &mut dyn FnMut(Progress)) -> Result<String> {
+    let dir = model::models_dir();
+    let size = fs::metadata(src).with_context(|| format!("can't read {}", src.display()))?.len();
+    let name = src.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+    if !name.to_lowercase().ends_with(".gguf") {
+        bail!("That isn't a .gguf model file.");
+    }
+    let mut magic = [0u8; 4];
+    File::open(src)?.read_exact(&mut magic).ok();
+    if &magic != b"GGUF" {
+        bail!("That file isn't a GGUF model.");
+    }
+    on_progress(Progress::Checking);
+    let sha = sha256_file(src, cancel)?;
+    let catalog = Catalog::builtin()?;
+    let known = catalog.tiers.iter().find(|t| t.sha256 == sha).cloned();
+    let (file, label) = match &known {
+        Some(t) => (t.file.clone(), t.model.clone()),
+        None => {
+            let safe: String =
+                name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
+            (safe, name.trim_end_matches(".gguf").trim_end_matches(".GGUF").to_string())
+        }
+    };
+    fs::create_dir_all(&dir).map_err(|e| not_allowed(e, &dir))?;
+    let dest = dir.join(&file);
+    if !dest.exists() || fs::metadata(&dest).map_or(0, |m| m.len()) != size {
+        if let Some(free) = free_space()
+            && free < size + 1_000_000_000
+        {
+            bail!("Not enough space: it needs {:.1} GB free. Delete a model or other files first.", size as f64 / 1e9);
+        }
+        let part = dir.join(format!("{file}.part"));
+        let mut input = File::open(src)?;
+        let mut out = File::create(&part).map_err(|e| not_allowed(e, &dir))?;
+        let (mut buf, mut done, start, mut last) = (vec![0u8; 1 << 20], 0u64, Instant::now(), Instant::now());
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                fs::remove_file(&part).ok();
+                return Err(Cancelled.into());
+            }
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            done += n as u64;
+            if last.elapsed() >= Duration::from_millis(250) {
+                last = Instant::now();
+                on_progress(Progress::Downloading(done, size, done as f64 / start.elapsed().as_secs_f64().max(0.001)));
+            }
+        }
+        out.sync_all()?;
+        fs::rename(&part, &dest).map_err(|e| not_allowed(e, &dir))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dest, fs::Permissions::from_mode(0o664)).ok();
+        }
+    }
+    if known.is_none() {
+        let context = hwdetect::gguf::read_shape(&dest).map_or(8192, |s| s.train_context.clamp(8192, 32768));
+        register_custom(&dir, &file, &label, size, &sha, context)?;
+    }
+    Ok(label)
+}
+
+fn register_custom(dir: &Path, file: &str, label: &str, size: u64, sha: &str, context: u32) -> Result<()> {
+    let id = format!("custom-{}", &sha[..8]);
+    let path = dir.join("custom.toml");
+    let mut text = fs::read_to_string(&path).unwrap_or_else(|_| "schema = 1\n".into());
+    if text.contains(&format!("id = \"{id}\"")) {
+        return Ok(());
+    }
+    let label = label.replace(['"', '\\'], "");
+    text.push_str(&format!(
+        "\n[[tier]]\nid = \"{id}\"\nmodel = \"{label}\"\nlicense = \"unknown\"\nchoice = true\nabout = \"imported from a file\"\nfile = \"{file}\"\nurl = \"https://local.invalid/{file}\"\nsize_bytes = {size}\nsha256 = \"{sha}\"\ncontext = {context}\n"
+    ));
+    fs::write(&path, text).map_err(|e| not_allowed(e, dir))
+}
+
+fn forget_custom(id: &str) {
+    let path = model::models_dir().join("custom.toml");
+    let Ok(text) = fs::read_to_string(&path) else { return };
+    let mut parts = text.split("\n[[tier]]\n");
+    let head = parts.next().unwrap_or("schema = 1\n").to_string();
+    let kept: Vec<&str> = parts.filter(|p| !p.contains(&format!("id = \"{id}\""))).collect();
+    let out = kept.iter().fold(head, |acc, p| format!("{acc}\n[[tier]]\n{p}"));
+    fs::write(path, out).ok();
+}
+
+/// `.gguf` files on USB sticks and in Downloads, for the import list.
+pub fn find_importable() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for base in ["/media", "/run/media", "/mnt"] {
+        for e in fs::read_dir(base).into_iter().flatten().flatten() {
+            roots.push(e.path());
+            // /run/media/<user>/<label>
+            for e2 in fs::read_dir(e.path()).into_iter().flatten().flatten() {
+                roots.push(e2.path());
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join("Downloads"));
+    }
+    let mut out: Vec<PathBuf> = roots
+        .iter()
+        .flat_map(|r| fs::read_dir(r).into_iter().flatten().flatten())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("gguf")) && p.is_file())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Restarts the model service (administrators may, without a password).

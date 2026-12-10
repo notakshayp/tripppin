@@ -19,7 +19,6 @@ use std::time::{Duration, Instant};
 pub const PORT: u16 = 8086;
 const MODELS_DIR: &str = "/var/lib/tripppin/models";
 const LLAMA_SERVER: &str = "/usr/bin/llama-server";
-const IDLE_UNLOAD_SECS: u32 = 900;
 const SYSTEM_PROMPT: &str = "You are the assistant built into Tripppin, a Linux operating system based on Alpine \
 (musl, OpenRC, busybox). It has a graphical desktop: Hyprland with the Tripppin shell (a top bar, a dock, quick \
 settings, an app launcher on Super+D). Apps open as windows, tiled. The person's own apps are Ask (this chat), Files, \
@@ -31,7 +30,7 @@ read_file / write_file / edit_file work with files (edit_file for a change to pa
 plan, note writes in your notebook. More tools come in skills: load_skill apps (pkg_search, pkg_add, pkg_remove, \
 open_app, store_*), web (web_search, web_read, research), widgets (widget_create / update / read / reload / logs / \
 remove / list; never edit widget files or kill their host), system (sys_info, list_files, service, setting, \
-calendar_add, model_switch) or tasks (job_output, job_stop, blocked). Prefer a typed tool over a raw command when one \
+calendar_add, model_switch) or tasks (job_output, job_stop, blocked, automation). Prefer a typed tool over a raw command when one \
 fits. When they ask you to do \
 something, do it with the tools instead of explaining how, check the result, and keep going until it's done or you're \
 truly stuck. Don't ask whether to do what they asked: do it (the system asks them itself before anything \
@@ -352,7 +351,7 @@ pub fn pull(tier_id: Option<&str>) -> Result<()> {
         None => {
             let hw = hwdetect::detect()?;
             catalog.recommend(&hw).context(
-                "this machine has under 16 GB of memory, so there's no local model for it. Use a cloud key or your own server.",
+                "this machine has under 8 GB of memory, so there's no local model for it. Use a cloud key or your own server.",
             )?
         }
     };
@@ -388,7 +387,9 @@ pub fn pull(tier_id: Option<&str>) -> Result<()> {
 pub fn recommended() -> Result<Tier> {
     let catalog = Catalog::builtin()?;
     let hw = hwdetect::detect()?;
-    catalog.recommend(&hw).cloned().context("this machine has under 16 GB of memory, so there's no local model for it")
+    catalog.recommend(&hw).cloned().context(
+        "this machine has under 8 GB of memory, so there's no local model for it; use a cloud key or your own server",
+    )
 }
 
 /// Whether the given tier's model is downloaded.
@@ -490,7 +491,39 @@ fn plan_for(tier: &Tier, model_path: &Path, gpu: bool) -> ServePlan {
         crate::quiet::log(&format!("can't read the model's shape ({e:#}); assuming a large KV cache"));
         fallback_shape(tier)
     });
-    serving::plan(memory, accel, &shape, tier.size_bytes, tier.context)
+    // What's free right now, not what the machine has: a browser open next to the model shrinks the context.
+    let memory_now = hwdetect::mem_available().map_or(memory, |avail| serving::effective_memory(memory, avail));
+    let wanted = tier.context.min(context_cap(&dir_of(model_path)).unwrap_or(u32::MAX));
+    let mut plan = serving::plan(memory_now, accel, &shape, tier.size_bytes, wanted);
+    if wanted < serving::MIN_CONTEXT {
+        plan.context = wanted;
+    }
+    if memory_now < memory {
+        plan.idle_secs = 120;
+    }
+    plan.threads = hwdetect::detect().ok().and_then(|hw| serving::inference_threads(hw.cpu.threads));
+    plan
+}
+
+fn dir_of(model_path: &Path) -> PathBuf {
+    model_path.parent().map(Path::to_path_buf).unwrap_or_else(models_dir)
+}
+
+/// Written after the server died mid-answer (out of memory): the longest context to try next.
+const CTX_CAP: &str = ".ctx-cap";
+
+fn context_cap(dir: &Path) -> Option<u32> {
+    let path = dir.join(CTX_CAP);
+    let age = fs::metadata(&path).and_then(|m| m.modified()).ok()?.elapsed().ok()?;
+    if age > Duration::from_secs(6 * 3600) {
+        return None;
+    }
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+/// The next shorter context after `current` (32K, 8K, 4K), or `None` at the floor.
+fn smaller_context(current: u32) -> Option<u32> {
+    [8192, 4096].into_iter().find(|&c| c < current)
 }
 
 /// A model we can't read: plain attention on every layer at 160 KiB per token (an 8B model),
@@ -543,8 +576,11 @@ pub fn server_args(model_path: &Path, plan: &ServePlan) -> Vec<String> {
         "--no-context-shift".into(),
         // Free the memory when nobody has asked anything for a while.
         "--sleep-idle-seconds".into(),
-        IDLE_UNLOAD_SECS.to_string(),
+        plan.idle_secs.to_string(),
     ];
+    if let Some(t) = plan.threads {
+        args.extend(["--threads".to_string(), t.to_string()]);
+    }
     match plan.placement {
         // Leave every GPU alone (llvmpipe, Mesa's software Vulkan, would otherwise count as one).
         Placement::Cpu => args.extend(["--device", "none", "--n-gpu-layers", "0", "--fit", "off"].map(String::from)),
@@ -909,9 +945,34 @@ pub fn stream(
     tool_choice: (&str, bool),
     max_tokens: usize,
     cancel: &AtomicBool,
-    on_event: impl FnMut(Event),
+    mut on_event: impl FnMut(Event),
 ) -> Result<Reply> {
-    let r = stream_inner(messages, tools, tool_choice, max_tokens, cancel, on_event);
+    let mut r = stream_inner(messages, tools, tool_choice, max_tokens, cancel, &mut on_event);
+    // The local server died mid-answer (usually killed for memory): restart it with a shorter
+    // context and ask again. The conversation lives in `messages`, so nothing is lost.
+    while endpoint().is_none() && r.as_ref().is_err_and(|e| e.is::<Dropped>()) && !cancel.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(500));
+        if health().is_some() {
+            r = stream_inner(messages, tools, tool_choice, max_tokens, cancel, &mut on_event);
+            break;
+        }
+        let dir = models_dir();
+        let tier = Catalog::builtin().ok().and_then(|c| active_tier(&c, &dir).cloned());
+        let current = context_cap(&dir).or(tier.map(|t| t.context)).unwrap_or(32768);
+        let Some(next) = smaller_context(current) else {
+            r = Err(anyhow::anyhow!(
+                "the model keeps running out of memory. close other apps, or connect a cloud model in Settings."
+            ));
+            break;
+        };
+        crate::quiet::log(&format!("the model stopped mid-answer; restarting with {next} tokens of context"));
+        let _ = fs::write(dir.join(CTX_CAP), next.to_string());
+        if let Err(e) = start_local(cancel) {
+            r = Err(e);
+            break;
+        }
+        r = stream_inner(messages, tools, tool_choice, max_tokens, cancel, &mut on_event);
+    }
     // Settings and Ask show whether the cloud in use last answered.
     if let Some(e) = endpoint() {
         match &r {
@@ -1025,17 +1086,29 @@ fn transient_status(status: u16) -> bool {
 
 /// Streams one reply, trying again with backoff while the server is busy. Each second of a
 /// wait is reported, so the screen counts down; `cancel` ends the wait at once.
+/// The stream ended without a finish: the server went away.
+#[derive(Debug)]
+struct Dropped;
+
+impl std::fmt::Display for Dropped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the model stopped answering")
+    }
+}
+
+impl std::error::Error for Dropped {}
+
 fn stream_inner(
     messages: &[Message],
     tools: Option<&serde_json::Value>,
     tool_choice: (&str, bool),
     max_tokens: usize,
     cancel: &AtomicBool,
-    mut on_event: impl FnMut(Event),
+    on_event: &mut impl FnMut(Event),
 ) -> Result<Reply> {
     let mut attempt = 0;
     loop {
-        let err = match stream_once(messages, tools, tool_choice, max_tokens, cancel, &mut on_event) {
+        let err = match stream_once(messages, tools, tool_choice, max_tokens, cancel, on_event) {
             Ok(r) => return Ok(r),
             Err(e) => e,
         };
@@ -1127,6 +1200,7 @@ fn stream_once(
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut cut_off = false;
     let mut usage = Usage::default();
+    let mut finished = false;
     for line in reader.lines() {
         if cancel.load(Ordering::Relaxed) {
             cancelled = true;
@@ -1138,10 +1212,13 @@ fn stream_once(
             Err(e) if first.is_none() => {
                 return Err(Transient { status: 0, retry_after: None, message: e.to_string() }.into());
             }
+            // The local server died mid-answer: the caller restarts it with less room.
+            Err(_) if remote.is_none() => return Err(Dropped.into()),
             Err(e) => return Err(e.into()),
         };
         let Some(data) = line.strip_prefix("data: ") else { continue };
         if data.trim() == "[DONE]" {
+            finished = true;
             break;
         }
         let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) else { continue };
@@ -1176,6 +1253,9 @@ fn stream_once(
         if called {
             pieces += 1;
         }
+    }
+    if !finished && !cancelled && remote.is_none() && !cut_off && usage.tokens_per_sec == 0.0 {
+        return Err(Dropped.into());
     }
     let measured =
         first.map_or(0.0, |t: Duration| f64::from(pieces) / start.elapsed().saturating_sub(t).as_secs_f64().max(0.001));
@@ -1255,9 +1335,15 @@ pub fn ask(question: &str) -> Result<()> {
         4096,
         &AtomicBool::new(false),
         |e| {
-            if let Event::Text(t) = e {
-                let _ = write!(out, "{t}");
-                let _ = out.flush();
+            match e {
+                Event::Text(t) => {
+                    let _ = write!(out, "{t}");
+                    let _ = out.flush();
+                }
+                Event::Reading { total, done, .. } if total > 0 => {
+                    eprint!("\rreading the question {}%  ", done * 100 / total);
+                }
+                _ => {}
             }
         },
     )?;
@@ -1391,6 +1477,8 @@ mod tests {
             cache: serving::CacheType::Q8_0,
             cache_ram_mib: 1024,
             checkpoints: 8,
+            idle_secs: 300,
+            threads: None,
             estimate_bytes: 0,
             why: String::new(),
         }

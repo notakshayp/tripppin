@@ -46,7 +46,18 @@ impl Tier {
 impl Catalog {
     /// The catalog built into this binary.
     pub fn builtin() -> Result<Self> {
-        Self::parse(include_str!("../../../models/catalog.toml"))
+        let mut catalog = Self::parse(include_str!("../../../models/catalog.toml"))?;
+        // Models the person imported from a file (see `custom.toml` in the models folder).
+        let dir = std::env::var_os("TRIPPPIN_MODELS")
+            .map_or_else(|| "/var/lib/tripppin/models".into(), std::path::PathBuf::from);
+        if let Some(extra) = std::fs::read_to_string(dir.join("custom.toml")).ok().and_then(|t| Self::parse(&t).ok()) {
+            for t in extra.tiers {
+                if !catalog.tiers.iter().any(|c| c.id == t.id) {
+                    catalog.tiers.push(Tier { choice: true, ..t });
+                }
+            }
+        }
+        Ok(catalog)
     }
 
     pub fn parse(text: &str) -> Result<Self> {
@@ -116,8 +127,10 @@ mod tests {
     }
 
     #[test]
-    fn small_machines_get_no_local_model() {
-        assert_eq!(pick(7.6, None), None);
+    fn small_machines_get_a_small_model_or_cloud() {
+        assert_eq!(pick(3.8, None), None);
+        assert_eq!(pick(7.6, None).as_deref(), Some("cpu-8"));
+        assert_eq!(pick(15.3, None).as_deref(), Some("cpu-16"));
     }
 
     #[test]
