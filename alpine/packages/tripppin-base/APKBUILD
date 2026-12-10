@@ -1,7 +1,7 @@
 # Maintainer: Tripppin <hello@trippp.in>
 pkgname=tripppin-base
 pkgver=0.1.0
-pkgrel=8
+pkgrel=9
 pkgdesc="Tripppin base system: desktop session with a sway fallback, foot, autologin, fonts, tuning"
 url="https://trippp.in"
 arch="noarch"
@@ -54,6 +54,8 @@ depends="
 	gsettings-desktop-schemas
 	xdg-desktop-portal
 	xdg-desktop-portal-gtk
+	power-profiles-daemon
+	playerctl
 	libinput
 	libinput-libs
 	mkinitfs
@@ -85,6 +87,7 @@ source="
 	profile.sh
 	trip-runtime.initd
 	tripppin-llm.initd
+	tripppin-zram.initd
 	tripppin-llm.confd
 	pam-tripppin-lock
 	"
@@ -111,6 +114,7 @@ package() {
 	install -Dm644 "$srcdir"/profile.sh "$pkgdir"/etc/profile.d/tripppin.sh
 	install -Dm755 "$srcdir"/trip-runtime.initd "$pkgdir"/etc/init.d/trip-runtime
 	install -Dm755 "$srcdir"/tripppin-llm.initd "$pkgdir"/etc/init.d/tripppin-llm
+	install -Dm755 "$srcdir"/tripppin-zram.initd "$pkgdir"/etc/init.d/tripppin-zram
 	install -Dm644 "$srcdir"/tripppin-llm.confd "$pkgdir"/etc/conf.d/tripppin-llm
 }
 
