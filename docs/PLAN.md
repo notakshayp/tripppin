@@ -230,3 +230,10 @@ The TUI is removed (`trip home`, `trip shell`, braille/follow helpers, ratatui a
 - Display & settings persistence: `03 Display` exposes live `availableModes` resolution/refresh switching alongside scale (saved in `display.json` and `settings.conf`); `settings.conf` always syncs at session start; `state.json` persists & restores brightness, volume/mute/default sink, and Bluetooth power; `05 Appearance` signal colour and motion apply live and persist; `06 Desktop -> Dock` toggles live; `Updates -> Restart now` invokes `/sbin/reboot`.
 - Installer: `tripppin-desktop installer` opens full screen on the live ISO (backend `trip-install`).
 - CLI kept: `trip ask`, `trip do`, `trip model`, `trip store`, `trip dictate`, `trip logo`, `trip hw`.
+
+## System plumbing (branch `system`, #60 #62 #63 #64 #70)
+- Session bus gets the display before portals start; `power-profiles-daemon` and `playerctl` in the base; zram swap (half of RAM, zstd) via `tripppin-zram`.
+- Tiers: `cpu-8` (Qwen3.5 2B, 8K context) for 7 to 14.5 GiB; under 7 GiB goes cloud-first.
+- Serving plans from live `MemAvailable`, keeps 2 threads for the desktop, 256 MiB prompt cache up to 16 GiB; a server killed mid-answer restarts at 8K then 4K (`.ctx-cap`) and the turn retries.
+- Settings -> AI: Pause/Resume downloads, import a `.gguf` (catalog checksum match, else a custom entry in `custom.toml`). Apps and Updates skip network work offline (`install::reachable`).
+- Automations: `~/.config/tripppin/automations/*.toml` (every/cron, battery/disk conditions), run by `trip automation run`, posting to `notify.jsonl`; Ask's `automation` tool adds, lists, removes.

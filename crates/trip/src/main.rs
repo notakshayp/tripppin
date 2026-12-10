@@ -107,6 +107,8 @@ enum ModelCommand {
         /// A tier id from `trip model list`, such as cpu-16.
         tier: Option<String>,
     },
+    /// Add a .gguf from a file or USB stick.
+    Import { path: std::path::PathBuf },
     /// Run the model server (used by tripppin-llm.service).
     Serve,
 }
@@ -156,6 +158,11 @@ fn main() -> Result<()> {
         Command::Do { words } => agent::once(&words.join(" ")),
         Command::Model(ModelCommand::List) => model::list(),
         Command::Model(ModelCommand::Pull { tier }) => model::pull(tier.as_deref()),
+        Command::Model(ModelCommand::Import { path }) => {
+            let name = trip::models::import(&path, &std::sync::atomic::AtomicBool::new(false), &mut |_| {})?;
+            println!("Imported {name}.");
+            Ok(())
+        }
         Command::Model(ModelCommand::Serve) => model::serve(),
         Command::Automation(AutomationCommand::Run) => trip::automations::run(),
         Command::Automation(AutomationCommand::List) => {
