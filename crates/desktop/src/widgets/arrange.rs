@@ -35,12 +35,22 @@ pub enum Ar {
     AskDelete(String),
     CancelDelete,
     Delete(String),
+    /// The wheel moved the canvas by this many pixels.
+    Scroll(i32),
     Noop,
+}
+
+pub fn scroll_px(d: mouse::ScrollDelta) -> i32 {
+    match d {
+        mouse::ScrollDelta::Lines { y, .. } => (y * 60.0) as i32,
+        mouse::ScrollDelta::Pixels { y, .. } => y as i32,
+    }
 }
 
 /// The 40 px grid the widgets snap to, drawn under the widgets.
 pub struct Grid {
     pub p: &'static Palette,
+    pub scroll: i32,
 }
 
 impl canvas::Program<Ar> for Grid {
@@ -57,8 +67,9 @@ impl canvas::Program<Ar> for Grid {
                 Stroke::default().with_color(p.grid).with_width(1.0),
             );
         }
-        for j in 0..=(area.height / c) as i32 {
-            let y = j as f32 * c;
+        let off = self.scroll as f32;
+        for j in 0..=((area.height + off) / c) as i32 {
+            let y = j as f32 * c - off;
             f.stroke(
                 &Path::line(Point::new(0.0, y), Point::new(area.width, y)),
                 Stroke::default().with_color(p.grid).with_width(1.0),
@@ -71,6 +82,7 @@ impl canvas::Program<Ar> for Grid {
 pub struct Program<'a> {
     pub frames: &'a [Frame],
     pub bounds: Bounds,
+    pub scroll: i32,
     pub p: &'static Palette,
 }
 
@@ -92,8 +104,11 @@ impl canvas::Program<Ar> for Program<'_> {
         cursor: Cursor,
     ) -> Option<canvas::Action<Ar>> {
         use iced::Event::Mouse;
-        let at = cursor.position_in(area);
+        let at = cursor.position_in(area).map(|a| Point::new(a.x, a.y + self.scroll as f32));
         match event {
+            Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(area) => {
+                Some(canvas::Action::publish(Ar::Scroll(-scroll_px(*delta))).and_capture())
+            }
             Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let at = at?;
                 let rects: Vec<Cells> = self.frames.iter().map(|f| f.cells).collect();
@@ -104,7 +119,7 @@ impl canvas::Program<Ar> for Program<'_> {
             }
             Mouse(mouse::Event::CursorMoved { .. }) => {
                 let (i, z, start, from) = st.held?;
-                let at = cursor.position_in(area).unwrap_or(from);
+                let at = at.unwrap_or(from);
                 let (dx, dy) = (f64::from(at.x - from.x), f64::from(at.y - from.y));
                 if dx.abs() > 3.0 || dy.abs() > 3.0 {
                     st.moved = true;
@@ -136,7 +151,7 @@ impl canvas::Program<Ar> for Program<'_> {
         let p = self.p;
         for (i, fr) in self.frames.iter().enumerate() {
             let (x, y, w, h) = fr.cells.px();
-            let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
+            let (x, y, w, h) = (x as f32, (y - self.scroll) as f32, w as f32, h as f32);
             let held = st.held.is_some_and(|(j, ..)| j == i);
             let rect = Path::rectangle(Point::new(x, y), Size::new(w, h));
             f.fill(&rect, iced::Color { a: if held { 0.10 } else { 0.03 }, ..p.signal });
@@ -173,7 +188,10 @@ impl canvas::Program<Ar> for Program<'_> {
             return mouse::Interaction::Grabbing;
         }
         let rects: Vec<Cells> = self.frames.iter().map(|f| f.cells).collect();
-        match cursor.position_in(area).and_then(|c| grid::hit(&rects, f64::from(c.x), f64::from(c.y))) {
+        match cursor
+            .position_in(area)
+            .and_then(|c| grid::hit(&rects, f64::from(c.x), f64::from(c.y) + f64::from(self.scroll)))
+        {
             Some((_, Zone::Body)) => mouse::Interaction::Grab,
             Some((_, Zone::Corner)) => mouse::Interaction::ResizingDiagonallyDown,
             Some((_, Zone::Close)) => mouse::Interaction::Pointer,

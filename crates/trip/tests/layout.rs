@@ -57,24 +57,24 @@ fn bounds_keep_clear_of_the_bar_and_dock_and_inside_the_screen() {
 fn placing_widgets_one_after_another_stays_inside_bounds_and_never_overlaps() {
     for (name, b) in screens() {
         let mut placed: Vec<WebWidget> = Vec::new();
+        let mut fitting = 0;
         for i in 0..40 {
             let (w, h) = [(8, 4), (4, 4), (6, 3), (2, 2)][i % 4];
             let (x, y) = webwidget::place_in(&placed, w, h, b);
             assert!(x >= 0 && y >= b.top_cell, "{name}: #{i} at ({x},{y}) is above the work area {b:?}");
-            let fits = x + w as i32 <= b.cols as i32 && y + h as i32 <= b.bottom_cell;
             let free = !placed
                 .iter()
                 .any(|o| x < o.x + o.w as i32 && o.x < x + w as i32 && y < o.y + o.h as i32 && o.y < y + h as i32);
-            if free {
-                assert!(fits, "{name}: #{i} {w}x{h} at ({x},{y}) leaves the work area {b:?}");
-            } else {
-                // The screen is full: the fallback is the top-left corner, still inside.
-                assert!(x >= 0 && y == b.top_cell, "{name}: full-screen fallback is off: ({x},{y}) {b:?}");
-                break;
+            assert!(
+                free && x + w as i32 <= b.cols as i32,
+                "{name}: #{i} {w}x{h} at ({x},{y}) overlaps or leaves the width"
+            );
+            if y + h as i32 <= b.bottom_cell {
+                fitting += 1;
             }
             placed.push(widget(i, x, y, w, h));
         }
-        assert!(placed.len() >= 4, "{name}: only {} widgets fit", placed.len());
+        assert!(fitting >= 4, "{name}: only {fitting} widgets fit");
     }
 }
 
