@@ -22,11 +22,14 @@ pub struct Data {
 pub struct State {
     data: Data,
     loaded: bool,
+    debug: bool,
 }
 
 #[derive(Clone, Debug)]
 pub enum Msg {
     Loaded(Data),
+    /// Debug logging on or off for the whole session (`trip debug on/off`).
+    Debug,
 }
 
 /// `apk info -v trip tripppin-base`: one "name-version" per line.
@@ -80,9 +83,17 @@ pub fn open() -> Task<Msg> {
 }
 
 pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
-    let Msg::Loaded(d) = m;
-    s.data = d;
-    s.loaded = true;
+    match m {
+        Msg::Loaded(d) => {
+            s.data = d;
+            s.loaded = true;
+            s.debug = trip::diag::refresh() > 0;
+        }
+        Msg::Debug => {
+            let _ = trip::diag::set_enabled(!s.debug, false);
+            s.debug = trip::diag::refresh() > 0;
+        }
+    }
     Task::none()
 }
 
@@ -105,6 +116,14 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             ui::spec("Storage", v(&d.disk), p),
             ui::spec("Kernel", ui::value(if d.kernel.is_empty() { unknown } else { d.kernel.as_str() }, p), p),
             ui::spec("Versions", ui::table(d.versions.iter().map(|x| ui::value(x, p)).collect(), p), p),
+            ui::spec(
+                "Debug log",
+                ui::line(vec![
+                    crate::kit::toggle(s.debug, Msg::Debug, p),
+                    ui::muted(trip::diag::log_dir().display(), p),
+                ]),
+                p,
+            ),
         ],
         p,
     )

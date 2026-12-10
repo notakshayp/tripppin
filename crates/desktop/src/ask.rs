@@ -186,6 +186,8 @@ struct Tab {
     /// A widget chat that has not sent its first message (which carries the hidden brief).
     widget_first: bool,
     widget: bool,
+    /// When the running step started, for the debug view's timings.
+    step_at: Option<Instant>,
 }
 
 impl Tab {
@@ -209,6 +211,7 @@ impl Tab {
             born,
             widget_first: false,
             widget: false,
+            step_at: None,
         }
     }
 
@@ -290,6 +293,33 @@ impl Tab {
     }
 
     fn apply(&mut self, ev: Ev) {
+        // Debug mode (Settings, About; or `trip debug on`): timings and token counts in the chat.
+        if trip::diag::enabled() {
+            match &ev {
+                Ev::Step { .. } => self.step_at = Some(Instant::now()),
+                Ev::StepDone(ok) => {
+                    if let Some(t) = self.step_at.take() {
+                        let what = self.last_tool().map(|r| r.label.clone()).unwrap_or_default();
+                        self.items.push(Item::new(Kind::Note(format!(
+                            "debug · {what} {} in {:.2} s",
+                            if *ok { "ok" } else { "failed" },
+                            t.elapsed().as_secs_f64()
+                        ))));
+                    }
+                }
+                Ev::Usage(u) => self.items.push(Item::new(Kind::Note(format!(
+                    "debug · read {} ({} cached) · wrote {} · {:.0} tok/s · context {} · session {} in / {} out",
+                    u.prompt,
+                    u.cached,
+                    u.completion,
+                    u.tokens_per_sec,
+                    u.context,
+                    u.session_prompt,
+                    u.session_completion
+                )))),
+                _ => {}
+            }
+        }
         match ev {
             Ev::Text(piece) => match self.items.last_mut().map(|i| &mut i.kind) {
                 Some(Kind::Text(t)) => t.push_str(&piece),
