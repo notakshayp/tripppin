@@ -247,7 +247,7 @@ fn render(hw: &Hardware, tier: Option<&Tier>) -> String {
     }
     out += &match tier {
         Some(t) => format!("model    {} · {:.1} GB download · on this machine\n", t.model, t.download_gb()),
-        None => "model    needs a cloud key or your own server (under 16 GB)\n".to_string(),
+        None => "model    needs a cloud key or your own server (under 7 GB)\n".to_string(),
     };
     out
 }
