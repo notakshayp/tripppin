@@ -13,6 +13,8 @@ mod layouts;
 mod notify;
 mod overlay;
 pub(crate) mod overview;
+#[cfg(test)]
+mod parity_tests;
 mod status;
 mod systheme;
 #[cfg(target_os = "linux")]

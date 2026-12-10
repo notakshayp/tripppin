@@ -7,6 +7,8 @@ mod bluetooth;
 mod display;
 mod input;
 mod persist;
+#[cfg(test)]
+mod persist_tests;
 mod privacy;
 mod sound;
 mod ui;
