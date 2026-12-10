@@ -122,11 +122,9 @@ fn key_with_icon<'a, M: Clone + 'a>(
         .padding(Padding::from(if s.is_empty() { [10, 11] } else { [10, 18] }))
         .style(move |_, status| {
             let (bg, fg, line) = match status {
-                button::Status::Disabled => (
-                    if kind == Key::Ghost { Color::TRANSPARENT } else { p.line },
-                    p.dim,
-                    p.line,
-                ),
+                button::Status::Disabled => {
+                    (if kind == Key::Ghost { Color::TRANSPARENT } else { p.line }, p.dim, p.line)
+                }
                 button::Status::Hovered | button::Status::Pressed => {
                     let t = if status == button::Status::Pressed { 0.3 } else { 0.15 };
                     match kind {
@@ -137,7 +135,12 @@ fn key_with_icon<'a, M: Clone + 'a>(
                 }
                 _ => (bg, fg, line),
             };
-            button::Style { background: Some(Background::Color(bg)), text_color: fg, border: border(line), ..Default::default() }
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: fg,
+                border: border(line),
+                ..Default::default()
+            }
         })
         .on_press_maybe(on)
         .into()
@@ -174,10 +177,7 @@ pub fn toggle<'a, M: Clone + 'a>(on: bool, msg: M, p: &'static Palette) -> El<'a
         .padding(0)
         .style(move |_, status| {
             let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                border: border(if hot { p.text } else { Color::TRANSPARENT }),
-                ..Default::default()
-            }
+            button::Style { border: border(if hot { p.text } else { Color::TRANSPARENT }), ..Default::default() }
         })
         .on_press(msg)
         .into()

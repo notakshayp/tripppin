@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use hwdetect::{Catalog, Hardware, Tier};
 use serde::Serialize;
 
+mod doctor;
 mod storecmd;
 
 use trip::{agent, diag, logo, model};
@@ -53,6 +54,12 @@ enum Command {
         /// Started by the Ask app: report there even if another window is in front.
         #[arg(long, hide = true)]
         from_ask: bool,
+    },
+    /// Check this machine's health; `--export` writes a redacted diagnostic bundle.
+    Doctor {
+        /// Folder for the bundle (default: Downloads); prints its path.
+        #[arg(long, num_args = 0..=1, value_name = "DIR")]
+        export: Option<Option<std::path::PathBuf>>,
     },
     /// Show the tripppin logo with a short system summary.
     Logo {
@@ -139,6 +146,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Debug(cmd) => debug(cmd),
         Command::Hw { json } => hw(json),
+        Command::Doctor { export } => doctor::run(export),
         Command::Ask { words } => model::ask(&words.join(" ")),
         Command::Do { words } => agent::once(&words.join(" ")),
         Command::Model(ModelCommand::List) => model::list(),

@@ -101,10 +101,7 @@ fn supervise() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut crashes: Vec<std::time::Instant> = Vec::new();
     loop {
-        let Ok(mut child) = std::process::Command::new(&exe)
-            .arg("shell")
-            .env("TRIPPPIN_SHELL_CHILD", "1")
-            .spawn()
+        let Ok(mut child) = std::process::Command::new(&exe).arg("shell").env("TRIPPPIN_SHELL_CHILD", "1").spawn()
         else {
             return false;
         };

@@ -188,7 +188,8 @@ pub fn view<'a>(r: &'a Run, p: &'static Palette) -> El<'a, Msg> {
         c = c.push(kit::label(format!("Now: {}", kit::ellipsize(s, 90)), p));
     }
     if let Some((label, req)) = &r.ask {
-        let mut ask = column![kit::label_c(format!("Ask first: {}", req.title), p.signal), kit::body(label, p)].spacing(8);
+        let mut ask =
+            column![kit::label_c(format!("Ask first: {}", req.title), p.signal), kit::body(label, p)].spacing(8);
         for (k, v) in &req.lines {
             ask = ask.push(row![kit::label(k, p), text(v.clone()).size(13).color(p.text)].spacing(10));
         }
