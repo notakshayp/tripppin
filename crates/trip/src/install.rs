@@ -196,6 +196,17 @@ pub fn online() -> bool {
     online_from(&fs::read_to_string("/proc/net/route").unwrap_or_default())
 }
 
+/// Online and the internet answers: a default route and a connection to a public address within
+/// two seconds. Used to skip network work (instead of waiting out its timeouts) when offline.
+pub fn reachable() -> bool {
+    use std::net::{SocketAddr, TcpStream};
+    online()
+        && ["1.1.1.1:443", "9.9.9.9:443"].iter().any(|a| {
+            a.parse::<SocketAddr>()
+                .is_ok_and(|a| TcpStream::connect_timeout(&a, std::time::Duration::from_millis(1500)).is_ok())
+        })
+}
+
 pub fn online_from(route: &str) -> bool {
     route.lines().skip(1).any(|l| l.split_whitespace().nth(1) == Some("00000000"))
 }
