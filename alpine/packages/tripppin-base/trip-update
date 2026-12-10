@@ -1,21 +1,99 @@
 #!/bin/sh
 # Updates Tripppin from the internet: our packages and Alpine's. Safe to run any time.
 # The first time, it also points this computer at the Tripppin repository and trusts its key.
-#   doas trip-update        or, on a computer that doesn't have it yet:
-#   wget -qO- https://trippp.in/update | doas sh
+#   doas trip-update [--channel stable|beta|nightly]   update (and optionally switch channel)
+#   doas trip-update --channel                         print the current channel
+#   doas trip-update --list-snapshots                  the saved pre-update snapshots
+#   doas trip-update --restore NAME                    roll the system back to a snapshot
+#   wget -qO- https://trippp.in/update | doas sh       on a computer that doesn't have it yet
+# The channel lives in /etc/tripppin/channel (one word). Default: nightly.
+# On a btrfs system a snapshot is taken before packages change, and a boot menu entry
+# "Tripppin (before update ...)" starts the old system if the update goes wrong.
 set -eu
-repo=https://pub-052857967eb340c9b21102c25d478f53.r2.dev/repo
-[ "$(id -u)" = 0 ] || { echo "run it as root: doas trip-update"; exit 1; }
-echo "tripppin: fetching the repository key"
-wget -qO /etc/apk/keys/tripppin.rsa.pub.new "$repo/tripppin.rsa.pub"
-mv /etc/apk/keys/tripppin.rsa.pub.new /etc/apk/keys/tripppin.rsa.pub
-if ! grep -qx "$repo/v3.24/tripppin" /etc/apk/repositories; then
-	sed -i '\|pkgs.trippp.in|d' /etc/apk/repositories
-	echo "$repo/v3.24/tripppin" >> /etc/apk/repositories
+base=https://pub-052857967eb340c9b21102c25d478f53.r2.dev/repo
+chanfile=${TRIPPPIN_CHANNEL_FILE:-/etc/tripppin/channel}
+snaps=${TRIPPPIN_SNAPSHOTS:-/.snapshots}
+keep=3
+
+current() { c=$(cat "$chanfile" 2>/dev/null || true); case $c in stable|beta|nightly) echo "$c" ;; *) echo nightly ;; esac; }
+# nightly keeps the original path, so computers installed before channels existed keep updating.
+repo_url() { case $1 in stable|beta) echo "$base/$1/v3.24/tripppin" ;; *) echo "$base/v3.24/tripppin" ;; esac; }
+is_btrfs() { [ "$(stat -f -c %T / 2>/dev/null)" = btrfs ] && [ -d "$snaps" ] && mountpoint -q "$snaps"; }
+
+chan=; restore=; list=0; show=0
+while [ $# -gt 0 ]; do
+	case $1 in
+		--channel) if [ $# -gt 1 ]; then chan=$2; shift; else show=1; fi ;;
+		--list-snapshots) list=1 ;;
+		--restore) [ $# -gt 1 ] || { echo "usage: trip-update --restore NAME"; exit 2; }; restore=$2; shift ;;
+		*) echo "unknown option $1"; exit 2 ;;
+	esac
+	shift
+done
+[ "$show" = 0 ] || { current; exit 0; }
+case $chan in ''|stable|beta|nightly) ;; *) echo "channel must be stable, beta or nightly"; exit 2 ;; esac
+
+if [ "$list" = 1 ]; then
+	ls -1 "$snaps" 2>/dev/null | grep '^pre-update-' || true
+	exit 0
 fi
+
+[ "$(id -u)" = 0 ] || { echo "run it as root: doas trip-update"; exit 1; }
+
+if [ -n "$restore" ]; then
+	case $restore in pre-update-*/*|*..*) echo "not a snapshot name"; exit 2 ;; pre-update-*) ;; *) echo "not a snapshot name"; exit 2 ;; esac
+	is_btrfs && [ -d "$snaps/$restore" ] || { echo "no such snapshot: $restore"; exit 1; }
+	dev=$(awk '$2=="/"{d=$1} END{print d}' /proc/mounts)
+	[ -b "$dev" ] || dev=$(blkid -L tripppin)
+	top=$(mktemp -d)
+	mount -t btrfs -o subvolid=5 "$dev" "$top"
+	ts=$(date -u +%Y%m%d-%H%M%S)
+	mv "$top/@" "$top/@broken-$ts"
+	btrfs subvolume snapshot "$top/@snapshots/$restore" "$top/@" >/dev/null
+	sed -i 's|subvol=@snapshots/'"$restore"' |subvol=@ |' "$top/@/etc/fstab"
+	umount "$top"; rmdir "$top"
+	echo "tripppin: restored $restore. The system you were running is kept as @broken-$ts. restart the computer."
+	exit 0
+fi
+
+if [ -n "$chan" ]; then
+	mkdir -p "$(dirname "$chanfile")"
+	echo "$chan" > "$chanfile"
+fi
+chan=$(current)
+repo=$(repo_url "$chan")
+echo "tripppin: channel $chan"
+
+echo "tripppin: fetching the repository key"
+wget -qO /etc/apk/keys/tripppin.rsa.pub.new "$base/tripppin.rsa.pub"
+mv /etc/apk/keys/tripppin.rsa.pub.new /etc/apk/keys/tripppin.rsa.pub
+if ! grep -qx "$repo" /etc/apk/repositories; then
+	sed -i '\|pkgs.trippp.in|d; \|^'"$base"'.*/tripppin$|d' /etc/apk/repositories
+	echo "$repo" >> /etc/apk/repositories
+fi
+
+if is_btrfs; then
+	name=pre-update-$(date -u +%Y%m%d-%H%M%S)
+	if btrfs subvolume snapshot / "$snaps/$name" >/dev/null 2>&1; then
+		# The snapshot has to start by itself, so it mounts itself as the root.
+		sed -i 's|subvol=@ |subvol=@snapshots/'"$name"' |' "$snaps/$name/etc/fstab" || true
+		echo "tripppin: saved a snapshot ($name)"
+		for old in $(ls -1 "$snaps" | grep '^pre-update-' | head -n -"$keep"); do
+			btrfs subvolume delete "$snaps/$old" >/dev/null 2>&1 || true
+		done
+	else
+		echo "tripppin: couldn't take a snapshot; updating anyway"
+	fi
+else
+	echo "tripppin: no snapshots on this disk (it isn't btrfs); updating"
+fi
+
 echo "tripppin: updating"
 apk update
 apk upgrade -a
+if is_btrfs && command -v grub-mkconfig >/dev/null 2>&1 && [ -d /boot/grub ]; then
+	grub-mkconfig -o /boot/grub/grub.cfg >/dev/null 2>&1 || echo "tripppin: couldn't refresh the boot menu"
+fi
 # The model service picks up a new version when it restarts; a new version may also fix a GPU
 # that couldn't run models before, so it gets another try.
 rm -f /var/lib/tripppin/models/.gpu-failed

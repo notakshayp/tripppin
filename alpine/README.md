@@ -72,6 +72,21 @@ doas trip-install --disk /dev/vda --user ann --name "Ann Lee" --hostname tripppi
 
 It prints `STEP <partition|format|system|bootloader|account>`, `PROGRESS <0-100>`, `INFO`, `ERROR`, `DONE`; tool output goes to `/tmp/trip-install.log`. It refuses non-UEFI boots, disks under 8 GB, the disk holding the live medium and disks with anything mounted. The password only travels over the pipe into `chpasswd` inside the chroot. It makes an EFI partition and a btrfs partition (`@`, `@snapshots`), installs the packages from the stick (without internet; it falls back to the network for anything missing), sets up GRUB, creates your user (wheel, doas) and removes the live `trip` user. `/etc/tripppin/user` names the primary user; the console autologins that user into `trip home`. Only the live image's apkovl adds `/etc/doas.d/zz-live-installer.conf` (`permit nopass trip as root cmd /usr/bin/trip-install`, plus reboot and poweroff); the installed system has no such rule.
 
+## Channels, updates and rollback
+
+`/etc/tripppin/channel` holds one word: `stable`, `beta` or `nightly` (default `nightly`; an ISO writes the channel it was built for). `doas trip-update --channel beta` switches (and updates); `trip-update --channel` prints it. R2 layout: nightly keeps the original paths (`repo/v3.24/tripppin`, `latest/`, `latest.json`); beta and stable live under `repo/<channel>/v3.24/tripppin`, `<channel>/latest/`, `<channel>/latest.json`. `iso.yml` publishes nightly from `main`, beta from tags `vX.Y.Z-beta.N` / `-rc.N`, stable from tags `vX.Y.Z`.
+
+On a btrfs install (every new install) `trip-update` takes a snapshot `/.snapshots/pre-update-<time>` before `apk upgrade`, keeps the last three, and regenerates the boot menu: each snapshot gets an entry "Tripppin (before update <time>)" (`/etc/grub.d/41_tripppin_snapshots`). Pick one to start the old system; `doas trip-update --restore pre-update-<time>` makes it permanent (the system you were running is kept as `@broken-<time>`). Installs made on ext4 keep working and update without snapshots.
+
+## Checks and image variants
+
+- `alpine/smoke.sh boot ISO ARCH` boots the ISO in QEMU (kernel taken from the ISO, so the command line carries `tripppin.smoke`) and waits for `SMOKE-PASS` from `/usr/libexec/tripppin/smoke`: trip-runtime, seatd and dbus up, the doas rules the shell uses, `trip hw`, and Hyprland, `tripppin-desktop shell` and `widgets` alive and not spinning. `iso.yml` runs it on the x86_64 ISO before anything is published.
+- `alpine/smoke.sh install ISO ARCH OUT.qcow2` runs the installer unattended (`tripppin.autoinstall=/dev/vda`, user `trip`, password `tripppin`) and writes the qcow2.
+- `alpine/shot-smoke.sh` builds the desktop on Alpine (musl) and runs `tripppin-desktop {ask,files,apps,settings} --shot` under headless sway at 1280x720 and 1920x1080 (the `musl` job in `ci.yml`).
+- Variants, built only on tags and manual runs: `TRIPPPIN_VARIANT=full alpine/build-iso.sh ARCH` makes the offline ISO (starter model from `models/catalog.toml` tier `cpu-16`, about 3.2 GB, plus playerctl and power-profiles-daemon; the installer copies the model and installs the apps without a network); `disk` jobs publish `tripppin-<arch>.qcow2` and `.raw.xz`.
+- ARM64 boards: the aarch64 ISO and disk image carry the Mesa Vulkan drivers for Raspberry Pi (`mesa-vulkan-broadcom`) and Rockchip/Mali (`mesa-vulkan-panfrost`). They boot on Pi 4/5 and RK3588 boards that have UEFI firmware (pftf/RPi UEFI, edk2-rk3588); a board-specific kernel image is not built.
+- NVIDIA: the proprietary CUDA driver is glibc-only and cannot run on Alpine (musl), so there is no CUDA package. `mesa-vulkan-nouveau` (NVK) is on the x86_64 images, and `llama-cpp-vulkan` uses it.
+
 ## Measured (aarch64, QEMU with HVF, 4 GB RAM, 4 cores)
 
 | What | Result |
@@ -100,7 +115,7 @@ alpine/
 
 ## Not done yet
 
-- A login screen inside the TUI, `trip install`, `trip update` and snapshot rollback.
+- A login screen inside the TUI.
 - Real signing key and a hosted apk repository (`pkgs.trippp.in`); CI jobs.
 - x86_64 build verified in CI (the aarch64 build is what has been run here).
 - Retiring the Fedora/Plasma image (`os/`, `crates/ui`).

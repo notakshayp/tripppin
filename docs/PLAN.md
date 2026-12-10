@@ -190,7 +190,8 @@ Owner decision: Tripppin becomes a minimal Alpine Linux distribution with no des
 - [x] `trip-install` (`alpine/install.sh`): UEFI, btrfs `@` and `@snapshots`
 - [~] Booted and checked in QEMU (aarch64); see the test notes in `alpine/README.md`
 - [ ] x86_64 ISO built and booted in CI; CI workflows for packages and ISO
-- [ ] Real signing key, hosted apk repository, `trip update` (snapshot + `apk upgrade`), rollback
+- [x] Signed apk repository on R2; `trip-update` takes a btrfs snapshot before `apk upgrade`, adds a boot menu rollback entry, `--restore`; channels `stable`/`beta`/`nightly` in `/etc/tripppin/channel` (`trip-update --channel`)
+- [x] `iso.yml`: QEMU boot smoke gate before publishing (x86_64); `ci.yml`: shellcheck, musl build with `--shot` smoke, gtk4-layer-shell cache; offline `full` ISO and qcow2/raw.xz images on tags and manual runs; ARM64 board GPU drivers; no CUDA (musl), NVK instead
 - [x] Installer in `trip home` (live image only): welcome, disk, Wi-Fi, region, you, confirm, progress, done; backend `trip-install` is non-interactive (`STEP`/`PROGRESS` lines, password on stdin); the user the installer creates replaces the live `trip` user. Checked end to end in QEMU, see `alpine/README.md`
 - [ ] In-TUI login screen
 - [ ] Delete `os/`, `crates/ui`, Plasma/Bento docs and workflows once the Alpine image replaces them
