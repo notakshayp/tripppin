@@ -234,6 +234,47 @@ fn a_small_model_is_made_to_call_tools_and_gets_the_notebook() {
 }
 
 #[test]
+fn old_outputs_are_masked_in_epochs_keeping_errors() {
+    isolated("old_outputs_are_masked_in_epochs_keeping_errors", || {
+        let cmds = [
+            "seq 1 200; echo boom; exit 3",
+            "seq 2 201",
+            "seq 3 202",
+            "seq 4 203",
+            "seq 5 204",
+            "seq 6 205",
+            "seq 7 206",
+            "seq 8 207",
+        ];
+        let mut turns: Vec<Turn> = cmds.iter().map(|c| Turn::Call("exec", json!({"command": c}))).collect();
+        turns.push(Turn::Call("reply", json!({"message": "done"})));
+        let (url, seen) = server(turns);
+        use_server(&url);
+        let mut s = Session::new("test");
+        s.ask("count a lot");
+        agent::run(&mut s, &AtomicBool::new(false), &mut Quiet).unwrap();
+        let bodies = seen.lock().unwrap();
+        let tools = |b: &Value| -> Vec<String> {
+            b["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .map(|m| m["content"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // Six outputs in full (twice the three a small model keeps): nothing masked yet.
+        assert!(tools(&bodies[6]).iter().all(|c| !c.starts_with("[old output masked")));
+        // The seventh starts an epoch: the oldest four become stubs, the newest three stay.
+        let t = tools(&bodies[7]);
+        assert_eq!(t.iter().filter(|c| c.starts_with("[old output masked")).count(), 4);
+        assert!(t[0].contains("exec seq 1 200") && t[0].contains("exit code 3") && t[0].contains("boom"), "{}", t[0]);
+        // The next step keeps the same prefix (the cache holds).
+        assert_eq!(tools(&bodies[8])[..4], t[..4]);
+    });
+}
+
+#[test]
 fn a_busy_server_is_retried_but_a_daily_quota_is_not() {
     isolated("a_busy_server_is_retried_but_a_daily_quota_is_not", || {
         let (url, seen) = server(vec![

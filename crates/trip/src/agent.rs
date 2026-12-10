@@ -618,6 +618,8 @@ struct Params {
     nudges: bool,
     /// Prose is a valid reply (`tool_choice: auto`) rather than forcing a tool call each turn.
     auto_choice: bool,
+    /// Tool outputs kept in full; older ones are masked to one line.
+    keep_outputs: usize,
 }
 
 impl Params {
@@ -632,6 +634,7 @@ impl Params {
                 notebook_always: true,
                 nudges: true,
                 auto_choice: false,
+                keep_outputs: 3,
             },
             Tier::Large => Params {
                 tier,
@@ -643,6 +646,7 @@ impl Params {
                 nudges: false,
                 // Only for a model that is reported to handle tools well.
                 auto_choice: caps.tools,
+                keep_outputs: 8,
             },
         }
     }
@@ -719,6 +723,10 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &P
         let choice = if answer_now { "required" } else { params.tool_choice() };
         let fixed = prompt_chars(&prompt(session, &hints, &params)) - prompt_chars(&session.history)
             + offered.map_or(0, |_| tools_chars);
+        let masked = mask(&mut session.history, params.keep_outputs);
+        if masked > 0 {
+            crate::diag::log("agent", "MASK", &format!("outputs={masked}"), &format!("keep={}", params.keep_outputs));
+        }
         let estimate = budget.tokens(prompt_chars(&session.history) + fixed);
         if estimate > budget.compact_at() {
             shrink(session, ui, &budget, budget.compact_to(), fixed);
@@ -1111,6 +1119,10 @@ fn report_usage(session: &mut Session, ui: &mut dyn Ui, budget: &Budget, reply: 
 fn shrink(session: &mut Session, ui: &mut dyn Ui, budget: &Budget, target: usize, fixed: usize) {
     let before = budget.tokens(prompt_chars(&session.history) + fixed);
     let Some(mut dropped) = compact(session, budget.chars(target).saturating_sub(fixed)) else { return };
+    // The cache is lost anyway: the rules go back in fresh (permissions may have changed).
+    if let Some(first) = session.history.first_mut().filter(|m| m.0["role"] == "system") {
+        *first = Message::system();
+    }
     dropped.tokens_before = before;
     dropped.tokens_after = budget.tokens(prompt_chars(&session.history) + fixed);
     let mut what = Vec::new();
@@ -1371,6 +1383,56 @@ fn compact(session: &mut Session, budget: usize) -> Option<Dropped> {
     }
     session.compactions += 1;
     Some(report)
+}
+
+/// Outputs shorter than this are left alone: a stub wouldn't be shorter.
+const MASK_MIN_CHARS: usize = 400;
+const MASKED: &str = "[old output masked";
+
+/// Observation masking: once more than `2 × keep` tool outputs are in full, all but the newest
+/// `keep` become one-line stubs (what ran, how it ended, the error line, the log). Masking in
+/// such epochs leaves the prompt's start unchanged between them, so the server's cache holds.
+/// Returns how many were masked.
+fn mask(history: &mut [Message], keep: usize) -> usize {
+    let full: Vec<usize> = (0..history.len())
+        .filter(|&i| {
+            let c = history[i].0["content"].as_str().unwrap_or("");
+            history[i].0["role"] == "tool" && c.len() >= MASK_MIN_CHARS && !c.starts_with(MASKED) && c != TRIMMED
+        })
+        .collect();
+    if full.len() <= 2 * keep {
+        return 0;
+    }
+    let n = full.len() - keep;
+    for &i in &full[..n] {
+        // The call is in the assistant message just before this run of results.
+        let call = history[..i]
+            .iter()
+            .rev()
+            .find(|m| m.0.get("tool_calls").is_some())
+            .map(|a| {
+                let ids = a.0["tool_calls"].as_array().cloned().unwrap_or_default();
+                let lines = describe_calls(a);
+                let pos = ids.iter().position(|c| c["id"] == history[i].0["tool_call_id"]).unwrap_or(0);
+                lines.get(pos).cloned().unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let m = &mut history[i].0;
+        let content = m["content"].as_str().unwrap_or("").to_string();
+        let head: String = content.lines().next().unwrap_or("").chars().take(160).collect();
+        let mut stub = format!("{MASKED}: {call} → {head}");
+        if outcome(&content) == Some(false)
+            && let Some(last) = content.lines().rev().map(str::trim).find(|l| !l.is_empty() && !head.contains(l))
+        {
+            stub.push_str(&format!(" | last line: {}", last.chars().take(200).collect::<String>()));
+        }
+        if let Some(log) = content.split("all of it is in ").nth(1).and_then(|r| r.split(')').next()) {
+            stub.push_str(&format!(" | full log: {log}"));
+        }
+        stub.push(']');
+        m["content"] = Value::String(stub);
+    }
+    n
 }
 
 /// Shows the step on one line, cut to a readable length.
