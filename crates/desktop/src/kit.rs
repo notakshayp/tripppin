@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 pub type El<'a, M> = Element<'a, M>;
 
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    Color::from_rgb(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t)
+}
+
 fn border(color: Color) -> Border {
     Border { color, width: 1.0, radius: 0.0.into() }
 }
@@ -105,6 +109,7 @@ fn key_with_icon<'a, M: Clone + 'a>(
         Key::Signal => (p.signal, p.on_signal, p.signal),
         Key::Ghost => (Color::TRANSPARENT, p.text, p.line_strong),
     };
+    let fg = if on.is_none() { p.dim } else { fg };
     let font = if kind == Key::Ghost { LABEL } else { LABEL_BOLD };
     let mut face = row![].spacing(8).align_y(Alignment::Center);
     if let Some(i) = i {
@@ -116,13 +121,23 @@ fn key_with_icon<'a, M: Clone + 'a>(
     button(face)
         .padding(Padding::from(if s.is_empty() { [10, 11] } else { [10, 18] }))
         .style(move |_, status| {
-            let hover = matches!(status, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(Background::Color(if hover && kind == Key::Ghost { p.raised } else { bg })),
-                text_color: fg,
-                border: border(if hover { p.text } else { line }),
-                ..Default::default()
-            }
+            let (bg, fg, line) = match status {
+                button::Status::Disabled => (
+                    if kind == Key::Ghost { Color::TRANSPARENT } else { p.line },
+                    p.dim,
+                    p.line,
+                ),
+                button::Status::Hovered | button::Status::Pressed => {
+                    let t = if status == button::Status::Pressed { 0.3 } else { 0.15 };
+                    match kind {
+                        Key::Solid => (mix(bg, p.inset, t), fg, p.text),
+                        Key::Signal => (mix(bg, p.text, t), fg, mix(line, p.text, t)),
+                        Key::Ghost => (if t > 0.2 { p.line } else { p.raised }, fg, p.text),
+                    }
+                }
+                _ => (bg, fg, line),
+            };
+            button::Style { background: Some(Background::Color(bg)), text_color: fg, border: border(line), ..Default::default() }
         })
         .on_press_maybe(on)
         .into()
@@ -135,7 +150,7 @@ pub fn segmented<'a, M: Clone + 'a>(
     on: impl Fn(usize) -> M,
     p: &'static Palette,
 ) -> El<'a, M> {
-    let mut r = row![];
+    let mut r = row![].spacing(-1.0);
     for (i, o) in options.iter().enumerate() {
         r = r.push(key(o, if i == chosen { Key::Solid } else { Key::Ghost }, Some(on(i)), p));
     }
@@ -155,7 +170,17 @@ pub fn toggle<'a, M: Clone + 'a>(on: bool, msg: M, p: &'static Palette) -> El<'a
             background: Some(Background::Color(if on { p.signal } else { p.line_strong })),
             ..Default::default()
         });
-    button(track).padding(0).style(|_, _| button::Style::default()).on_press(msg).into()
+    button(track)
+        .padding(0)
+        .style(move |_, status| {
+            let hot = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                border: border(if hot { p.text } else { Color::TRANSPARENT }),
+                ..Default::default()
+            }
+        })
+        .on_press(msg)
+        .into()
 }
 
 /// A fader drawn as cells: `filled` of `count` lit.
@@ -396,13 +421,17 @@ pub fn ikey<'a, M: Clone + 'a>(i: Icon, s: impl ToString, kind: Key, on: Option<
 
 /// A square icon-only button with a tooltip.
 pub fn icon_button<'a, M: Clone + 'a>(i: Icon, label: impl ToString, on: Option<M>, p: &'static Palette) -> El<'a, M> {
-    let b = button(container(icon(i, 16.0, p.text)).center(Length::Fill))
+    let b = button(container(icon(i, 16.0, if on.is_none() { p.dim } else { p.text })).center(Length::Fill))
         .width(theme::HIT)
         .height(theme::HIT)
         .padding(0)
         .style(move |_, status| button::Style {
-            background: matches!(status, button::Status::Hovered).then_some(Background::Color(p.raised)),
-            text_color: p.text,
+            background: match status {
+                button::Status::Hovered => Some(Background::Color(p.raised)),
+                button::Status::Pressed => Some(Background::Color(p.line)),
+                _ => None,
+            },
+            text_color: if status == button::Status::Disabled { p.dim } else { p.text },
             ..Default::default()
         })
         .on_press_maybe(on);
