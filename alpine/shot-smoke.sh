@@ -9,7 +9,7 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 
-if [ "${1:-}" != --inside ]; then
+if [ "${1:-}" != --inside ] && [ "${1:-}" != --run ]; then
 	arch=${1:-$(uname -m | sed 's/arm64/aarch64/')}
 	case $arch in aarch64) platform=linux/arm64 ;; x86_64) platform=linux/amd64 ;; *) echo "unknown arch $arch" >&2; exit 1 ;; esac
 	conn=${PODMAN_CONNECTION:-tripppin-build-root}
@@ -18,15 +18,20 @@ if [ "${1:-}" != --inside ]; then
 	mkdir -p "$cache" "$here/out/shots"
 	img=tripppin-alpine-builder:$arch
 	$pm build -q --platform "$platform" -f "$here/build/Containerfile" -t "$img" "$here/build" >/dev/null
-	exec $pm run --rm --platform "$platform" --user root -v "$here/..":/src:ro -v "$cache":/cache -v "$here/out/shots":/shots \
+	exec $pm run --rm --platform "$platform" --user root --cap-add SYS_NICE -v "$here/..":/src:ro -v "$cache":/cache -v "$here/out/shots":/shots \
 		"$img" sh /src/alpine/shot-smoke.sh --inside
 fi
 
+if [ "${1:-}" = --inside ]; then
 apk add --no-cache -q linux-pam-dev clang-dev gtk4.0-dev webkit2gtk-6.0-dev gtk4-layer-shell-dev \
-	wayland-dev libxkbcommon-dev pkgconf sway mesa-vulkan-swrast mesa-dri-gallium vulkan-loader ttf-dejavu
+	wayland-dev libxkbcommon-dev pkgconf sway ttf-dejavu
 export CARGO_HOME=/cache/cargo CARGO_TARGET_DIR=/cache/target
 cd /src
 cargo build --locked -p desktop 2>&1 | tail -n 5
+chmod 777 /shots
+# sway won't run as root: the rest is done as the builder user.
+exec su builder -c "sh /src/alpine/shot-smoke.sh --run"
+fi
 bin=/cache/target/debug/tripppin-desktop
 
 export XDG_RUNTIME_DIR=/tmp/xdg
@@ -47,7 +52,7 @@ for size in 1280x720 1920x1080; do
 	for app in ask files apps settings; do
 		png=/shots/$app-$size.png
 		rm -f "$png"
-		if TRIPPPIN_SHOT_SIZE=$size timeout 90 "$bin" $app --shot "$png" >/tmp/$app.log 2>&1 && [ -s "$png" ]; then
+		if ICED_BACKEND=tiny-skia TRIPPPIN_SHOT_SIZE=$size timeout 90 "$bin" $app --shot "$png" >/tmp/$app.log 2>&1 && [ -s "$png" ]; then
 			echo "ok   $app $size"
 		else
 			echo "FAIL $app $size"; tail -n 15 /tmp/$app.log; fail=1
