@@ -39,7 +39,7 @@ fn settings() -> Settings {
             start_mode: StartMode::Active,
             ..Default::default()
         },
-        default_font: theme::UI,
+        default_font: theme::ui(),
         ..Default::default()
     }
 }
@@ -111,7 +111,7 @@ pub fn run_apps() -> anyhow::Result<()> {
         .theme(|a: &AppsApp| theme::iced_theme(a.0.mode))
         .font(theme::INTER)
         .font(theme::MONO)
-        .default_font(theme::UI)
+        .default_font(theme::ui())
         .subscription(apps_subs)
         .window_size((1440.0, 900.0))
         .run()?;
@@ -190,7 +190,7 @@ pub fn run_overview() -> anyhow::Result<()> {
         .theme(|a: &OvApp| theme::iced_theme(a.0.mode))
         .font(theme::INTER)
         .font(theme::MONO)
-        .default_font(theme::UI)
+        .default_font(theme::ui())
         .subscription(ov_subs)
         .window_size((1440.0, 900.0))
         .run()?;
@@ -312,7 +312,7 @@ pub fn run_layouts() -> anyhow::Result<()> {
         .theme(|a: &KeyApp| theme::iced_theme(a.0.mode))
         .font(theme::INTER)
         .font(theme::MONO)
-        .default_font(theme::UI)
+        .default_font(theme::ui())
         .subscription(key_subs)
         .window_size((1440.0, 900.0))
         .run()?;

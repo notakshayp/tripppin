@@ -9,7 +9,8 @@
 
 use crate::kit::{self, El, Key};
 use crate::spring::Spring;
-use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI, UI_BOLD};
+use crate::theme::Caps;
+use crate::theme::{self, Mode, Palette, label_bold, label_font, ui, ui_bold};
 use iced::futures::channel::{mpsc, oneshot};
 use iced::widget::{Space, button, column, container, row, scrollable, svg, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, keyboard, window};
@@ -682,7 +683,7 @@ pub fn run() -> anyhow::Result<()> {
     .theme(|a: &App| theme::iced_theme(a.mode))
     .font(theme::INTER)
     .font(theme::MONO)
-    .default_font(theme::UI)
+    .default_font(theme::ui())
     .window_size((1280.0, 800.0))
     .run()?;
     Ok(())
@@ -1196,7 +1197,7 @@ fn top_bar<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
 }
 
 fn spec<'a>(k: &str, v: impl ToString, c: Color, p: &'static Palette) -> El<'a, Msg> {
-    kit::spec_row(k, kit::mono(v.to_string().to_uppercase(), 12.5, c), p)
+    kit::spec_row(k, kit::mono(v.to_string().caps(), 12.5, c), p)
 }
 
 fn big_key<'a>(s: &str, kind: Key, on: Option<Msg>, p: &'static Palette) -> El<'a, Msg> {
@@ -1205,7 +1206,7 @@ fn big_key<'a>(s: &str, kind: Key, on: Option<Msg>, p: &'static Palette) -> El<'
         Key::Signal => (p.signal, p.on_signal, p.signal),
         Key::Ghost => (Color::TRANSPARENT, p.text, p.line_strong),
     };
-    button(text(s.to_uppercase()).font(LABEL_BOLD).size(crate::theme::T_SMALL).color(fg))
+    button(text(s.caps()).font(label_bold()).size(crate::theme::T_SMALL).color(fg))
         .padding(Padding::from([16, 28]))
         .style(move |_, st| {
             let hover = matches!(st, button::Status::Hovered | button::Status::Pressed);
@@ -1235,11 +1236,10 @@ fn welcome<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     ]
     .spacing(12);
 
-    let light = iced::Font { weight: iced::font::Weight::Light, ..UI };
+    let light = iced::Font { weight: iced::font::Weight::Light, ..ui() };
     let line = |k: &str, v: String, c: Color| -> El<'a, Msg> {
         column![
-            row![container(kit::label(k, p)).width(120), kit::mono(v.to_uppercase(), 12.5, c)]
-                .padding(Padding::from([10, 0])),
+            row![container(kit::label(k, p)).width(120), kit::mono(v.caps(), 12.5, c)].padding(Padding::from([10, 0])),
             kit::rule(p.line)
         ]
         .into()
@@ -1311,8 +1311,8 @@ fn rail<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
                 bar,
                 container(
                     row![
-                        text(format!("{n:02}")).font(LABEL).size(crate::theme::T_LABEL).color(p.dim).width(30),
-                        text(name.to_uppercase()).font(LABEL).size(12).color(c).width(Length::Fill),
+                        text(format!("{n:02}")).font(label_font()).size(crate::theme::T_LABEL).color(p.dim).width(30),
+                        text(name.caps()).font(label_font()).size(12).color(c).width(Length::Fill),
                         mark,
                     ]
                     .align_y(Alignment::Center)
@@ -1343,9 +1343,12 @@ fn stepped<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     let w = &a.w;
     let (title, sub) = titles(w.step);
     let head = row![
-        text(format!("{:02}", w.step.number().unwrap_or(0))).font(LABEL).size(12).color(p.dim),
-        column![text(title).font(UI_BOLD).size(32).color(p.text), text(sub).size(crate::theme::T_BODY).color(p.muted)]
-            .spacing(4),
+        text(format!("{:02}", w.step.number().unwrap_or(0))).font(label_font()).size(12).color(p.dim),
+        column![
+            text(title).font(ui_bold()).size(32).color(p.text),
+            text(sub).size(crate::theme::T_BODY).color(p.muted)
+        ]
+        .spacing(4),
     ]
     .spacing(16)
     .align_y(Alignment::End)
@@ -1422,7 +1425,7 @@ fn disk_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
     for (i, d) in w.disks.iter().enumerate() {
         let on = i == w.disk_sel;
         let info = column![
-            text(d.model.clone()).font(UI_BOLD).size(20).color(p.text),
+            text(d.model.clone()).font(ui_bold()).size(20).color(p.text),
             kit::label(format!("/dev/{} · holds: {}", d.name, d.contents), p),
             if on { kit::label_c("Everything on it is erased", p.signal) } else { kit::label("", p) },
         ]
@@ -1546,7 +1549,7 @@ fn wifi_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
             i == w.net_sel,
             Msg::Net(i),
             row![
-                text(n.name.clone()).font(UI_BOLD).size(18).color(p.text),
+                text(n.name.clone()).font(ui_bold()).size(18).color(p.text),
                 Space::new().width(Length::Fill),
                 tag,
                 bars
@@ -1660,7 +1663,7 @@ fn confirm_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
             container(
                 column![
                     text(format!("Everything on {} {} GB will be erased.", d.model, d.gb()))
-                        .font(UI_BOLD)
+                        .font(ui_bold())
                         .size(24)
                         .color(p.signal),
                     kit::label(format!("It holds: {}", d.contents), p),
@@ -1695,7 +1698,7 @@ fn install_page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     let Some(r) = &a.w.run else { return Space::new().into() };
     if let Some(e) = &r.error {
         let panel = column![
-            text(format!("Something went wrong: {e}")).font(UI_BOLD).size(20).color(p.signal),
+            text(format!("Something went wrong: {e}")).font(ui_bold()).size(20).color(p.signal),
             kit::label("Your disk may be half written; nothing else was touched", p),
             kit::label(format!("Details: {LOG_PATH}"), p),
             row![big_key("Back and try again", Key::Signal, Some(Msg::Back), p)],
@@ -1713,9 +1716,9 @@ fn install_page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
         };
         steps = steps.push(column![
             row![
-                text(format!("{:02}", i + 1)).font(LABEL).size(crate::theme::T_LABEL).color(p.dim).width(30),
+                text(format!("{:02}", i + 1)).font(label_font()).size(crate::theme::T_LABEL).color(p.dim).width(30),
                 mark,
-                text(name.to_uppercase()).font(LABEL).size(12).color(c).width(220),
+                text(name.caps()).font(label_font()).size(12).color(c).width(220),
                 text(*what).size(crate::theme::T_SMALL).color(p.muted),
             ]
             .spacing(14)
@@ -1737,7 +1740,7 @@ fn install_page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
         kit::cells(50, n / 2, p.signal, p),
         row![
             kit::label_c("STEP", p.spark),
-            kit::mono(info.to_uppercase(), 12.5, p.text),
+            kit::mono(info.caps(), 12.5, p.text),
             Space::new().width(Length::Fill),
             log_key
         ]
@@ -1769,7 +1772,7 @@ fn done<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
     let c = column![
         svg(logo(p)).width(90).height(108),
         kit::label_c("06 — Done", p.spark),
-        text("Tripppin is installed").font(UI_BOLD).size(44).color(p.text),
+        text("Tripppin is installed").font(ui_bold()).size(44).color(p.text),
         text("Take out the USB stick, then restart.").size(20).color(p.text),
         kit::label(
             format!(

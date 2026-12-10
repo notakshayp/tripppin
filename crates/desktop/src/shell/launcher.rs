@@ -9,7 +9,8 @@ use super::dock::{self, Pin};
 use super::hypr;
 use crate::kit::{self, El};
 use crate::spring::Spring;
-use crate::theme::{LABEL, LABEL_BOLD, Mode, Palette, UI_BOLD};
+use crate::theme::Caps;
+use crate::theme::{Mode, Palette, label_bold, label_font, ui_bold};
 use iced::widget::{Space, button, column, container, image, mouse_area, row, scrollable, svg, text};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, event, keyboard};
 use std::collections::HashSet;
@@ -633,7 +634,7 @@ fn art<'a>(a: &App, p: &'static Palette, t: f32) -> El<'a, Ev> {
     let size = 44.0;
     if let Some(g) = &a.glyph {
         let c = fade(p.text, t);
-        return container(text(g.clone()).font(LABEL_BOLD).size(26).color(c))
+        return container(text(g.clone()).font(label_bold()).size(26).color(c))
             .width(size)
             .height(size)
             .center(Length::Shrink)
@@ -647,7 +648,7 @@ fn art<'a>(a: &App, p: &'static Palette, t: f32) -> El<'a, Ev> {
         None => {
             let c = fade(p.line_strong, t);
             let initial = a.name.chars().next().unwrap_or('?').to_uppercase().to_string();
-            container(text(initial).font(LABEL_BOLD).size(15).color(fade(p.muted, t)))
+            container(text(initial).font(label_bold()).size(15).color(fade(p.muted, t)))
                 .width(size)
                 .height(size)
                 .center(Length::Shrink)
@@ -669,7 +670,7 @@ fn tile<'a>(l: &'a Launcher, p: &'static Palette, i: usize, selected: bool, t: f
         }
         col.push(action("OPEN", p, Ev::Launch(i), p.muted)).into()
     } else {
-        let name: String = a.name.to_uppercase().chars().take(15).collect();
+        let name: String = a.name.caps().chars().take(15).collect();
         let pinned = l.is_pinned(a);
         button(
             container(
@@ -771,10 +772,10 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
     };
 
     let head = row![
-        text("Apps").font(UI_BOLD).size(34).color(fade(p.text, t)),
+        text("Apps").font(ui_bold()).size(34).color(fade(p.text, t)),
         Space::new().width(Length::Fill),
         text("TYPE TO FIND · ENTER OPENS · RIGHT-CLICK FOR MORE · ESC TO CLOSE")
-            .font(LABEL)
+            .font(label_font())
             .size(11)
             .color(fade(p.dim, t)),
     ]
@@ -802,7 +803,7 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
     });
 
     let store_label = if searching {
-        format!("NOT INSTALLED? FIND \"{}\" IN APPS →", l.query.trim().to_uppercase())
+        format!("NOT INSTALLED? FIND \"{}\" IN APPS →", l.query.trim().caps())
     } else {
         "NOT INSTALLED? FIND IT IN APPS →".to_string()
     };

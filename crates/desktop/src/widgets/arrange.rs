@@ -3,7 +3,8 @@
 //! the ADD WIDGET panel that lists hidden and built-in widgets.
 
 use crate::kit::{self, El, Key};
-use crate::theme::{LABEL_BOLD, Palette};
+use crate::theme::Caps;
+use crate::theme::{Palette, label_bold};
 use iced::mouse::{self, Cursor};
 use iced::widget::canvas::{self, Frame as Cv, Path, Stroke, Text};
 use iced::widget::text::Alignment as TextAlign;
@@ -142,7 +143,7 @@ impl canvas::Program<Ar> for Program<'_> {
             f.fill(&rect, iced::Color { a: if held { 0.10 } else { 0.03 }, ..p.signal });
             f.stroke(&rect, Stroke::default().with_color(p.signal).with_width(2.0));
             // The name tag, the x and the corner grip.
-            let tag = fr.title.to_uppercase();
+            let tag = fr.title.caps();
             let tw = (tag.chars().count() as f32 * 6.6 + 12.0).min(w - HANDLE as f32);
             f.fill_rectangle(Point::new(x, y), Size::new(tw.max(0.0), 18.0), p.signal);
             f.fill_text(Text {
@@ -150,7 +151,7 @@ impl canvas::Program<Ar> for Program<'_> {
                 position: Point::new(x + 6.0, y + 2.0),
                 color: p.on_signal,
                 size: Pixels(11.0),
-                font: LABEL_BOLD,
+                font: label_bold(),
                 ..Text::default()
             });
             f.fill_rectangle(Point::new(x + w - HANDLE as f32, y), Size::new(HANDLE as f32, HANDLE as f32), p.signal);
@@ -159,7 +160,7 @@ impl canvas::Program<Ar> for Program<'_> {
                 position: Point::new(x + w - HANDLE as f32 / 2.0, y + 4.0),
                 color: p.on_signal,
                 size: Pixels(18.0),
-                font: LABEL_BOLD,
+                font: label_bold(),
                 align_x: TextAlign::Center,
                 ..Text::default()
             });
@@ -205,7 +206,7 @@ pub fn banner<'a>(p: &'static Palette) -> El<'a, Ar> {
 
 fn thumb<'a>(e: &Entry, p: &'static Palette) -> El<'a, Ar> {
     let (w, h) = (e.w as f32 * 5.0, e.h as f32 * 5.0);
-    let initials: String = e.title.chars().take(2).collect::<String>().to_uppercase();
+    let initials: String = e.title.chars().take(2).collect::<String>().caps();
     container(kit::mono(initials, 11.0, p.muted))
         .width(w)
         .height(h)
@@ -231,8 +232,8 @@ pub fn panel<'a>(entries: &[Entry], confirm: Option<&str>, p: &'static Palette) 
         let mut r = row![
             thumb(e, p),
             column![
-                text(e.title.clone()).font(LABEL_BOLD).size(13.0).color(p.text),
-                kit::mono(what.to_uppercase(), 10.0, p.muted)
+                text(e.title.clone()).font(label_bold()).size(13.0).color(p.text),
+                kit::mono(what.caps(), 10.0, p.muted)
             ]
             .spacing(4)
             .width(Length::Fill),

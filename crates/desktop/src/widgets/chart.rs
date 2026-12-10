@@ -1,7 +1,7 @@
 //! The widgets that draw on a canvas: the line chart (with a hover read-out) and the script
 //! canvas (rect, circle, line, path and text commands, with click and hover callbacks).
 
-use crate::theme::{LABEL, Palette};
+use crate::theme::{Palette, label_font};
 use iced::mouse::{self, Cursor};
 use iced::widget::canvas::{self, Frame, Path, Stroke, Text};
 use iced::widget::text::Alignment as TextAlign;
@@ -120,7 +120,7 @@ impl<M> canvas::Program<M> for Line {
                     position: Point::new(x, 2.0),
                     color: p.text,
                     size: Pixels(12.0),
-                    font: LABEL,
+                    font: label_font(),
                     align_x: if pt.x > b.width * 0.7 { TextAlign::Right } else { TextAlign::Left },
                     ..Text::default()
                 });
@@ -256,7 +256,7 @@ impl canvas::Program<Hit> for Script<'_> {
                         position: pt(*x, *y),
                         color: fill.unwrap_or(self.p.text),
                         size: Pixels(size * s),
-                        font: LABEL,
+                        font: label_font(),
                         align_x: match align {
                             Align::Start => TextAlign::Left,
                             Align::Center => TextAlign::Center,

@@ -3,7 +3,8 @@
 
 use crate::kit::{self, El, Key};
 use crate::settings::{ui, wifi};
-use crate::theme::{self, Mode, Palette, UI_BOLD};
+use crate::theme::Caps;
+use crate::theme::{self, Mode, Palette, ui_bold};
 use iced::widget::{column, container, row, text};
 use iced::{Alignment, Background, Length, Padding, Task};
 use trip::models::{self, LocalModel};
@@ -107,7 +108,7 @@ pub fn run(force: bool) -> anyhow::Result<()> {
     .theme(|a: &App| theme::iced_theme_for(a.mode, a.signal))
     .font(theme::INTER)
     .font(theme::MONO)
-    .default_font(theme::UI)
+    .default_font(theme::ui())
     .window_size((1000.0, 680.0))
     .run()?;
     Ok(())
@@ -176,8 +177,8 @@ fn view(a: &App) -> El<'_, Msg> {
         nav = nav.push(
             container(
                 row![
-                    text(format!("{:02}", i + 1)).font(theme::LABEL).size(theme::T_LABEL).color(p.dim).width(30),
-                    text(name.to_uppercase()).font(theme::LABEL).size(theme::T_LABEL).color(if on {
+                    text(format!("{:02}", i + 1)).font(theme::label_font()).size(theme::T_LABEL).color(p.dim).width(30),
+                    text(name.caps()).font(theme::label_font()).size(theme::T_LABEL).color(if on {
                         p.text
                     } else {
                         p.muted
@@ -205,7 +206,7 @@ fn view(a: &App) -> El<'_, Msg> {
     ]
     .padding(Padding::from([16, 32]));
     let body = column![
-        container(text(STEPS[a.step]).font(UI_BOLD).size(32).color(p.text)).padding(Padding::from([22, 32])),
+        container(text(STEPS[a.step]).font(ui_bold()).size(32).color(p.text)).padding(Padding::from([22, 32])),
         kit::rule(p.line),
         iced::widget::scrollable(page(a, p)).height(Length::Fill),
         kit::rule(p.line),

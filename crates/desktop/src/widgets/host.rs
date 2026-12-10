@@ -15,7 +15,8 @@ use super::render::{self, Do, W};
 use super::sched::{Ev, Sched, Tx};
 use crate::kit::{self, El};
 use crate::shell::{hypr, overview};
-use crate::theme::{self, LABEL_BOLD, Mode, Palette, UI};
+use crate::theme::Caps;
+use crate::theme::{self, Mode, Palette, label_bold, ui};
 use iced::futures::{SinkExt, StreamExt};
 use iced::widget::{Space, canvas, column, container, mouse_area, pin, row, stack, text};
 use iced::window::Id;
@@ -43,7 +44,7 @@ pub fn run() -> anyhow::Result<()> {
         .style(|h: &Host, _| iced::theme::Style { background_color: Color::TRANSPARENT, text_color: h.p().text })
         .settings(Settings {
             layer_settings: LayerShellSettings { start_mode: StartMode::Background, ..Default::default() },
-            default_font: theme::UI,
+            default_font: theme::ui(),
             ..Default::default()
         })
         .font(theme::INTER)
@@ -729,7 +730,7 @@ fn overlay_view<'a>(h: &'a Host, p: &'static Palette) -> El<'a, Msg> {
 fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Container<'a, Msg> {
     let wid = l.meta.id.clone();
     let content: El<'a, Msg> = match &l.body {
-        Body::Bad(e) => text(format!("This widget cannot run: {e}")).font(UI).size(12.0).color(chart::BAD).into(),
+        Body::Bad(e) => text(format!("This widget cannot run: {e}")).font(ui()).size(12.0).color(chart::BAD).into(),
         Body::Tree(d) => {
             let sc = Scope { data: &l.data, state: &l.state, item: None };
             let w2 = wid.clone();
@@ -737,7 +738,7 @@ fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Contain
         }
         Body::Script { out: None } => kit::mono("...", 12.0, p.dim),
         Body::Script { out: Some(Err(e)) } => {
-            text(format!("Script error: {e}")).font(UI).size(12.0).color(chart::BAD).into()
+            text(format!("Script error: {e}")).font(ui()).size(12.0).color(chart::BAD).into()
         }
         Body::Script { out: Some(Ok(Out::Tree(n))) } => {
             let sc = Scope { data: &l.data, state: &l.state, item: None };
@@ -756,7 +757,7 @@ fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Contain
     }
     body = body.push(content);
     if let Some((name, e)) = l.errors.iter().next() {
-        body = body.push(text(format!("{name}: {}", widgetspec::show(e))).font(UI).size(11.0).color(chart::BAD));
+        body = body.push(text(format!("{name}: {}", widgetspec::show(e))).font(ui()).size(11.0).color(chart::BAD));
     }
     container(body).padding(16).width(Length::Fill).height(Length::Fill).style(move |_| container::Style {
         background: Some(Background::Color(p.panel)),
@@ -775,9 +776,9 @@ fn widget_view<'a>(h: &'a Host, l: &'a Live, p: &'static Palette) -> El<'a, Msg>
         let strip = mouse_area(
             container(
                 row![
-                    text(l.meta.title.to_uppercase()).font(LABEL_BOLD).size(10.0).color(p.on_signal),
+                    text(l.meta.title.caps()).font(label_bold()).size(10.0).color(p.on_signal),
                     Space::new().width(Length::Fill),
-                    mouse_area(text("\u{d7}").font(LABEL_BOLD).size(14.0).color(p.on_signal))
+                    mouse_area(text("\u{d7}").font(label_bold()).size(14.0).color(p.on_signal))
                         .on_press(Msg::Hide(id.clone())),
                 ]
                 .align_y(Alignment::Center),

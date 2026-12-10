@@ -3,7 +3,7 @@
 
 use super::wm::{Act, Ev, Win, Wm, short_name};
 use crate::kit::{self, El, Icon};
-use crate::theme::{LABEL_BOLD, Palette};
+use crate::theme::{Palette, label_bold};
 use iced::widget::{Space, button, column, container, image, mouse_area, pin, row, svg, text};
 use iced::{Alignment, Background, Border, Color, Length, Padding};
 use std::collections::HashMap;
@@ -139,7 +139,7 @@ fn art<'a>(class: &str, name: &str, icons: &HashMap<String, Option<PathBuf>>, p:
         Some(path) => image(image::Handle::from_path(path)).width(size).height(size).into(),
         None => match super::dock::own_glyph(class) {
             // One of ours: just its glyph, no box.
-            Some(g) => container(text(g).font(LABEL_BOLD).size(22).color(p.text))
+            Some(g) => container(text(g).font(label_bold()).size(22).color(p.text))
                 .width(size)
                 .height(size)
                 .center(Length::Shrink)
@@ -148,7 +148,7 @@ fn art<'a>(class: &str, name: &str, icons: &HashMap<String, Option<PathBuf>>, p:
             None => {
                 let initial =
                     short_name(if name.is_empty() { class } else { name }).chars().next().unwrap_or('?').to_string();
-                container(text(initial).font(LABEL_BOLD).size(15).color(p.muted))
+                container(text(initial).font(label_bold()).size(15).color(p.muted))
                     .width(size)
                     .height(size)
                     .center(Length::Shrink)

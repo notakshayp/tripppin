@@ -20,7 +20,8 @@ pub(crate) mod wifi;
 mod windows;
 
 use crate::kit::{self, El, Key};
-use crate::theme::{self, Mode, Palette, UI_BOLD};
+use crate::theme::Caps;
+use crate::theme::{self, Mode, Palette, ui_bold};
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
 use trip::diag;
@@ -43,6 +44,8 @@ pub const PAGES: [&str; 14] = [
 ];
 
 const MOTION: [&str; 3] = ["Fluid", "Quick", "Off"];
+const WEIGHTS: [&str; 3] = ["Regular", "Medium", "Bold"];
+const CASES: [&str; 2] = ["UPPERCASE", "Normal"];
 
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -55,6 +58,8 @@ pub enum Msg {
     Theme(Option<Mode>),
     Signal(usize),
     Motion(usize),
+    Weight(usize),
+    Case(usize),
     Grid,
     Win(kit::Win),
     Ev(kit::WinEvent),
@@ -87,6 +92,10 @@ struct Appearance {
     motion: usize,
     #[serde(default = "yes")]
     grid: bool,
+    #[serde(default)]
+    weight: theme::Weight,
+    #[serde(default)]
+    case: theme::Case,
 }
 
 fn yes() -> bool {
@@ -241,7 +250,7 @@ pub fn run(page: Option<&str>) -> anyhow::Result<()> {
     .theme(|s: &Settings| theme::iced_theme_for(s.look.mode, s.look.signal))
     .font(theme::INTER)
     .font(theme::MONO)
-    .default_font(theme::UI)
+    .default_font(theme::ui())
     .window_size(crate::shot::size((1160.0, 760.0)))
     .run()?;
     Ok(())
@@ -323,6 +332,16 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
                 ui::hypr("general:col.active_border", &format!("rgb({rgb:06x})")).err().unwrap_or_default()
             })
             .map(|_| Msg::Tick);
+        }
+        Msg::Weight(i) => {
+            s.look.weight = [theme::Weight::Regular, theme::Weight::Medium, theme::Weight::Bold][i.min(2)];
+            s.look.save();
+            theme::set_type(s.look.weight, s.look.case);
+        }
+        Msg::Case(i) => {
+            s.look.case = if i == 0 { theme::Case::Upper } else { theme::Case::Normal };
+            s.look.save();
+            theme::set_type(s.look.weight, s.look.case);
         }
         Msg::Motion(i) => {
             s.look.motion = i;
@@ -413,7 +432,7 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
         text_input("or say what to change", &s.find)
             .on_input(Msg::Find)
             .on_submit(Msg::FindGo)
-            .font(theme::LABEL)
+            .font(theme::label_font())
             .size(crate::theme::T_LABEL)
             .padding(0)
             .style(move |_, _| text_input::Style {
@@ -437,10 +456,14 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
         let on = i == s.page;
         let item = button(
             row![
-                text(format!("{:02}", i + 1)).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.dim).width(30),
+                text(format!("{:02}", i + 1))
+                    .font(theme::label_font())
+                    .size(crate::theme::T_LABEL)
+                    .color(p.dim)
+                    .width(30),
                 container(kit::icon(PAGE_ICONS[i], 14.0, if on { p.text } else { p.muted }))
                     .padding(Padding { right: 10.0, ..Padding::ZERO }),
-                text(name.to_uppercase()).font(theme::LABEL).size(crate::theme::T_LABEL).color(if on {
+                text(name.caps()).font(theme::label_font()).size(crate::theme::T_LABEL).color(if on {
                     p.text
                 } else {
                     p.muted
@@ -501,8 +524,8 @@ fn nav_rail<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
 
 fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
     let head = row![
-        text(format!("{:02}", s.page + 1)).font(theme::LABEL).size(12).color(p.dim),
-        text(PAGES[s.page]).font(UI_BOLD).size(if narrow { 22 } else { 32 }).color(p.text),
+        text(format!("{:02}", s.page + 1)).font(theme::label_font()).size(12).color(p.dim),
+        text(PAGES[s.page]).font(ui_bold()).size(if narrow { 22 } else { 32 }).color(p.text),
     ]
     .spacing(16)
     .align_y(Alignment::End)
@@ -605,6 +628,9 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
     .align_y(Alignment::Center)
     .wrap();
 
+    let weight = kit::segmented(&WEIGHTS, look.weight as usize, Msg::Weight, p);
+    let case = kit::segmented(&CASES, look.case as usize, Msg::Case, p);
+
     let grid = row![
         kit::toggle(look.grid, Msg::Grid, p),
         kit::mono(if look.grid { "ON · 40 PX · WIDGETS SNAP TO IT" } else { "OFF" }, crate::theme::T_LABEL, p.text)
@@ -618,6 +644,8 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
         kit::spec_row("Theme", themes, p),
         kit::spec_row("Signal colour", swatches, p),
         kit::spec_row("Motion", motion, p),
+        kit::spec_row("Font weight", weight, p),
+        kit::spec_row("Letter case", case, p),
         kit::spec_row("Grid", grid, p),
         kit::spec_row("Corners", corners, p),
         kit::spec_row("Lock screen", lock, p),

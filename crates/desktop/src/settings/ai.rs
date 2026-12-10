@@ -710,7 +710,7 @@ fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             detail = detail.push(
                 row![
                     ui::muted("get a key", p),
-                    text(pr.keys).font(crate::theme::LABEL).size(crate::theme::T_LABEL).color(p.text)
+                    text(pr.keys).font(crate::theme::label_font()).size(crate::theme::T_LABEL).color(p.text)
                 ]
                 .spacing(14)
                 .wrap(),

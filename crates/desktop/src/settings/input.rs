@@ -137,7 +137,7 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     for (i, (code, name)) in LAYOUTS.iter().enumerate() {
         let on = *code == s.layout;
         lines.push(ui::line(vec![
-            ui::cell(text(*code).font(crate::theme::LABEL).size(12).color(p.muted), 40),
+            ui::cell(text(*code).font(crate::theme::label_font()).size(12).color(p.muted), 40),
             ui::cell(ui::name(name, "", p), Length::Fill),
             ui::cell(ui::status(on, if on { "in use" } else { "" }, p), 100),
             kit::key("Use", if on { Key::Solid } else { Key::Ghost }, (!on).then_some(Msg::Layout(i)), p),

@@ -7,7 +7,8 @@
 
 use crate::kit::El;
 use crate::spring::Spring;
-use crate::theme::{LABEL_BOLD, Palette};
+use crate::theme::Caps;
+use crate::theme::{Palette, label_bold};
 use iced::widget::{Space, column, container, row, text};
 use iced::{Alignment, Background, Border, Color, Length, Padding};
 use std::time::{Duration, Instant};
@@ -131,8 +132,8 @@ impl Dictation {
         match &self.face {
             Some(Face::Listening) => "● REC".into(),
             Some(Face::Transcribing) => "TRANSCRIBING".into(),
-            Some(Face::Done(t)) => clip(t, 44).to_uppercase(),
-            Some(Face::Failed(e)) => clip(e, 64).to_uppercase(),
+            Some(Face::Done(t)) => clip(t, 44).caps(),
+            Some(Face::Failed(e)) => clip(e, 64).caps(),
             None => String::new(),
         }
     }
@@ -191,7 +192,7 @@ pub fn view<'a, M: 'a>(d: &Dictation, p: &'static Palette) -> El<'a, M> {
         Some(Face::Listening) => (p.signal, Some(Some(d.lit()))),
     };
     let mut r =
-        row![text(d.label()).font(LABEL_BOLD).size(11.5).color(fade(tone, a))].spacing(16).align_y(Alignment::Center);
+        row![text(d.label()).font(label_bold()).size(11.5).color(fade(tone, a))].spacing(16).align_y(Alignment::Center);
     if let Some(lit) = cells {
         let at = d.moving_cell();
         let mut meter = row![].spacing(3).align_y(Alignment::Center);

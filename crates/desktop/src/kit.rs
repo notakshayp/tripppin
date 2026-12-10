@@ -1,7 +1,8 @@
 //! The building blocks every screen is made of, drawn the Industrial way: square corners,
 //! hairline borders, small monospace labels, square status lights, keys instead of pills.
 
-use crate::theme::{self, LABEL, LABEL_BOLD, Palette, UI, UI_BOLD};
+use crate::theme::Caps;
+use crate::theme::{self, Palette, label_bold, label_font, ui, ui_bold};
 use iced::widget::{Space, button, column, container, mouse_area, row, svg, text, tooltip};
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Subscription, Task, Vector, keyboard,
@@ -22,24 +23,24 @@ fn border(color: Color) -> Border {
 
 /// A small uppercase monospace label: "W.01 — CHROME", "SIGNAL COLOUR".
 pub fn label<'a, M: 'a>(s: impl ToString, p: &'static Palette) -> El<'a, M> {
-    text(s.to_string().to_uppercase()).font(LABEL).size(crate::theme::T_LABEL).color(p.muted).into()
+    text(s.to_string().caps()).font(label_font()).size(crate::theme::T_LABEL).color(p.muted).into()
 }
 
 pub fn label_c<'a, M: 'a>(s: impl ToString, c: Color) -> El<'a, M> {
-    text(s.to_string().to_uppercase()).font(LABEL).size(crate::theme::T_LABEL).color(c).into()
+    text(s.to_string().caps()).font(label_font()).size(crate::theme::T_LABEL).color(c).into()
 }
 
 /// Body text, and a heading.
 pub fn body<'a, M: 'a>(s: impl ToString, p: &'static Palette) -> El<'a, M> {
-    text(s.to_string()).font(UI).size(theme::T_BODY).line_height(theme::LINE).color(p.text).into()
+    text(s.to_string()).font(ui()).size(theme::T_BODY).line_height(theme::LINE).color(p.text).into()
 }
 
 pub fn heading<'a, M: 'a>(s: impl ToString, size: f32, p: &'static Palette) -> El<'a, M> {
-    text(s.to_string()).font(UI_BOLD).size(size).color(p.text).into()
+    text(s.to_string()).font(ui_bold()).size(size).color(p.text).into()
 }
 
 pub fn mono<'a, M: 'a>(s: impl ToString, size: f32, c: Color) -> El<'a, M> {
-    text(s.to_string()).font(LABEL).size(size).color(c).into()
+    text(s.to_string()).font(label_font()).size(size).color(c).into()
 }
 
 /// A square status light.
@@ -110,13 +111,13 @@ fn key_with_icon<'a, M: Clone + 'a>(
         Key::Ghost => (Color::TRANSPARENT, p.text, p.line_strong),
     };
     let fg = if on.is_none() { p.dim } else { fg };
-    let font = if kind == Key::Ghost { LABEL } else { LABEL_BOLD };
+    let font = if kind == Key::Ghost { label_font() } else { label_bold() };
     let mut face = row![].spacing(8).align_y(Alignment::Center);
     if let Some(i) = i {
         face = face.push(icon(i, 15.0, fg));
     }
     if !s.is_empty() {
-        face = face.push(text(s.to_uppercase()).font(font).size(crate::theme::T_LABEL).color(fg));
+        face = face.push(text(s.caps()).font(font).size(crate::theme::T_LABEL).color(fg));
     }
     button(face)
         .padding(Padding::from(if s.is_empty() { [10, 11] } else { [10, 18] }))
@@ -400,7 +401,7 @@ pub fn icon<'a, M: 'a>(i: Icon, size: f32, c: Color) -> El<'a, M> {
 
 /// A tooltip in the Industrial style: inset ground, hairline, 12 px mono.
 pub fn tip<'a, M: 'a>(content: impl Into<El<'a, M>>, label: impl ToString, p: &'static Palette) -> El<'a, M> {
-    let words = container(text(label.to_string()).font(LABEL).size(theme::T_LABEL).color(p.text))
+    let words = container(text(label.to_string()).font(label_font()).size(theme::T_LABEL).color(p.text))
         .padding(Padding::from([6, 10]))
         .style(move |_| container::Style {
             background: Some(Background::Color(p.inset)),

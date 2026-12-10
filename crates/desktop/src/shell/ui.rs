@@ -10,7 +10,8 @@ use super::wmui;
 use super::{desk, dock, hypr, overview, short_date, status, systheme};
 use crate::kit::{self, El};
 use crate::spring::Spring;
-use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI};
+use crate::theme::Caps;
+use crate::theme::{self, Mode, Palette, label_bold, label_font, ui};
 use iced::futures::{SinkExt, StreamExt};
 use iced::widget::{
     Space, button, column, container, image, mouse_area, responsive, row, scrollable, stack, svg, text,
@@ -77,7 +78,7 @@ pub fn run() -> anyhow::Result<()> {
                 start_mode: StartMode::Active,
                 ..Default::default()
             },
-            default_font: theme::UI,
+            default_font: theme::ui(),
             ..Default::default()
         })
         .font(theme::INTER)
@@ -315,7 +316,7 @@ impl Shell {
                 .map_or_else(|| class.clone(), |k| k.name.clone()),
             None => "Desktop".into(),
         }
-        .to_uppercase()
+        .caps()
     }
 
     fn is_panel(k: &Kind) -> bool {
@@ -909,7 +910,7 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
                     if have <= i {
                         s.ws_names.extend((have..=i).map(|j| overview::name_of(&[], j as i64 + 1)));
                     }
-                    s.ws_names[i] = name.trim().to_uppercase();
+                    s.ws_names[i] = name.trim().caps();
                     overview::save_names(&s.ws_names);
                     return s.close_panel();
                 }
@@ -1695,7 +1696,7 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     ids.dedup();
     let key = |label: String, on: bool, bold: bool, msg: Msg, right: Option<Msg>| -> El<'_, Msg> {
         let (fg, bg, bd) = if on { (p.inset, p.text, p.text) } else { (p.muted, Color::TRANSPARENT, p.line_strong) };
-        let sq = container(text(label).font(if bold { LABEL_BOLD } else { LABEL }).size(12.5).color(fg))
+        let sq = container(text(label).font(if bold { label_bold() } else { label_font() }).size(12.5).color(fg))
             .width(DESK_KEY)
             .height(DESK_KEY)
             .align_x(Alignment::Center)
@@ -1720,14 +1721,14 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     // A name the owner gave the desktop in view shows beside the keys.
     let named = s.ws_names.get((s.snap.workspace - 1).max(0) as usize).filter(|n| !n.is_empty());
     if let Some(n) = named {
-        squares = squares.push(kit::mono(n.to_uppercase(), 10.5, p.dim));
+        squares = squares.push(kit::mono(n.caps(), 10.5, p.dim));
     }
 
     let ask = button(
         row![
             kit::led(p.spark, 6.0),
-            text("ASK").font(LABEL).size(11.5).color(p.text),
-            text("SUPER SPACE").font(LABEL).size(11.5).color(p.dim)
+            text("ASK").font(label_font()).size(11.5).color(p.text),
+            text("SUPER SPACE").font(label_font()).size(11.5).color(p.dim)
         ]
         .spacing(10)
         .align_y(Alignment::Center),
@@ -1764,7 +1765,7 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     }
     status_row = status_row.push(cell(
         row![
-            text(s.now.hhmm()).font(LABEL_BOLD).size(11.5).color(p.text),
+            text(s.now.hhmm()).font(label_bold()).size(11.5).color(p.text),
             kit::mono(short_date(&s.now), 11.5, p.muted)
         ]
         .spacing(8),
@@ -1828,13 +1829,13 @@ fn dock_key<'a>(s: &'a Shell, i: usize, k: &'a dock::Key) -> El<'a, Msg> {
     let size = 34.0 * scale;
     let art: El<'a, Msg> = if let Some(g) = &k.glyph {
         // Just the glyph, as large as an icon.
-        container(text(g.clone()).font(LABEL_BOLD).size(24.0 * scale.max(0.5)).color(p.text))
+        container(text(g.clone()).font(label_bold()).size(24.0 * scale.max(0.5)).color(p.text))
             .width(size)
             .height(size)
             .center(Length::Shrink)
             .into()
     } else if let (Some(g), Some(None) | None) = (dock::own_glyph(&k.class), s.icons.get(&k.class.to_lowercase())) {
-        container(text(g).font(LABEL_BOLD).size(24.0 * scale.max(0.5)).color(p.text))
+        container(text(g).font(label_bold()).size(24.0 * scale.max(0.5)).color(p.text))
             .width(size)
             .height(size)
             .center(Length::Shrink)
@@ -1846,8 +1847,8 @@ fn dock_key<'a>(s: &'a Shell, i: usize, k: &'a dock::Key) -> El<'a, Msg> {
             image(image::Handle::from_path(path)).width(size).height(size).into()
         }
     } else {
-        let initial = k.name.chars().next().unwrap_or('?').to_uppercase().to_string();
-        container(text(initial).font(LABEL_BOLD).size(13.0 * scale.max(0.5)).color(p.muted))
+        let initial = k.name.chars().next().unwrap_or('?').caps().to_string();
+        container(text(initial).font(label_bold()).size(13.0 * scale.max(0.5)).color(p.muted))
             .width(size)
             .height(size)
             .center(Length::Shrink)
@@ -1977,7 +1978,7 @@ fn panel_frame<'a>(body: impl Into<El<'a, Msg>>, p: &'static Palette, shadow: bo
 fn quick(s: &Shell) -> El<'_, Msg> {
     let p = s.p();
     let st = &s.st;
-    let net = st.net.as_deref().map_or("OFF".to_string(), |n| kit::ellipsize(&n.to_uppercase(), 14));
+    let net = st.net.as_deref().map_or("OFF".to_string(), |n| kit::ellipsize(&n.caps(), 14));
     let keys: [(&str, String, bool, Option<Msg>); 8] = [
         (
             "WI-FI",
@@ -2060,11 +2061,8 @@ fn quick(s: &Shell) -> El<'_, Msg> {
             ),
             match &s.qerr {
                 Some(e) => kit::mono(e.clone(), 10.5, p.signal),
-                None => kit::mono(
-                    format!("MODEL {}", if model.is_empty() { "—" } else { model }).to_uppercase(),
-                    11.0,
-                    p.text,
-                ),
+                None =>
+                    kit::mono(format!("MODEL {}", if model.is_empty() { "—" } else { model }).caps(), 11.0, p.text,),
             },
             Space::new().width(Length::Fill),
             flat(kit::mono("CHANGE ›", 10.5, p.dim), p, Some(Msg::Run("tripppin-desktop settings ai".into())))
@@ -2115,8 +2113,12 @@ fn toggle_key<'a>(name: &str, state: &str, on: bool, msg: Option<Msg>, p: &'stat
     let body = column![
         kit::led(led, 6.0),
         Space::new().height(Length::Fill),
-        text(name.to_string()).font(LABEL_BOLD).size(10.5).color(fg),
-        text(state.to_string()).font(LABEL).size(10.5).color(Color { a: 0.65, ..fg }).wrapping(text::Wrapping::None),
+        text(name.to_string()).font(label_bold()).size(10.5).color(fg),
+        text(state.to_string())
+            .font(label_font())
+            .size(10.5)
+            .color(Color { a: 0.65, ..fg })
+            .wrapping(text::Wrapping::None),
     ]
     .width(Length::Fill)
     .height(Length::Fill);
@@ -2164,7 +2166,7 @@ fn log(s: &Shell, max_h: f32) -> El<'_, Msg> {
                 _ => p.text,
             };
             let mut body =
-                column![kit::mono(&note.src, 10.5, tone), text(note.body.clone()).font(UI).size(14).color(p.text),]
+                column![kit::mono(&note.src, 10.5, tone), text(note.body.clone()).font(ui()).size(14).color(p.text),]
                     .spacing(6);
             if let Some(a) = &note.action {
                 let cmd = note.cmd.clone();

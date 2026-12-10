@@ -10,7 +10,8 @@
 use super::hypr;
 use crate::kit::{self, El};
 use crate::spring::Spring;
-use crate::theme::{LABEL, LABEL_BOLD, Mode, Palette, UI_BOLD};
+use crate::theme::Caps;
+use crate::theme::{Mode, Palette, label_bold, label_font, ui_bold};
 use iced::futures::{SinkExt, StreamExt};
 use iced::widget::{Space, button, column, container, image, mouse_area, pin, responsive, row, stack, svg, text};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Point, Size, Subscription, event, keyboard, mouse};
@@ -351,7 +352,7 @@ impl Overview {
                     (None, keyboard::Key::Named(Named::Escape)) => return Act::Close,
                     (Some(_), keyboard::Key::Named(Named::Escape)) => self.rename = None,
                     (Some((id, buf)), keyboard::Key::Named(Named::Enter)) => {
-                        let (id, name) = (*id, buf.trim().to_uppercase());
+                        let (id, name) = (*id, buf.trim().caps());
                         let i = (id - 1).max(0) as usize;
                         if self.names.len() <= i {
                             let want = i + 1;
@@ -448,9 +449,9 @@ pub fn view(o: &Overview) -> El<'_, Ev> {
     };
     let hint_c = if active_drag.is_some() { p.signal } else { p.dim };
     let head = row![
-        text("Desktops").font(UI_BOLD).size(34).color(fade(p.text, o.enter.value)),
+        text("Desktops").font(ui_bold()).size(34).color(fade(p.text, o.enter.value)),
         Space::new().width(Length::Fill),
-        text(hint).font(LABEL).size(11).color(fade(hint_c, o.enter.value)),
+        text(hint).font(label_font()).size(11).color(fade(hint_c, o.enter.value)),
     ]
     .align_y(Alignment::End);
 
@@ -480,7 +481,7 @@ pub fn view(o: &Overview) -> El<'_, Ev> {
             Some(ws) => format!("MOVE {} → {ws:02}", d.label),
             None => format!("MOVE {}", d.label),
         };
-        let badge = container(text(pill_txt).font(LABEL_BOLD).size(11).color(p.on_signal))
+        let badge = container(text(pill_txt).font(label_bold()).size(11).color(p.on_signal))
             .padding(Padding::from([6.0, 10.0]))
             .style(move |_| container::Style {
                 background: Some(Background::Color(p.signal)),
@@ -520,9 +521,9 @@ fn card<'a>(o: &'a Overview, p: &'static Palette, id: i64, new: bool, t: f32) ->
     let count_c = if dropping { p.signal } else { p.dim };
     let label = mouse_area(
         row![
-            text(format!("{id:02} / {name}")).font(LABEL).size(11).color(fade(label_c, t)),
+            text(format!("{id:02} / {name}")).font(label_font()).size(11).color(fade(label_c, t)),
             Space::new().width(Length::Fill),
-            text(count).font(LABEL).size(11).color(fade(count_c, t)),
+            text(count).font(label_font()).size(11).color(fade(count_c, t)),
         ]
         .width(Length::Fill),
     )
@@ -535,7 +536,7 @@ fn card<'a>(o: &'a Overview, p: &'static Palette, id: i64, new: bool, t: f32) ->
         for (c, (x, y, ww, hh)) in wins.iter().zip(spots) {
             let ic = d.icons.get(&c.class.to_lowercase()).and_then(|i| i.as_ref());
             let mini = container(
-                row![icon(ic, 14.0, t), text(c.class.to_uppercase()).font(LABEL).size(9).color(fade(p.muted, t))]
+                row![icon(ic, 14.0, t), text(c.class.caps()).font(label_font()).size(9).color(fade(p.muted, t))]
                     .spacing(6)
                     .align_y(Alignment::Center),
             )
@@ -588,7 +589,7 @@ fn big_view<'a>(o: &'a Overview, p: &'static Palette, size: Size) -> El<'a, Ev> 
     let wins: Vec<&Win> = d.wins.iter().filter(|w| w.workspace == d.current).collect();
     if wins.is_empty() {
         return container(
-            text("EMPTY DESKTOP — OPEN SOMETHING, OR PICK ANOTHER").font(LABEL).size(11).color(fade(p.dim, a)),
+            text("EMPTY DESKTOP — OPEN SOMETHING, OR PICK ANOTHER").font(label_font()).size(11).color(fade(p.dim, a)),
         )
         .center(Length::Fill)
         .into();
@@ -602,11 +603,11 @@ fn big_view<'a>(o: &'a Overview, p: &'static Palette, size: Size) -> El<'a, Ev> 
         let tile_a = if lifted { a * 0.4 } else { a };
         let (bg, fg, edge) =
             if c.address == d.focused { (p.signal, p.on_signal, p.signal) } else { (p.raised, p.text, p.line_strong) };
-        let short = c.class.to_uppercase();
+        let short = c.class.caps();
         let strip = container(
             row![
                 icon(ic, 14.0, tile_a),
-                text(format!("W.{:02} {short}", i + 1)).font(LABEL_BOLD).size(10.5).color(fade(fg, tile_a))
+                text(format!("W.{:02} {short}", i + 1)).font(label_bold()).size(10.5).color(fade(fg, tile_a))
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -616,7 +617,8 @@ fn big_view<'a>(o: &'a Overview, p: &'static Palette, size: Size) -> El<'a, Ev> 
         .width(Length::Fill)
         .align_y(Alignment::Center)
         .style(move |_| fill(fade(bg, tile_a)));
-        let title = container(text(c.title.clone()).font(LABEL).size(10.5).color(fade(p.muted, tile_a))).padding(10);
+        let title =
+            container(text(c.title.clone()).font(label_font()).size(10.5).color(fade(p.muted, tile_a))).padding(10);
         let win = mouse_area(
             container(column![strip, title]).width((ww - 8.0).max(20.0)).height((hh - 8.0).max(20.0)).style(
                 move |_| container::Style {

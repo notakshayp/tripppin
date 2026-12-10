@@ -2,16 +2,77 @@
 //! desktop draws comes from a `Palette`, so dark and light are the same design.
 
 use iced::{Color, Font, font};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// The interface face (Inter Tight) and the label face (JetBrains Mono), bundled.
 pub const INTER: &[u8] = include_bytes!("../fonts/InterTight.ttf");
 pub const MONO: &[u8] = include_bytes!("../fonts/JetBrainsMono.ttf");
 
-pub const UI: Font = Font::with_name("Inter Tight");
-pub const UI_BOLD: Font = Font { weight: font::Weight::Semibold, ..UI };
-pub const LABEL: Font = Font::with_name("JetBrains Mono");
-pub const LABEL_BOLD: Font = Font { weight: font::Weight::Bold, ..LABEL };
+const UI_FACE: Font = Font::with_name("Inter Tight");
+const LABEL_FACE: Font = Font::with_name("JetBrains Mono");
+
+/// Settings → Appearance: how heavy the text is, and whether labels are capitals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Weight {
+    Regular,
+    #[default]
+    Medium,
+    Bold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Case {
+    #[default]
+    Upper,
+    Normal,
+}
+
+static WEIGHT: AtomicU8 = AtomicU8::new(1);
+static UPPER: AtomicBool = AtomicBool::new(true);
+
+pub fn set_type(w: Weight, c: Case) {
+    WEIGHT.store(w as u8, Ordering::Relaxed);
+    UPPER.store(c == Case::Upper, Ordering::Relaxed);
+}
+
+fn weights(regular: font::Weight, medium: font::Weight, bold: font::Weight) -> font::Weight {
+    match WEIGHT.load(Ordering::Relaxed) {
+        0 => regular,
+        1 => medium,
+        _ => bold,
+    }
+}
+
+/// The interface face and its heavier cut, at the saved weight.
+pub fn ui() -> Font {
+    Font { weight: weights(font::Weight::Normal, font::Weight::Medium, font::Weight::Semibold), ..UI_FACE }
+}
+
+pub fn ui_bold() -> Font {
+    Font { weight: weights(font::Weight::Semibold, font::Weight::Bold, font::Weight::ExtraBold), ..UI_FACE }
+}
+
+/// The label face and its heavier cut.
+pub fn label_font() -> Font {
+    Font { weight: weights(font::Weight::Normal, font::Weight::Medium, font::Weight::Bold), ..LABEL_FACE }
+}
+
+pub fn label_bold() -> Font {
+    Font { weight: weights(font::Weight::Bold, font::Weight::Bold, font::Weight::ExtraBold), ..LABEL_FACE }
+}
+
+/// Capitals for labels, or the text as written, as Appearance says.
+pub trait Caps {
+    fn caps(&self) -> String;
+}
+
+impl<T: AsRef<str> + ?Sized> Caps for T {
+    fn caps(&self) -> String {
+        if UPPER.load(Ordering::Relaxed) { self.as_ref().to_uppercase() } else { self.as_ref().to_string() }
+    }
+}
 
 // --- type scale (px) ---
 /// Mono labels (uppercase; no letter-spacing in iced, so the size does the work).
@@ -163,7 +224,11 @@ impl Mode {
         else {
             return if LAST.load(Ordering::Relaxed) == 1 { Mode::Light } else { Mode::Dark };
         };
-        let mode: Mode = serde_json::from_value(v["mode"].clone()).unwrap_or_default();
+        fn get<T: serde::de::DeserializeOwned + Default>(v: &serde_json::Value, k: &str) -> T {
+            serde_json::from_value(v[k].clone()).unwrap_or_default()
+        }
+        set_type(get(&v, "weight"), get(&v, "case"));
+        let mode: Mode = get(&v, "mode");
         LAST.store((mode == Mode::Light) as u8, Ordering::Relaxed);
         mode
     }

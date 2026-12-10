@@ -113,12 +113,27 @@ pub fn inject(html: &str, head: &str) -> String {
     format!("{head}{html}")
 }
 
+/// The `--wt`, `--wt-bold` and `--case` style declarations for the saved font weight and case.
+pub fn type_vars(json: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let (wt, bold) = match v["weight"].as_str() {
+        Some("regular") => (400, 600),
+        Some("bold") => (600, 800),
+        _ => (500, 700),
+    };
+    let case = if v["case"].as_str() == Some("normal") { "none" } else { "uppercase" };
+    format!(
+        "s.style.setProperty('--wt','{wt}');s.style.setProperty('--wt-bold','{bold}');s.style.setProperty('--case','{case}');"
+    )
+}
+
 /// What goes at the top of every widget page: the policy, the theme, the design CSS and the bridge.
 pub fn head(net: &[String], theme: &str, signal: usize) -> String {
     let (sig, on_sig) = signal_colors(theme, signal);
+    let tv = type_vars(&std::fs::read_to_string(trip::paths::config_dir().join("appearance.json")).unwrap_or_default());
     format!(
         "<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">\
-<script>(function(){{var s=document.documentElement;s.dataset.theme='{theme}';s.style.setProperty('--signal','{sig}');s.style.setProperty('--on-signal','{on_sig}');}})();</script>\
+<script>(function(){{var s=document.documentElement;s.dataset.theme='{theme}';s.style.setProperty('--signal','{sig}');s.style.setProperty('--on-signal','{on_sig}');{tv}}})();</script>\
 <link rel=\"stylesheet\" href=\"/_/tripppin.css\"><script src=\"/_/bridge.js\"></script>",
         csp(net).replace('"', "&quot;")
     )

@@ -4,7 +4,8 @@
 use crate::kit::{self, El, Key};
 use crate::picker;
 use crate::spring::Spring;
-use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI};
+use crate::theme::Caps;
+use crate::theme::{self, Mode, Palette, label_bold, label_font, ui};
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use iced::futures::{SinkExt, StreamExt};
 use iced::widget::{
@@ -428,7 +429,7 @@ fn first_line(s: &str) -> String {
 
 /// A tab's name: the first request, cut short.
 fn short_title(s: &str) -> String {
-    let t: String = s.split_whitespace().collect::<Vec<_>>().join(" ").to_uppercase();
+    let t: String = s.split_whitespace().collect::<Vec<_>>().join(" ").caps();
     if t.chars().count() > 18 { format!("{}…", t.chars().take(17).collect::<String>().trim_end()) } else { t }
 }
 
@@ -790,7 +791,7 @@ pub fn run(prompt: Option<String>, widget: bool) -> anyhow::Result<()> {
     .subscription(subscription)
     .font(theme::INTER)
     .font(theme::MONO)
-    .default_font(theme::UI)
+    .default_font(theme::ui())
     .window_size(crate::shot::size((1424.0, 740.0)))
     .run()?;
     Ok(())
@@ -1492,7 +1493,7 @@ fn list_models(url: String) -> Task<Msg> {
 /// The model list: This computer first, then each connected provider.
 fn popover<'a>(pop: &'a Pop, p: &'static Palette) -> El<'a, Msg> {
     let mut names: Vec<String> = vec!["THIS COMPUTER".into()];
-    names.extend(pop.sources.iter().map(|s| s.label.to_uppercase()));
+    names.extend(pop.sources.iter().map(|s| s.label.caps()));
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let head = row![
         container(kit::label("Model", p)).width(Length::Fill),
@@ -1529,8 +1530,11 @@ fn popover<'a>(pop: &'a Pop, p: &'static Palette) -> El<'a, Msg> {
                     container(
                         row![
                             column![
-                                text(m.tier.model.clone()).font(UI).size(crate::theme::T_BODY).color(p.text),
-                                text(kit::ellipsize(&sub, 80)).font(LABEL).size(crate::theme::T_LABEL).color(p.muted)
+                                text(m.tier.model.clone()).font(ui()).size(crate::theme::T_BODY).color(p.text),
+                                text(kit::ellipsize(&sub, 80))
+                                    .font(label_font())
+                                    .size(crate::theme::T_LABEL)
+                                    .color(p.muted)
                             ]
                             .spacing(3)
                             .width(Length::Fill),
@@ -1576,7 +1580,7 @@ fn popover<'a>(pop: &'a Pop, p: &'static Palette) -> El<'a, Msg> {
     if pop.busy {
         c = c.push(kit::mono("SWITCHING...", crate::theme::T_LABEL, p.signal));
     } else if !pop.note.is_empty() {
-        c = c.push(text(pop.note.to_uppercase()).font(LABEL).size(crate::theme::T_LABEL).color(p.signal));
+        c = c.push(text(pop.note.caps()).font(label_font()).size(crate::theme::T_LABEL).color(p.signal));
     }
     container(kit::floating(c.padding(14), p)).max_width(580).into()
 }
@@ -1593,7 +1597,7 @@ fn history<'a>(a: &'a Ask, h: &'a Hist, p: &'static Palette) -> El<'a, Msg> {
     let input = text_input("search past chats", &h.query)
         .id(HIST_SEARCH)
         .on_input(Msg::HistQuery)
-        .font(LABEL)
+        .font(label_font())
         .size(12)
         .padding(Padding::from([11, 12]))
         .style(move |_, _| text_input::Style {
@@ -1617,14 +1621,11 @@ fn history<'a>(a: &'a Ask, h: &'a Hist, p: &'static Palette) -> El<'a, Msg> {
         let turns = if s.turns == 1 { "1 turn".to_string() } else { format!("{} turns", s.turns) };
         let title = if s.title.trim().is_empty() { "Untitled chat" } else { s.title.trim() };
         let info = column![
-            text(kit::ellipsize(title, 56)).font(UI).size(crate::theme::T_BODY).color(p.text),
-            text(
-                format!("{} · {}{}", session::when(s.started, now), turns, if open { " · open" } else { "" })
-                    .to_uppercase()
-            )
-            .font(LABEL)
-            .size(crate::theme::T_LABEL)
-            .color(p.muted),
+            text(kit::ellipsize(title, 56)).font(ui()).size(crate::theme::T_BODY).color(p.text),
+            text(format!("{} · {}{}", session::when(s.started, now), turns, if open { " · open" } else { "" }).caps())
+                .font(label_font())
+                .size(crate::theme::T_LABEL)
+                .color(p.muted),
         ]
         .spacing(3)
         .width(Length::Fill);
@@ -1684,7 +1685,7 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
             container(
                 row![
                     kit::led(fade(t.led(p), v), 6.0),
-                    text(format!("{:02} {name}", i + 1)).font(LABEL).size(crate::theme::T_LABEL).color(fg),
+                    text(format!("{:02} {name}", i + 1)).font(label_font()).size(crate::theme::T_LABEL).color(fg),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
@@ -1782,7 +1783,7 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
     let hc = if a.hist.is_some() { p.signal } else { p.text };
     let mut hrow = row![kit::icon(kit::Icon::History, 15.0, hc)].spacing(8).align_y(Alignment::Center);
     if !narrow && !kit::compact() {
-        hrow = hrow.push(text("HISTORY").font(LABEL).size(crate::theme::T_LABEL).color(hc));
+        hrow = hrow.push(text("HISTORY").font(label_font()).size(crate::theme::T_LABEL).color(hc));
     }
     let hist = button(container(hrow).center_y(Length::Fill))
         .width(Length::Shrink)
@@ -1877,7 +1878,7 @@ fn conversation<'a>(t: &'a Tab, p: &'static Palette) -> El<'a, Msg> {
         col = col.push(ok_box(req, p));
     } else if t.running {
         let w = format!("{}…", t.waiting);
-        col = col.push(who("", p.spark, kit::mono(w.to_uppercase(), crate::theme::T_LABEL, p.muted), 0.0, 1.0));
+        col = col.push(who("", p.spark, kit::mono(w.caps(), crate::theme::T_LABEL, p.muted), 0.0, 1.0));
     }
     scrollable(col).anchor_bottom().height(Length::Fill).width(Length::Fill).into()
 }
@@ -1927,15 +1928,15 @@ fn copy_key<'a>(i: usize, p: &'static Palette) -> El<'a, Msg> {
 /// A message or reply: selectable text and its COPY key.
 fn md_settings(color: Color, p: &'static Palette) -> markdown::Settings {
     let style = markdown::Style {
-        font: UI,
+        font: ui(),
         inline_code_padding: Padding::from([1, 4]),
         inline_code_highlight: markdown::Highlight {
             background: Background::Color(p.raised),
             border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
         },
         inline_code_color: color,
-        inline_code_font: LABEL,
-        code_block_font: LABEL,
+        inline_code_font: label_font(),
+        code_block_font: label_font(),
         link_color: p.signal,
     };
     markdown::Settings {
@@ -1995,7 +1996,7 @@ impl<'a> markdown::Viewer<'a, Msg, iced::Theme, iced::Renderer> for MdViewer {
         let p = self.p;
         let color = self.color;
         let lang = language.unwrap_or("CODE").trim();
-        let lang = if lang.is_empty() { "CODE".to_string() } else { lang.to_uppercase() };
+        let lang = if lang.is_empty() { "CODE".to_string() } else { lang.caps() };
         let copy = button(kit::mono("COPY", 10.5, p.dim))
             .padding(Padding::from([2, 6]))
             .style(move |_, s| button::Style {
@@ -2065,13 +2066,13 @@ fn message<'a>(item: &'a Item, i: usize, p: &'static Palette) -> El<'a, Msg> {
         let viewer = MdViewer { color, p };
         container(markdown::view_with(&item.md, md_settings(color, p), &viewer)).width(Length::Fill).into()
     } else {
-        selectable(item, i, 0, UI, 16.0, color, p)
+        selectable(item, i, 0, ui(), 16.0, color, p)
     };
     row![container(content).max_width(760), copy_key(i, p)].spacing(8).align_y(Alignment::Start).into()
 }
 
 fn who<'a>(name: &'static str, c: Color, body: El<'a, Msg>, shift: f32, v: f32) -> El<'a, Msg> {
-    let tag = container(text(name).font(LABEL).size(crate::theme::T_LABEL).color(fade(c, v)))
+    let tag = container(text(name).font(label_font()).size(crate::theme::T_LABEL).color(fade(c, v)))
         .width(if kit::compact() { 34 } else { 40 })
         .padding(Padding { top: 3.0, ..Padding::ZERO });
     row![tag, body].spacing(14).padding(Padding { left: shift, ..Padding::ZERO }).into()
@@ -2081,22 +2082,22 @@ fn step_row<'a>(index: usize, n: usize, item: &'a Item, t: &'a ToolRow, v: f32, 
     let c = fade(if t.status == Status::Ok { p.spark } else { p.signal }, v);
     let detail = t.detail.as_str();
     let head = row![
-        text(format!("{n:02}")).font(LABEL).size(crate::theme::T_LABEL).color(fade(p.dim, v)).width(34),
-        text(t.label.to_uppercase()).font(LABEL).size(crate::theme::T_LABEL).color(c).width(if kit::compact() {
+        text(format!("{n:02}")).font(label_font()).size(crate::theme::T_LABEL).color(fade(p.dim, v)).width(34),
+        text(t.label.caps()).font(label_font()).size(crate::theme::T_LABEL).color(c).width(if kit::compact() {
             64
         } else {
             100
         }),
         container(
             text(detail)
-                .font(LABEL)
+                .font(label_font())
                 .size(crate::theme::T_LABEL)
                 .color(fade(p.text, v * 0.85))
                 .wrapping(text::Wrapping::WordOrGlyph)
         )
         .width(Length::Fill),
         text(state_label(t.status))
-            .font(LABEL)
+            .font(label_font())
             .size(crate::theme::T_LABEL)
             .color(c)
             .width(if kit::compact() { 40 } else { 60 })
@@ -2119,11 +2120,13 @@ fn step_row<'a>(index: usize, n: usize, item: &'a Item, t: &'a ToolRow, v: f32, 
     // Opened: the whole detail and the output, as text you can select.
     let pad = Padding { top: 4.0, right: 10.0, bottom: 10.0, left: if kit::compact() { 44.0 } else { 144.0 } };
     if t.expanded && item.stamp.0 > 0 && item.stamp.0 != usize::MAX {
-        col = col
-            .push(container(selectable(item, index, 0, LABEL, crate::theme::T_LABEL, fade(p.text, v), p)).padding(pad));
+        col = col.push(
+            container(selectable(item, index, 0, label_font(), crate::theme::T_LABEL, fade(p.text, v), p)).padding(pad),
+        );
     }
     if t.expanded && item.stamp.1 > 0 {
-        col = col.push(container(selectable(item, index, 1, LABEL, crate::theme::T_LABEL, p.muted, p)).padding(pad));
+        col = col
+            .push(container(selectable(item, index, 1, label_font(), crate::theme::T_LABEL, p.muted, p)).padding(pad));
     }
     column![col, kit::rule(p.line)].into()
 }
@@ -2131,17 +2134,14 @@ fn step_row<'a>(index: usize, n: usize, item: &'a Item, t: &'a ToolRow, v: f32, 
 fn ok_box<'a>(req: &'a Confirm, p: &'static Palette) -> El<'a, Msg> {
     let mut words = column![
         kit::label_c("Needs your ok", p.signal),
-        text(req.title.as_str()).font(UI).size(crate::theme::T_BODY).line_height(1.5).color(p.text),
+        text(req.title.as_str()).font(ui()).size(crate::theme::T_BODY).line_height(1.5).color(p.text),
     ]
     .spacing(2)
     .width(Length::Fill);
     for (k, v) in &req.lines {
         words = words.push(
-            row![
-                kit::mono(k.to_uppercase(), crate::theme::T_LABEL, p.muted),
-                kit::mono(v, crate::theme::T_LABEL, p.text)
-            ]
-            .spacing(10),
+            row![kit::mono(k.caps(), crate::theme::T_LABEL, p.muted), kit::mono(v, crate::theme::T_LABEL, p.text)]
+                .spacing(10),
         );
     }
     let keys = row![
@@ -2187,7 +2187,7 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
     let mut col = column![].spacing(12);
     if !a.has_model {
         let words = text("Download one or connect a cloud to start asking.")
-            .font(UI)
+            .font(ui())
             .size(crate::theme::T_SMALL)
             .color(p.muted);
         col = col.push(
@@ -2233,7 +2233,7 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
             selection: Color { a: 0.35, ..p.signal },
         });
     let label = if a.has_model {
-        format!("{} · {}", a.model.0, if a.model.1 { "local" } else { "cloud" }).to_uppercase()
+        format!("{} · {}", a.model.0, if a.model.1 { "local" } else { "cloud" }).caps()
     } else {
         "NO MODEL".into()
     };
@@ -2290,7 +2290,7 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
     if t.widget {
         col = col.push(
             text("DESCRIBE A WIDGET · e.g. 'CPU graph with refresh', 'bitcoin price', 'pomodoro timer', 'battery and Wi-Fi'")
-                .font(LABEL)
+                .font(label_font())
                 .size(crate::theme::T_LABEL)
                 .color(p.muted)
                 .wrapping(text::Wrapping::Word),
@@ -2334,7 +2334,7 @@ fn sidebar<'a>(t: &'a Tab, width: Length, p: &'static Palette) -> El<'a, Msg> {
         } else {
             (p.dim, Color::TRANSPARENT, "")
         };
-        let glyph = text(mark).font(LABEL_BOLD).size(9).color(p.signal).align_x(Alignment::Center);
+        let glyph = text(mark).font(label_bold()).size(9).color(p.signal).align_x(Alignment::Center);
         let boxed = container(glyph).width(12).height(12).style(move |_| container::Style {
             background: Some(Background::Color(fill)),
             border: Border { color: c, width: 1.0, radius: 0.0.into() },
@@ -2342,7 +2342,7 @@ fn sidebar<'a>(t: &'a Tab, width: Length, p: &'static Palette) -> El<'a, Msg> {
         });
         let line = row![
             container(boxed).padding(Padding { top: 2.0, ..Padding::ZERO }),
-            text(s.text.as_str()).font(LABEL).size(crate::theme::T_LABEL).color(c),
+            text(s.text.as_str()).font(label_font()).size(crate::theme::T_LABEL).color(c),
         ]
         .spacing(10)
         .padding(Padding::from([12, 18]));

@@ -3,6 +3,7 @@
 //! USE key. The windows own the state; this only draws it and loads the lists.
 
 use crate::kit::{self, El, Icon, Key};
+use crate::theme::Caps;
 use crate::theme::{self, Palette};
 use iced::widget::{column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
@@ -226,7 +227,7 @@ fn search_field<'a, M: Clone + 'a>(query: &str, on_query: impl Fn(String) -> M +
     let input = text_input("search models", query)
         .id(SEARCH_ID)
         .on_input(on_query)
-        .font(theme::LABEL)
+        .font(theme::label_font())
         .size(12)
         .padding(Padding::from([11, 12]))
         .style(move |_, _| text_input::Style {
@@ -274,9 +275,9 @@ pub fn list<'a, M: Clone + 'a>(
             kit::ikey(Icon::Check, "Use", Key::Ghost, Some(on_use(m.id.clone())), p)
         };
         let name = column![
-            text(kit::ellipsize(title, 60)).font(theme::UI).size(theme::T_BODY).color(p.text),
+            text(kit::ellipsize(title, 60)).font(theme::ui()).size(theme::T_BODY).color(p.text),
             text(kit::ellipsize(sub.trim_end_matches(" · "), 120))
-                .font(theme::LABEL)
+                .font(theme::label_font())
                 .size(theme::T_LABEL)
                 .color(p.muted)
         ]
@@ -301,13 +302,13 @@ pub fn list<'a, M: Clone + 'a>(
         } else {
             "nothing matches"
         };
-        container(kit::mono(why.to_uppercase(), theme::T_LABEL, p.muted)).padding(14).into()
+        container(kit::mono(why.caps(), theme::T_LABEL, p.muted)).padding(14).into()
     } else {
         let mut c = column![rows].width(Length::Fill);
         if total > SHOWN {
             c = c.push(
                 container(kit::mono(
-                    format!("{} more: type to narrow the list", total - SHOWN).to_uppercase(),
+                    format!("{} more: type to narrow the list", total - SHOWN).caps(),
                     theme::T_LABEL,
                     p.muted,
                 ))
