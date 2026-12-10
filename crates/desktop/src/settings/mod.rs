@@ -10,11 +10,11 @@ mod input;
 mod persist;
 mod privacy;
 mod sound;
-mod ui;
+pub(crate) mod ui;
 mod updates;
 mod voice;
 mod widgets;
-mod wifi;
+pub(crate) mod wifi;
 mod windows;
 
 use crate::kit::{self, El, Key};
