@@ -8,6 +8,8 @@ mod display;
 mod find;
 mod input;
 mod persist;
+#[cfg(test)]
+mod persist_tests;
 mod privacy;
 mod sound;
 pub(crate) mod ui;

@@ -77,6 +77,11 @@ source="
 	sysctl.conf
 	doas.conf
 	trip-update
+	grub-snapshots
+	smoke
+	autoinstall
+	tripppin-autoinstall.initd
+	tripppin-smoke.initd
 	iwd.conf
 	session
 	live-installer
@@ -112,6 +117,11 @@ package() {
 	install -Dm755 "$srcdir"/install.sh "$pkgdir"/usr/bin/trip-install
 	install -Dm644 "$srcdir"/pam-tripppin-lock "$pkgdir"/etc/pam.d/tripppin-lock
 	install -Dm755 "$srcdir"/trip-update "$pkgdir"/usr/bin/trip-update
+	install -Dm755 "$srcdir"/smoke "$pkgdir"/usr/libexec/tripppin/smoke
+	install -Dm755 "$srcdir"/tripppin-smoke.initd "$pkgdir"/etc/init.d/tripppin-smoke
+	install -Dm755 "$srcdir"/autoinstall "$pkgdir"/usr/libexec/tripppin/autoinstall
+	install -Dm755 "$srcdir"/tripppin-autoinstall.initd "$pkgdir"/etc/init.d/tripppin-autoinstall
+	install -Dm755 "$srcdir"/grub-snapshots "$pkgdir"/etc/grub.d/41_tripppin_snapshots
 	install -Dm644 "$srcdir"/profile.sh "$pkgdir"/etc/profile.d/tripppin.sh
 	install -Dm755 "$srcdir"/trip-runtime.initd "$pkgdir"/etc/init.d/trip-runtime
 	install -Dm755 "$srcdir"/tripppin-llm.initd "$pkgdir"/etc/init.d/tripppin-llm

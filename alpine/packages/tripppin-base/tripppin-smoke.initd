@@ -1,0 +1,8 @@
+#!/sbin/openrc-run
+description="Boot self-test, only when the kernel command line has tripppin.smoke"
+depend() { need trip-runtime seatd dbus; }
+start() {
+    grep -q 'tripppin\.smoke' /proc/cmdline || return 0
+    start-stop-daemon --start --background --quiet --exec /usr/libexec/tripppin/smoke
+}
+stop() { return 0; }

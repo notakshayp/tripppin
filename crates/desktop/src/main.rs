@@ -5,6 +5,8 @@ mod ask;
 mod files;
 mod installer;
 // The toolkit is shared by every screen; each uses part of it.
+#[cfg(test)]
+mod contract_tests;
 #[allow(dead_code)]
 mod kit;
 mod lock;

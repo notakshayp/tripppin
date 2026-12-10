@@ -31,7 +31,7 @@ git -C "$root" archive --format=tar.gz --prefix="tripppin-$ver/" -o "$out/src/tr
 $pm build -q --platform "$platform" -f "$here/build/Containerfile" -t "tripppin-alpine-builder:$arch" "$here/build" >/dev/null
 
 # The remote podman machine sees its own filesystem, so stream inputs in via a volume.
-vol=tripppin-pkg-$arch
+vol=tripppin-pkg-$arch${VOL_SUFFIX:-}
 $pm volume exists "$vol" || $pm volume create "$vol" >/dev/null
 $pm volume exists tripppin-cargo || $pm volume create tripppin-cargo >/dev/null
 tar --no-xattrs -C "$here" -cf - packages | $pm run --rm -i --platform "$platform" -v "$vol":/work "tripppin-alpine-builder:$arch" \

@@ -1,0 +1,8 @@
+#!/sbin/openrc-run
+description="Unattended install, only when the kernel command line has tripppin.autoinstall"
+depend() { need localmount udev-trigger; }
+start() {
+    grep -qE 'tripppin\.(autoinstall|run)=' /proc/cmdline || return 0
+    start-stop-daemon --start --background --quiet --exec /usr/libexec/tripppin/autoinstall
+}
+stop() { return 0; }
