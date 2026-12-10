@@ -19,7 +19,8 @@ pub fn command(program: &str) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
         .env("DEBIAN_FRONTEND", "noninteractive")
-        .env("NO_COLOR", "1");
+        .env("NO_COLOR", "1")
+        .envs(crate::daemon::session_env());
     c
 }
 

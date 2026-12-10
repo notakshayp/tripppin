@@ -7,6 +7,7 @@ pub mod apk;
 pub mod apps;
 pub mod builtins;
 pub mod caps;
+pub mod daemon;
 pub mod diag;
 pub mod dictate;
 pub mod install;

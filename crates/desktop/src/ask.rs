@@ -236,6 +236,8 @@ impl Tab {
                     full: st.detail.clone(),
                     status: match st.ok {
                         Some(true) => Status::Ok,
+                        // Still running in tripd (the window was closed and reopened).
+                        None if turn.ok.is_none() => Status::Running,
                         _ => Status::Fail,
                     },
                     output: st.output.clone(),
@@ -453,6 +455,36 @@ struct AgentUi {
     full: String,
 }
 
+/// Marks the tab busy and runs `job` (a request or an attach to tripd) on a thread; its
+/// session, as saved, comes back in `Msg::Done`.
+fn spawn_agent(
+    t: &mut Tab,
+    job: impl FnOnce(&AtomicBool, &mut AgentUi, u64) -> (String, anyhow::Result<agent::Done>) + Send + 'static,
+) {
+    t.running = true;
+    t.done = false;
+    t.waiting = "thinking".into();
+    t.cancel = Arc::new(AtomicBool::new(false));
+    let (reply_tx, reply_rx) = channel();
+    t.reply = Some(reply_tx);
+    let (id, cancel) = (t.id, t.cancel.clone());
+    let mut ui = AgentUi { tab: id, answers: reply_rx, cancel: cancel.clone(), full: String::new() };
+    std::thread::spawn(move || {
+        let (sid, r) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&cancel, &mut ui, id)))
+            .unwrap_or_else(|_| {
+                (
+                    String::new(),
+                    Err(anyhow::anyhow!(
+                        "Something went wrong inside. Turn on debug logging (trip debug on) and try again."
+                    )),
+                )
+            });
+        let session = session::load(&sid).unwrap_or_else(|| Session::new("gui"));
+        let r = r.map(|d| d.answer).map_err(|e| format!("{e:#}"));
+        let _ = bus().tx.unbounded_send(Msg::Done(id, Box::new(session), r));
+    });
+}
+
 impl AgentUi {
     fn send(&self, ev: Ev) {
         let _ = bus().tx.unbounded_send(Msg::Agent(self.tab, ev));
@@ -533,6 +565,8 @@ pub enum Msg {
     Toggle(usize),
     Agent(u64, Ev),
     Done(u64, Box<Session>, Result<String, String>),
+    /// tripd gave a new chat its id.
+    Started(u64, String),
     Frame(Instant),
     Dictate,
     /// A pill from the dictation (only the words matter here).
@@ -772,6 +806,12 @@ impl Ask {
         }
         a.active = front.unwrap_or(a.tabs.len() - 1);
         a.remembered = a.open_tabs_json();
+        let live = trip::daemon::running();
+        for i in 0..a.tabs.len() {
+            if a.tabs[i].session.as_ref().is_some_and(|s| live.contains(&s.id)) {
+                a.attach(i);
+            }
+        }
         a
     }
 
@@ -882,37 +922,33 @@ impl Ask {
         }
         let t = &mut self.tabs[self.active];
         t.draft.clear();
-        let mut session = t.session.take().unwrap_or_else(|| Session::new("gui"));
+        let sid = t.session.as_ref().map(|s| s.id.clone());
         let sent = if std::mem::take(&mut t.widget_first) {
             format!("{WIDGET_BRIEF}{WIDGET_ASK}{text}")
         } else {
             text.clone()
         };
-        session.ask(&sent);
         if t.title.is_empty() {
             t.title = text.clone();
         }
         t.items.push(Item::new(Kind::You(text)));
-        t.running = true;
-        t.done = false;
-        t.waiting = "thinking".into();
-        t.cancel = Arc::new(AtomicBool::new(false));
-        let (reply_tx, reply_rx) = channel();
-        t.reply = Some(reply_tx);
-        let (id, cancel) = (t.id, t.cancel.clone());
-        let mut ui = AgentUi { tab: id, answers: reply_rx, cancel: cancel.clone(), full: String::new() };
-        std::thread::spawn(move || {
-            let r =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent::run(&mut session, &cancel, &mut ui)))
-                    .unwrap_or_else(|_| {
-                        Err(anyhow::anyhow!(
-                            "Something went wrong inside. The details are in ~/.cache/tripppin/trip.log"
-                        ))
-                    });
-            let r = r.map(|d| d.answer).map_err(|e| format!("{e:#}"));
-            let _ = bus().tx.unbounded_send(Msg::Done(id, Box::new(session), r));
+        // The agent runs in tripd, so closing this window doesn't stop it.
+        spawn_agent(t, move |cancel, ui, id| {
+            trip::daemon::run(sid.as_deref(), "gui", &sent, cancel, ui, &mut |s| {
+                let _ = bus().tx.unbounded_send(Msg::Started(id, s.to_string()));
+            })
         });
         Task::none()
+    }
+
+    /// Follows the tab's chat that is still running in tripd (this window was closed and
+    /// opened again).
+    fn attach(&mut self, i: usize) {
+        let Some(sid) = self.tabs[i].session.as_ref().map(|s| s.id.clone()) else { return };
+        spawn_agent(&mut self.tabs[i], move |cancel, ui, _| {
+            let r = trip::daemon::attach(&sid, cancel, ui);
+            (sid, r)
+        });
     }
 
     fn animating(&self) -> bool {
@@ -1083,6 +1119,13 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
         Msg::Agent(id, ev) => {
             if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id) {
                 t.apply(ev);
+            }
+        }
+        Msg::Started(id, sid) => {
+            if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id)
+                && t.session.as_ref().is_none_or(|s| s.id != sid)
+            {
+                t.session = session::load(&sid);
             }
         }
         Msg::Done(id, session, result) => {

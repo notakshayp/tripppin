@@ -86,6 +86,7 @@ source="
 	trip-runtime.initd
 	tripppin-llm.initd
 	tripppin-llm.confd
+	tripd.initd
 	pam-tripppin-lock
 	"
 
@@ -112,6 +113,7 @@ package() {
 	install -Dm755 "$srcdir"/trip-runtime.initd "$pkgdir"/etc/init.d/trip-runtime
 	install -Dm755 "$srcdir"/tripppin-llm.initd "$pkgdir"/etc/init.d/tripppin-llm
 	install -Dm644 "$srcdir"/tripppin-llm.confd "$pkgdir"/etc/conf.d/tripppin-llm
+	install -Dm755 "$srcdir"/tripd.initd "$pkgdir"/etc/init.d/tripd
 }
 
 sha512sums="SKIP"

@@ -1794,13 +1794,12 @@ fn clip(text: &str, limit: usize) -> String {
     format!("{head}\n… ({} characters cut) …\n{tail}", count - head_n - tail_n)
 }
 
-/// `trip do <task>`: one task without the interactive shell, for scripts and testing.
+/// `trip do <task>`: one task without the interactive shell, for scripts and testing. It runs
+/// in tripd, so it carries on if this terminal goes.
 pub fn once(task: &str) -> Result<()> {
     let cancel = AtomicBool::new(false);
-    let mut session = Session::new("terminal");
-    session.ask(task);
     let mut ui = Terminal::new(None);
-    let done = run(&mut session, &cancel, &mut ui);
+    let (_, done) = crate::daemon::run(None, "terminal", task, &cancel, &mut ui, &mut |_| {});
     ui.finish(done.as_ref().ok().and_then(|d| d.stats.as_deref()));
     done.map(|_| ())
 }

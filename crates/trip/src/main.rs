@@ -42,6 +42,9 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true)]
         words: Vec<String>,
     },
+    /// Run tripd, the agent daemon Ask and `trip do` talk to (used by the tripd service).
+    #[command(hide = true)]
+    Serve,
     /// Manage local models.
     #[command(subcommand)]
     Model(ModelCommand),
@@ -146,8 +149,9 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Debug(cmd) => debug(cmd),
         Command::Hw { json } => hw(json),
-        Command::Ask { words } => model::ask(&words.join(" ")),
+        Command::Ask { words } => ask(&words.join(" ")),
         Command::Do { words } => agent::once(&words.join(" ")),
+        Command::Serve => trip::daemon::serve(),
         Command::Model(ModelCommand::List) => model::list(),
         Command::Model(ModelCommand::Pull { tier }) => model::pull(tier.as_deref()),
         Command::Model(ModelCommand::Serve) => model::serve(),
@@ -161,6 +165,26 @@ fn main() -> Result<()> {
             let info = if bare { Vec::new() } else { summary() };
             Ok(logo::show(&info, !still)?)
         }
+    }
+}
+
+/// `trip ask`: through tripd, or straight to the model when it can't be reached.
+fn ask(question: &str) -> Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    match trip::daemon::ask(question, &mut |t| {
+        let _ = write!(out, "{t}");
+        let _ = out.flush();
+    }) {
+        Ok(stats) => {
+            writeln!(out)?;
+            if let Some(s) = stats {
+                eprintln!("{s}");
+            }
+            Ok(())
+        }
+        Err(e) if e.to_string() == "no daemon" => model::ask(question),
+        Err(e) => Err(e),
     }
 }
 

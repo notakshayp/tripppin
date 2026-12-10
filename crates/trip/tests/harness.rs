@@ -91,6 +91,8 @@ fn isolated(name: &str, body: impl FnOnce()) {
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_DATA_HOME", home.join("data"))
         .env("XDG_CACHE_HOME", home.join("cache"))
+        // Short: a socket path must fit in about 100 bytes.
+        .env("TRIPPPIN_AGENT_SOCK", std::env::temp_dir().join(format!("tripd-{}.sock", std::process::id())))
         .output()
         .unwrap();
     let _ = std::fs::remove_dir_all(&home);
@@ -324,5 +326,38 @@ fn a_busy_server_is_retried_but_a_daily_quota_is_not() {
         // The interrupted request is shown to the next one.
         s.ask("continue");
         assert!(s.notebook().contains("The previous request (again) was interrupted"));
+    });
+}
+
+#[test]
+fn a_task_in_tripd_outlives_its_window_and_can_be_reattached() {
+    isolated("a_task_in_tripd_outlives_its_window_and_can_be_reattached", || {
+        use std::os::unix::net::UnixStream;
+        let (url, seen) = server(vec![
+            Turn::Call("exec", json!({"command": "sleep 2; echo slept"})),
+            Turn::Call("reply", json!({"message": "slept well"})),
+        ]);
+        use_server(&url);
+        std::thread::spawn(|| trip::daemon::serve().unwrap());
+        let sock = trip::daemon::socket_path();
+        let mut window = loop {
+            if let Ok(s) = UnixStream::connect(&sock) {
+                break s;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        window.write_all(b"{\"op\":\"run\",\"session\":null,\"source\":\"gui\",\"text\":\"nap\"}\n").unwrap();
+        let mut first = String::new();
+        BufReader::new(window.try_clone().unwrap()).read_line(&mut first).unwrap();
+        let sid = serde_json::from_str::<Value>(&first).unwrap()["session"].as_str().unwrap().to_string();
+        // The window closes mid-task.
+        drop(window);
+        assert_eq!(trip::daemon::running(), std::slice::from_ref(&sid));
+        let done = trip::daemon::attach(&sid, &AtomicBool::new(false), &mut Quiet).unwrap();
+        assert_eq!(done.answer, "slept well");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(trip::daemon::running().is_empty());
+        let saved = trip::session::load(&sid).unwrap();
+        assert_eq!(saved.turns[0].answer, "slept well");
     });
 }
