@@ -58,10 +58,10 @@ inactive_border_color #333333
 active_tab_background #0b0b0b
 active_tab_foreground #e8e4dc
 inactive_tab_background #151515
-inactive_tab_foreground #8a8780
+inactive_tab_foreground #a8a49c
 tab_bar_background #0c0c0c
 color0 #151515
-color8 #55524d
+color8 #8f8c85
 color1 #ff5a1f
 color9 #ff7a45
 color2 #3ddc84
@@ -91,10 +91,10 @@ inactive_border_color #b3aea4
 active_tab_background #f4f2ed
 active_tab_foreground #121212
 inactive_tab_background #e6e3dc
-inactive_tab_foreground #6e6b65
+inactive_tab_foreground #4d4a45
 tab_bar_background #ebe8e1
 color0 #121212
-color8 #6e6b65
+color8 #4d4a45
 color1 #c8321a
 color9 #ff5a1f
 color2 #1f9d55
