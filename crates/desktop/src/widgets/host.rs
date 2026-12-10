@@ -400,6 +400,9 @@ fn load(l: &mut Live) {
         }
         Kind::Web => l.body = Body::Bad("web widgets run in the web host".into()),
     }
+    if let Body::Bad(e) = &l.body {
+        webwidget::log_error(&l.meta.id, "load", e);
+    }
 }
 
 /// Asks a script widget for a render (one at a time; changes while it runs ask once more).
@@ -508,6 +511,7 @@ fn background(h: &mut Host, ev: Ev) -> Task<Msg> {
                     }
                 }
                 Err(e) => {
+                    webwidget::log_error(&wid, &format!("source {name}"), &e);
                     l.errors.insert(name, Value::String(e));
                 }
             }
@@ -519,6 +523,9 @@ fn background(h: &mut Host, ev: Ev) -> Task<Msg> {
                 s.busy = false;
                 let again = std::mem::take(&mut s.dirty);
                 let out = res.and_then(|v| widgetspec::parse_out(&v, &l.sources, &l.state, &l.meta.permissions));
+                if let Err(e) = &out {
+                    webwidget::log_error(&wid, "render", e);
+                }
                 l.body = Body::Script { out: Some(out) };
                 if again {
                     render_script(l, &h.tx);
@@ -533,7 +540,10 @@ fn background(h: &mut Host, ev: Ev) -> Task<Msg> {
                     render_script(l, &h.tx);
                 }
                 Ok(_) => {}
-                Err(e) => l.body = Body::Script { out: Some(Err(e)) },
+                Err(e) => {
+                    webwidget::log_error(&wid, "update", &e);
+                    l.body = Body::Script { out: Some(Err(e)) };
+                }
             }
         }
     }

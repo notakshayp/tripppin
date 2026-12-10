@@ -298,6 +298,63 @@ fn find(name: &str) -> Option<WebWidget> {
     list().into_iter().find(|w| w.id == want || w.title.to_lowercase() == want || slug(&w.title) == want)
 }
 
+/// Errors the desktop hit running a widget (script, data sources, bad output), newest last. A
+/// dotfile, so writing it doesn't make the host reload the widget.
+const ERRORS: &str = ".errors.log";
+const MAX_ERRORS_BYTES: usize = 16 * 1024;
+
+/// Records an error the host hit with widget `id` (`what`: script, source name…). The same
+/// error twice in a row is written once.
+pub fn log_error(id: &str, what: &str, error: &str) {
+    if !valid_id(id) {
+        return;
+    }
+    let f = dir_of(id).join(ERRORS);
+    let mut text = std::fs::read_to_string(&f).unwrap_or_default();
+    let line = format!("{what}: {}", error.replace('\n', " "));
+    if text.lines().last().is_some_and(|l| l.split_once("] ").is_some_and(|(_, rest)| rest == line)) {
+        return;
+    }
+    let now = crate::timex::from_unix(crate::timex::unix_now() + crate::timex::system_offset());
+    text.push_str(&format!("[{:02}:{:02}:{:02}] {line}\n", now.hour, now.min, now.sec));
+    if text.len() > MAX_ERRORS_BYTES {
+        let cut = text.len() - MAX_ERRORS_BYTES / 2;
+        text = text[text[cut..].find('\n').map_or(cut, |i| cut + i + 1)..].to_string();
+    }
+    let _ = std::fs::write(f, text);
+}
+
+/// The newest `n` errors of a widget, by title or id.
+pub fn errors(name: &str, n: usize) -> Result<String, String> {
+    let w = find(name).ok_or_else(|| format!("no widget called \"{name}\"."))?;
+    let text = std::fs::read_to_string(dir_of(&w.id).join(ERRORS)).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return Ok(format!("No errors recorded for \"{}\".", w.title));
+    }
+    Ok(lines[lines.len().saturating_sub(n)..].join("\n"))
+}
+
+/// A widget's spec and script, as the agent wrote them (to change with widget_update).
+pub fn inspect(name: &str) -> Result<String, String> {
+    let w = find(name).ok_or_else(|| format!("no widget called \"{name}\". widget_list shows them."))?;
+    let mut out = serde_json::to_string_pretty(&w).map_err(|e| e.to_string())?;
+    if w.kind == Kind::Script {
+        let js = std::fs::read_to_string(dir_of(&w.id).join("main.js")).unwrap_or_default();
+        out.push_str(&format!("\n--- main.js ---\n{js}"));
+    }
+    Ok(out)
+}
+
+/// Makes the desktop load a widget again (its `widget.json` is rewritten) and starts its error
+/// log afresh.
+pub fn reload(name: &str) -> Result<String, String> {
+    let w = find(name).ok_or_else(|| format!("no widget called \"{name}\"."))?;
+    let _ = std::fs::remove_file(dir_of(&w.id).join(ERRORS));
+    save(&w)?;
+    Ok(w.title)
+}
+
 /// Takes a widget off the desktop. Its folder stays, marked hidden, so it can be added back.
 pub fn remove(name: &str) -> bool {
     set_hidden(name, true)
