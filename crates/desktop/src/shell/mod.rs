@@ -114,14 +114,22 @@ pub fn run_with(overview: bool, layouts: bool, apps: bool, focus: bool) -> anyho
     run()
 }
 
-/// Runs the shell as a child and restarts it after a crash (gives up after 5 crashes in 30 s).
+/// Runs the shell as a child and restarts it after a crash (pausing 10 s after 5 in 30 s). Its
+/// stderr goes to `$XDG_RUNTIME_DIR/tripppin-shell.log`, so a crash leaves its reason.
 /// Returns false when it cannot spawn, so the caller runs the shell itself.
 fn supervise() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut crashes: Vec<std::time::Instant> = Vec::new();
     loop {
-        let Ok(mut child) = std::process::Command::new(&exe).arg("shell").env("TRIPPPIN_SHELL_CHILD", "1").spawn()
-        else {
+        let log = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(|d| std::path::PathBuf::from(d).join("tripppin-shell.log"))
+            .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("shell").env("TRIPPPIN_SHELL_CHILD", "1").env("RUST_BACKTRACE", "1");
+        if let Some(f) = log {
+            cmd.stderr(f);
+        }
+        let Ok(mut child) = cmd.spawn() else {
             return false;
         };
         let ok = child.wait().is_ok_and(|s| s.success());
@@ -133,7 +141,9 @@ fn supervise() -> bool {
         crashes.push(now);
         trip::diag::log("shell", "SUPERVISOR", "restart", "shell crashed");
         if crashes.len() >= 5 {
-            return true;
+            // Crashing in a loop: pause rather than leave the person with no bar or dock.
+            crashes.clear();
+            std::thread::sleep(std::time::Duration::from_secs(10));
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
