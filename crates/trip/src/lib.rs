@@ -6,6 +6,7 @@ pub mod agent;
 pub mod apk;
 pub mod apps;
 pub mod automations;
+pub mod autoupdate;
 pub mod builtins;
 pub mod caps;
 pub mod daemon;

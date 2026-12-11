@@ -26,6 +26,8 @@ pub struct State {
     last: Arc<Mutex<String>>,
     channel: String,
     msg: String,
+    /// Install updates automatically (#110); on unless turned off.
+    auto: bool,
 }
 
 impl Default for State {
@@ -35,7 +37,14 @@ impl Default for State {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "nightly".into());
-        State { phase: Phase::Idle, available: None, last: Arc::default(), channel, msg: String::new() }
+        State {
+            phase: Phase::Idle,
+            available: None,
+            last: Arc::default(),
+            channel,
+            msg: String::new(),
+            auto: trip::autoupdate::enabled(),
+        }
     }
 }
 
@@ -47,6 +56,7 @@ pub enum Msg {
     Ran(Result<(), String>),
     Restart,
     Restarted(String),
+    Auto,
 }
 
 impl State {
@@ -153,6 +163,11 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             s.msg = t;
             Task::none()
         }
+        Msg::Auto => {
+            s.auto = !s.auto;
+            trip::autoupdate::set_enabled(s.auto);
+            Task::none()
+        }
         Msg::Check | Msg::Run => Task::none(),
     }
 }
@@ -204,6 +219,16 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         vec![
             ui::spec("Packages", check, p),
             ui::spec("Install", go, p),
+            ui::spec(
+                "Install updates automatically",
+                row![
+                    kit::toggle(s.auto, Msg::Auto, p),
+                    ui::muted("daily, on AC power and online · never restarts by itself", p)
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center),
+                p,
+            ),
             ui::spec("State", live, p),
             ui::spec("Channel", ui::value(&s.channel, p), p),
         ],

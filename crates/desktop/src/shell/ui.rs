@@ -162,6 +162,8 @@ struct Shell {
     st: status::Status,
     updates: usize,
     notified: usize,
+    /// An automatic update is running (#110).
+    auto_busy: bool,
     notes: Vec<Note>,
     tail: notify::Tail,
 
@@ -247,6 +249,7 @@ impl Shell {
             st: status::Status::default(),
             updates: 0,
             notified: 0,
+            auto_busy: false,
             notes,
             tail,
             surfaces,
@@ -444,6 +447,8 @@ enum Msg {
     HyprEvent,
     Status(status::Status),
     Updates(Option<usize>),
+    /// An automatic update finished: what changed, or why it failed. `None`: it wasn't due.
+    AutoUpdated(Option<Result<Vec<String>, String>>),
     Noop,
     WindowClosed(Id),
     OpenQuick,
@@ -839,6 +844,27 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             }
         }
         Msg::Status(st) => s.st = st,
+        Msg::AutoUpdated(r) => {
+            s.auto_busy = false;
+            let Some(r) = r else { return Task::none() };
+            let (body, tone) = match &r {
+                Ok(changed) => (trip::autoupdate::summary(changed), "spark"),
+                Err(e) => (format!("The automatic update didn't finish: {e}. It tries again later."), "signal"),
+            };
+            if r.as_ref().is_ok_and(|c| c.is_empty()) {
+                return Task::none();
+            }
+            notify::append(&Note {
+                t: s.unix,
+                src: "SYSTEM · UPDATES".into(),
+                body,
+                action: Some("OPEN UPDATES".into()),
+                cmd: Some("tripppin-desktop settings updates".into()),
+                tone: Some(tone.into()),
+            });
+            s.notified = 0;
+            return Task::perform(async { status::check_updates() }, Msg::Updates);
+        }
         Msg::Updates(n) => {
             if let Some(n) = n {
                 s.updates = n;
@@ -1115,6 +1141,16 @@ fn tick(s: &mut Shell) -> Task<Msg> {
     let minutes = s.ticks / MINUTE;
     if s.ticks.is_multiple_of(MINUTE) && (minutes == 1 || minutes.is_multiple_of(UPDATES_EVERY)) {
         tasks.push(Task::perform(async { status::check_updates() }, Msg::Updates));
+    }
+    // Automatic updates: looked at every half hour after the first ten minutes; they run at
+    // most once a day, on AC power and online, and never restart the computer.
+    if s.ticks.is_multiple_of(MINUTE) && minutes >= 10 && minutes.is_multiple_of(30) && !s.auto_busy {
+        s.auto_busy = true;
+        let now = s.unix;
+        tasks.push(
+            crate::settings::ui::work(move || trip::autoupdate::should_run(now).then(|| trip::autoupdate::run(now)))
+                .map(Msg::AutoUpdated),
+        );
     }
     Task::batch(tasks)
 }
