@@ -119,12 +119,12 @@ const CYCLE_SECS: f64 = 5.0;
 /// Which show runs in idle cycle `n` (never the same twice in a row), and how far through it is (0 to 1, or more while resting).
 fn show_at(idle: f64, seed: u32) -> (Show, f64) {
     let n = (idle / CYCLE_SECS) as u32;
-    let pick = |k: u32| (hash(seed, k, 99) as usize) % SHOWS.len();
-    let (mut now, prev) = (pick(n), if n > 0 { pick(n - 1) } else { usize::MAX });
-    if now == prev {
-        now = (now + 1) % SHOWS.len();
+    // Each show steps on from the last by 1 to 4 places, so it always changes.
+    let mut k = (hash(seed, 0, 99) as usize) % SHOWS.len();
+    for i in 1..=n {
+        k = (k + 1 + (hash(seed, i, 99) as usize) % (SHOWS.len() - 1)) % SHOWS.len();
     }
-    (SHOWS[now], (idle - n as f64 * CYCLE_SECS) / SHOW_SECS)
+    (SHOWS[k], (idle - n as f64 * CYCLE_SECS) / SHOW_SECS)
 }
 
 /// One frame at `t` seconds, as (glyph, colour) per cell. `asp` is a cell's height over its width.
