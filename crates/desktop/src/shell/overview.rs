@@ -8,6 +8,7 @@
 //! The state, drawing and Hyprland calls are plain code; only putting it on screen is Linux-only.
 
 use super::hypr;
+use super::wm::{self, Zone};
 use crate::kit::{self, El};
 use crate::spring::Spring;
 use crate::theme::Caps;
@@ -267,6 +268,8 @@ pub struct Drag {
     pub cursor: Point,
     pub active: bool,
     pub hover_ws: Option<i64>,
+    /// The big tile under the cursor and the drop zone it would use.
+    pub hover_win: Option<(String, Zone)>,
 }
 
 pub struct Overview {
@@ -296,6 +299,7 @@ pub enum Ev {
     },
     Move(Point),
     HoverWs(Option<i64>),
+    HoverWin(Option<(String, Zone)>),
     Drop,
     /// A card's label was clicked (twice renames).
     Label(i64),
@@ -350,6 +354,7 @@ impl Overview {
                     cursor: self.cursor,
                     active: false,
                     hover_ws: None,
+                    hover_win: None,
                 });
             }
             Ev::Move(pos) => {
@@ -366,12 +371,23 @@ impl Overview {
                     d.hover_ws = ws;
                 }
             }
+            Ev::HoverWin(h) => {
+                if let Some(d) = &mut self.drag {
+                    d.hover_win = h;
+                }
+            }
             Ev::Drop => {
                 let Some(d) = self.drag.take() else { return Act::None };
                 if !d.active {
                     let addr = d.addr;
                     std::thread::spawn(move || hypr::dispatch(&format!("focuswindow address:{addr}")));
                     return Act::Close;
+                }
+                if let Some((t, zone)) = d.hover_win.clone().filter(|(t, _)| *t != d.addr) {
+                    let ws = self.data.current;
+                    let cmds = wm::drop_cmds(&d.addr, &t, zone, ws);
+                    std::thread::spawn(move || wm::dispatch_all(&cmds));
+                    return Act::None;
                 }
                 if let Some(target) = d.hover_ws.filter(|&w| w != d.from_ws) {
                     if let Some(w) = self.data.wins.iter_mut().find(|w| w.address == d.addr) {
@@ -469,7 +485,7 @@ fn icon<'a, M: 'a>(path: Option<&PathBuf>, size: f32, a: f32) -> El<'a, M> {
     }
 }
 
-/// A window's picture, filling its tile from the top left.
+/// A window's picture, scaled to fit its tile with its own proportions (letterboxed).
 fn live<'a, M: 'a>(path: &PathBuf, a: f32) -> El<'a, M> {
     image(image::Handle::from_path(path))
         .width(Length::Fill)
@@ -687,7 +703,41 @@ fn big_view<'a>(o: &'a Overview, p: &'static Palette, size: Size) -> El<'a, Ev> 
                 .padding(10)
                 .into(),
         };
-        let win =
+        let zone = o.drag.as_ref().filter(|dr| dr.active && dr.addr != c.address).and_then(|dr| dr.hover_win.as_ref());
+        let zone = zone.filter(|(a, _)| *a == c.address).map(|(_, z)| *z);
+        let (tw, th) = ((ww - 8.0).max(20.0), (hh - 8.0).max(20.0));
+        let body: El<'_, Ev> = match zone {
+            Some(z) => {
+                let (bh, bw) = (th - 26.0, tw);
+                let (zx, zy, zw, zh) = match z {
+                    Zone::Swap => (0.0, 0.0, bw, bh),
+                    Zone::Left => (0.0, 0.0, bw / 2.0, bh),
+                    Zone::Right => (bw / 2.0, 0.0, bw / 2.0, bh),
+                    Zone::Up => (0.0, 0.0, bw, bh / 2.0),
+                    Zone::Down => (0.0, bh / 2.0, bw, bh / 2.0),
+                };
+                let sig = p.signal;
+                let half = container(
+                    container(text(z.word()).font(label_bold()).size(10.5).color(p.on_signal))
+                        .padding(Padding::from([4.0, 8.0]))
+                        .style(move |_| fill(sig)),
+                )
+                .width(zw)
+                .height(zh)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color { a: 0.35, ..sig })),
+                    border: outline(sig),
+                    ..Default::default()
+                });
+                stack![body, container(half).padding(Padding { left: zx, top: zy, right: 0.0, bottom: 0.0 })].into()
+            }
+            None => body,
+        };
+        let aim = o.drag.as_ref().is_some_and(|dr| dr.active && dr.addr != c.address);
+        let addr = c.address.clone();
+        let mut win =
             mouse_area(container(column![strip, body]).width((ww - 8.0).max(20.0)).height((hh - 8.0).max(20.0)).style(
                 move |_| container::Style {
                     background: Some(Background::Color(fade(p.panel, tile_a))),
@@ -697,6 +747,16 @@ fn big_view<'a>(o: &'a Overview, p: &'static Palette, size: Size) -> El<'a, Ev> 
             ))
             .interaction(if lifted { mouse::Interaction::Grabbing } else { mouse::Interaction::Grab })
             .on_press(Ev::PressWin { addr: c.address.clone(), label: short, from_ws: c.workspace });
+        if aim {
+            win = win
+                .on_move(move |pt| {
+                    Ev::HoverWin(Some((
+                        addr.clone(),
+                        Zone::at(pt.x / tw, (pt.y - 26.0).max(0.0) / (th - 26.0).max(1.0)),
+                    )))
+                })
+                .on_exit(Ev::HoverWin(None));
+        }
         layers = layers.push(container(win).padding(Padding {
             left: 8.0 + x + 4.0,
             top: 8.0 + y + 4.0,
