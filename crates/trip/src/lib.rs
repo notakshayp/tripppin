@@ -22,6 +22,7 @@ pub mod permissions;
 pub mod providers;
 pub mod quiet;
 pub mod session;
+pub mod settingsreg;
 pub mod skills;
 pub mod steps;
 pub mod store;

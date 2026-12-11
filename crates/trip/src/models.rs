@@ -359,8 +359,7 @@ pub fn import(src: &Path, cancel: &AtomicBool, on_progress: &mut dyn FnMut(Progr
     fs::create_dir_all(&dir).map_err(|e| not_allowed(e, &dir))?;
     let dest = dir.join(&file);
     if !dest.exists() || fs::metadata(&dest).map_or(0, |m| m.len()) != size {
-        if let Some(free) = free_space()
-        {
+        if let Some(free) = free_space() {
             check_space(free, size)?;
         }
         let part = dir.join(format!("{file}.part"));

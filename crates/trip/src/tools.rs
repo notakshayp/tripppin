@@ -229,9 +229,9 @@ are). Its place on the desktop is kept.",
         ),
         t(
             "setting",
-            "Change a setting: volume (0-100), brightness (0-100), mute (on/off), wifi (value = network name).",
+            "Change a setting; bad values are refused with the allowed range. Names: volume, brightness, mute, wifi, bluetooth, appearance.mode, desktop.gaps, input.speed... (an unknown name lists them all)",
             &[
-                ("name", "string", "volume, brightness, mute or wifi."),
+                ("name", "string", "Setting name, like volume or appearance.mode."),
                 ("value", "string", "The new value."),
                 ("password", "string", "Wi-Fi password, if the network has one."),
             ],
@@ -383,13 +383,13 @@ pub fn check(name: &str, args: &Map<String, Value>) -> Result<Value, String> {
         "calendar_add" => json!({"title": text("title")?, "when": text("when")?, "minutes": opt_num("minutes", 60)?}),
         "setting" => {
             let n = text("name")?.to_lowercase();
-            if !["volume", "brightness", "mute", "wifi"].contains(&n.as_str()) {
-                return Err("\"name\" must be volume, brightness, mute or wifi.".into());
-            }
             let v = text("value")?;
-            if matches!(n.as_str(), "volume" | "brightness") && v.trim_end_matches('%').parse::<u8>().is_err() {
-                return Err(format!("\"value\" for {n} must be a number from 0 to 100."));
-            }
+            let (st, parsed) = crate::settingsreg::validate(&n, &v)?;
+            let norm = match &parsed {
+                Value::String(t) => t.clone(),
+                o => o.to_string(),
+            };
+            let v = if matches!(st.kind, crate::settingsreg::Kind::Text) { v } else { norm };
             json!({"name": n, "value": v, "password": args.get("password").and_then(Value::as_str).unwrap_or("")})
         }
         "model_switch" => json!({"name": text("name")?}),
@@ -748,22 +748,39 @@ in arrange mode (Settings, Widgets). Check widget_logs in a few seconds for erro
 }
 
 fn setting(a: &Value) -> String {
+    use crate::quiet::Limited as _;
+    use crate::settingsreg as reg;
     let v = s(a, "value");
-    let pct = || v.trim_end_matches('%').parse::<u8>().unwrap_or(50).min(100);
-    let ok = |done: bool, what: String| if done { what } else { format!("Error: couldn't change {}.", s(a, "name")) };
-    match s(a, "name") {
-        "volume" => ok(sysx::set_volume(pct()), format!("Volume is now {}%.", pct())),
-        "brightness" => ok(sysx::set_brightness(pct()), format!("Brightness is now {}%.", pct())),
-        "mute" => {
-            let on = matches!(v, "on" | "true" | "1" | "yes");
-            ok(sysx::set_mute(on), format!("Sound is {}.", if on { "muted" } else { "on" }))
-        }
+    let name = s(a, "name");
+    let (st, parsed) = match reg::validate(name, v) {
+        Ok(x) => x,
+        Err(e) => return format!("Error: {e}"),
+    };
+    let ok = |done: bool, what: String| if done { what } else { format!("Error: couldn't change {name}.") };
+    let n = parsed.as_u64().unwrap_or(0) as u8;
+    let on = parsed.as_bool().unwrap_or(false);
+    let applied = match st.key {
+        "volume" => ok(sysx::set_volume(n), format!("Volume is now {n}%.")),
+        "brightness" => ok(sysx::set_brightness(n), format!("Brightness is now {n}%.")),
+        "mute" => ok(sysx::set_mute(on), format!("Sound is {}.", if on { "muted" } else { "on" })),
         "wifi" => match sysx::wifi_connect(v, Some(s(a, "password"))) {
             Ok(()) => format!("Connected to {v}."),
-            Err(e) => format!("Error: couldn't connect to {v}: {e}"),
+            Err(e) => return format!("Error: couldn't connect to {v}: {e}"),
         },
-        _ => "Error: unknown setting.".into(),
+        "bluetooth" => {
+            let done =
+                crate::quiet::command("bluetoothctl").args(["power", if on { "on" } else { "off" }]).out().is_ok();
+            ok(done, format!("Bluetooth is {}.", if on { "on" } else { "off" }))
+        }
+        _ => match reg::save(st, &parsed) {
+            Ok(()) => format!("{} is now {v}.", st.key),
+            Err(e) => return format!("Error: {e}"),
+        },
+    };
+    if !applied.starts_with("Error") && matches!(st.store, reg::Store::Live(Some(_))) {
+        let _ = reg::save(st, &parsed);
     }
+    applied
 }
 
 fn model_switch(name: &str) -> String {
