@@ -103,6 +103,8 @@ struct Item {
     md: Vec<markdown::Item>,
     /// The lengths `sel` was built from, to know when it is stale.
     stamp: (usize, usize),
+    /// A reply shown as its plain text, to drag across and copy, instead of formatted.
+    raw: bool,
 }
 
 impl Kind {
@@ -124,18 +126,18 @@ impl Item {
         let mut born = Spring::new(0.0);
         born.to(1.0);
         let md = parse_md(&kind);
-        Item { kind, born, sel: Default::default(), md, stamp: (usize::MAX, 0) }
+        Item { kind, born, sel: Default::default(), md, stamp: (usize::MAX, 0), raw: false }
     }
     /// One that was already there (a reopened chat): no entrance.
     fn old(kind: Kind) -> Self {
         let md = parse_md(&kind);
-        Item { kind, born: Spring::new(1.0), sel: Default::default(), md, stamp: (usize::MAX, 0) }
+        Item { kind, born: Spring::new(1.0), sel: Default::default(), md, stamp: (usize::MAX, 0), raw: false }
     }
 
     /// The texts the selectable widgets show.
     fn texts(&self) -> (String, String) {
         match &self.kind {
-            Kind::You(s) | Kind::Text(s) => (s.clone(), String::new()),
+            Kind::You(s) | Kind::Text(s) | Kind::Note(s) | Kind::Error(s) => (s.clone(), String::new()),
             Kind::Thinking(th) if th.open => (th.text.trim().to_string(), String::new()),
             Kind::Tool(t) if t.expanded => {
                 let full = if t.full.trim() == t.detail.trim() { String::new() } else { t.full.clone() };
@@ -693,6 +695,8 @@ pub enum Msg {
     /// A selection or caret move in a read-only text (item, slot).
     Sel(usize, usize, text_editor::Action),
     CopyItem(usize),
+    /// Shows a reply as plain text to select, or formatted again.
+    Raw(usize),
     CopyCode(String),
     OpenUrl(String),
     /// Opens or closes the list of past chats.
@@ -1488,6 +1492,11 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
             }
         }
         Msg::CopyCode(code) => return iced::clipboard::write(code),
+        Msg::Raw(i) => {
+            if let Some(it) = a.tabs[a.active].items.get_mut(i) {
+                it.raw = !it.raw;
+            }
+        }
         Msg::OpenUrl(url) => open_url(&url),
     }
     Task::none()
@@ -2205,7 +2214,7 @@ fn thinking_row<'a>(item: &'a Item, i: usize, th: &'a Thought, live: bool, p: &'
             ..Default::default()
         })
         .on_press(Msg::Toggle(i));
-    container(row![kit::vrule(fade(p.line_strong, v)), face]).max_width(860).into()
+    container(row![kit::vrule(fade(p.line_strong, v)), face, copy_key(i, p)].spacing(4)).max_width(860).into()
 }
 
 /// The glyph for a step, by what kind of tool it is.
@@ -2273,8 +2282,10 @@ fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Pal
                 col = col.push(who(if after_you { "TRIP" } else { "" }, p.spark, message(item, i, p), shift, v));
                 after_you = false;
             }
-            Kind::Note(s) => {
-                col = col.push(who("", p.spark, kit::mono(s, crate::theme::T_LABEL, fade(p.muted, v)), shift, v));
+            Kind::Note(_) => {
+                let words = selectable(item, i, 0, label_font(), crate::theme::T_LABEL, fade(p.muted, v), p);
+                let body = row![container(words).max_width(760), copy_key(i, p)].spacing(8);
+                col = col.push(who("", p.spark, body.into(), shift, v));
             }
             Kind::Thinking(th) => {
                 let live = t.running && i + 1 == t.items.len();
@@ -2284,7 +2295,16 @@ fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Pal
             }
             Kind::Error(s) => {
                 let is_latest = i + 1 == t.items.len() && !t.running;
-                let msg = container(kit::mono(s, crate::theme::T_LABEL, fade(p.signal, v))).width(Length::Fill);
+                let _ = s;
+                let msg = container(
+                    row![
+                        container(selectable(item, i, 0, label_font(), crate::theme::T_LABEL, fade(p.signal, v), p))
+                            .width(Length::Fill),
+                        copy_key(i, p)
+                    ]
+                    .spacing(8),
+                )
+                .width(Length::Fill);
                 let body: El<'a, Msg> = if is_latest {
                     container(
                         row![msg, kit::key("Retry", Key::Signal, Some(Msg::Retry), p)]
@@ -2403,6 +2423,93 @@ fn md_settings(color: Color, p: &'static Palette) -> markdown::Settings {
     }
 }
 
+/// The red for a diff's removed lines: the palette has one loud colour, and a diff needs two.
+fn code_red(p: &Palette) -> Color {
+    let dark = p.panel.r + p.panel.g + p.panel.b < 1.5;
+    if dark { Color::from_rgb8(0xF0, 0x5A, 0x5A) } else { Color::from_rgb8(0xC2, 0x2E, 0x2E) }
+}
+
+/// A code tone in the palette: keywords in signal, strings green, comments dim, the rest quiet.
+fn tone_color(tone: crate::highlight::Tone, text: Color, red: Color, p: &Palette) -> Color {
+    use crate::highlight::Tone;
+    match tone {
+        Tone::Plain | Tone::Function => text,
+        Tone::Comment => p.dim,
+        Tone::String | Tone::Added => p.spark,
+        Tone::Keyword => p.signal,
+        Tone::Number => mix(text, p.signal, 0.55),
+        Tone::Type | Tone::Meta => p.muted,
+        Tone::Removed => red,
+    }
+}
+
+/// A diff laid out the way code review sites show one: old and new line numbers, a +/- gutter,
+/// each changed line tinted the full width of the block (green added, red removed) under its
+/// syntax colours, and hunk headers in a muted band. Long lines are cut at the edge rather than
+/// scrolled, so the tints reach across.
+fn diff_body<'a>(
+    diff: &[crate::highlight::DiffLine],
+    settings: markdown::Settings,
+    color: Color,
+    red: Color,
+    p: &'static Palette,
+) -> El<'a, Msg> {
+    use crate::highlight::Change;
+    let dark = p.panel.r + p.panel.g + p.panel.b < 1.5;
+    let (tint, strong) = if dark { (0.16, 0.30) } else { (0.10, 0.22) };
+    let num = move |n: Option<u32>, c: Color| -> El<'a, Msg> {
+        container(
+            text(n.map(|n| n.to_string()).unwrap_or_default())
+                .font(settings.style.code_block_font)
+                .size(settings.code_size)
+                .line_height(1.45)
+                .color(c)
+                .align_x(Alignment::End)
+                .width(Length::Fill),
+        )
+        .width(40)
+        .padding(Padding::from([0, 6]))
+        .into()
+    };
+    let mut col = column![];
+    for l in diff {
+        let (bg, gutter_bg, sign, ink) = match l.change {
+            Change::Added => (Some(mix(p.inset, p.spark, tint)), Some(mix(p.inset, p.spark, strong)), "+", p.spark),
+            Change::Removed => (Some(mix(p.inset, red, tint)), Some(mix(p.inset, red, strong)), "−", red),
+            Change::Hunk => (Some(p.raised), Some(p.raised), "", p.muted),
+            Change::File => (None, None, "", p.muted),
+            Change::Context => (None, None, "", p.dim),
+        };
+        let spans: Vec<iced::widget::text::Span<'a, markdown::Uri>> = match l.change {
+            Change::Hunk | Change::File => {
+                l.runs.iter().map(|(_, s)| iced::widget::span(s.clone()).color(p.muted)).collect()
+            }
+            _ if l.runs.is_empty() => vec![iced::widget::span(" ")],
+            _ => l
+                .runs
+                .iter()
+                .map(|(tone, s)| iced::widget::span(s.clone()).color(tone_color(*tone, color, red, p)))
+                .collect(),
+        };
+        let code = iced::widget::rich_text(spans)
+            .size(settings.code_size)
+            .font(settings.style.code_block_font)
+            .line_height(1.45)
+            .wrapping(text::Wrapping::None)
+            .color(color);
+        let sign =
+            text(sign).font(settings.style.code_block_font).size(settings.code_size).line_height(1.45).color(ink);
+        let gutter = container(row![num(l.old, p.dim), num(l.new, p.dim), container(sign).width(18).center_x(18)])
+            .style(move |_| container::Style { background: gutter_bg.map(Background::Color), ..Default::default() });
+        col = col.push(
+            container(row![gutter, container(code).padding(Padding::from([0, 8])).width(Length::Fill).clip(true)])
+                .width(Length::Fill)
+                .style(move |_| container::Style { background: bg.map(Background::Color), ..Default::default() }),
+        );
+    }
+    container(col).width(Length::Fill).padding(Padding::from([6, 0])).into()
+}
+
 struct MdViewer {
     color: Color,
     p: &'static Palette,
@@ -2459,15 +2566,29 @@ impl<'a> markdown::Viewer<'a, Msg, iced::Theme, iced::Renderer> for MdViewer {
             row![kit::mono(lang, 10.5, p.muted), Space::new().width(Length::Fill), copy].align_y(Alignment::Center),
         )
         .padding(Padding::from([6, 10]));
-        let mut body = column![].spacing(3);
-        for line in lines {
-            body = body.push(
-                iced::widget::rich_text(line.spans(settings.style))
-                    .on_link_click(Self::on_link_click)
-                    .size(settings.code_size)
-                    .font(settings.style.code_block_font)
-                    .color(color),
-            );
+        let _ = lines;
+        let red = code_red(p);
+        if let Some(diff) = crate::highlight::diff_lines(language, code) {
+            let body = diff_body(&diff, settings, color, red, p);
+            return kit::panel(column![head, kit::rule(p.line), body], p.inset, p.line_strong)
+                .width(Length::Fill)
+                .into();
+        }
+        let mut body = column![].spacing(0);
+        for runs in crate::highlight::highlight(language, code).iter() {
+            let spans: Vec<iced::widget::text::Span<'a, markdown::Uri>> = if runs.is_empty() {
+                vec![iced::widget::span(" ")]
+            } else {
+                runs.iter()
+                    .map(|(tone, s)| iced::widget::span(s.clone()).color(tone_color(*tone, color, red, p)))
+                    .collect()
+            };
+            let line = iced::widget::rich_text(spans)
+                .size(settings.code_size)
+                .font(settings.style.code_block_font)
+                .line_height(1.45)
+                .color(color);
+            body = body.push(container(line).padding(Padding::from([0, 4])));
         }
         let body = container(
             scrollable(container(body).padding(Padding::from([10, 12])))
@@ -2512,13 +2633,28 @@ fn open_url(url: &str) {
 
 fn message<'a>(item: &'a Item, i: usize, p: &'static Palette) -> El<'a, Msg> {
     let color = fade(p.text, item.born.value);
-    let content: El<'a, Msg> = if matches!(item.kind, Kind::Text(_)) {
+    let reply = matches!(item.kind, Kind::Text(_));
+    let content: El<'a, Msg> = if reply && !item.raw {
         let viewer = MdViewer { color, p };
         container(markdown::view_with(&item.md, md_settings(color, p), &viewer)).width(Length::Fill).into()
     } else {
         selectable(item, i, 0, ui(), 16.0, color, p)
     };
-    row![container(content).max_width(760), copy_key(i, p)].spacing(8).align_y(Alignment::Start).into()
+    let mut keys = column![copy_key(i, p)].spacing(2);
+    if reply {
+        // Formatted text can't be dragged across: this shows the reply's own text to select.
+        let b = button(container(kit::mono(if item.raw { "MD" } else { "TXT" }, 9.5, p.muted)).center(Length::Fill))
+            .width(28)
+            .height(22)
+            .padding(0)
+            .style(move |_, s| button::Style {
+                background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
+                ..Default::default()
+            })
+            .on_press(Msg::Raw(i));
+        keys = keys.push(kit::tip(b, if item.raw { "Show formatted" } else { "Show as text to select" }, p));
+    }
+    row![container(content).max_width(760), keys].spacing(8).align_y(Alignment::Start).into()
 }
 
 fn who<'a>(name: &'static str, c: Color, body: El<'a, Msg>, shift: f32, v: f32) -> El<'a, Msg> {
