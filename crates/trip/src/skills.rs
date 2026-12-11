@@ -46,8 +46,19 @@ need several searches.",
             "widget_remove",
             "widget_list",
         ],
-        "Use only these tools for widgets: never write their files or restart their host. After creating or \
-changing one, check widget_logs; fix what it reports with widget_update.",
+        "Use only these tools for widgets: never write their files or restart their host. widget_create and \
+widget_update check their own result and print it: errors, what each source returned, and a preview image path. \
+Fix every error with widget_update and read the check again. Run `trip check <name>` in exec to see it any time \
+(exit 0 fine, 1 errors). widget_logs shows errors from the running desktop.\n\
+Write a declarative widget (JSON, no code) unless you need logic. Example, a clock and disk bar: sources \
+[{\"name\":\"t\",\"builtin\":\"time\"},{\"name\":\"d\",\"cmd\":\"df / | awk 'NR==2{print $5}'\",\"every_secs\":60}], ui \
+{\"type\":\"col\",\"children\":[{\"type\":\"label\",\"text\":\"$t.hhmm\",\"size\":\"huge\"},{\"type\":\"bar\",\"value\":\"$d\"}]}. \
+A source runs one command or one https fetch (host in permissions.net) and returns text or JSON; use \"path\" \
+to pick a JSON field and \"format\": \"json\" or \"lines\". A script widget is plain JavaScript in a sandbox: \
+render(state, data) returns a ui node. There is NO DOM, DOMParser, document, window, fetch, timers or modules, so \
+turn RSS/XML/HTML into data with a command (for example sed or grep in a cmd source, printing one item per line \
+with format \"lines\") or a JSON endpoint, then lay the lines out with a list node. Test every command with exec \
+first.",
     ),
     (
         "system",

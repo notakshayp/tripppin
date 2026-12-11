@@ -35,7 +35,10 @@ const KEYWORDS: [&str; 14] = [
 
 pub fn matches(page: usize, q: &str) -> bool {
     let q = q.trim().to_lowercase();
-    q.is_empty() || PAGES[page].to_lowercase().contains(&q) || KEYWORDS[page].contains(&q)
+    q.is_empty()
+        || PAGES[page].to_lowercase().contains(&q)
+        || KEYWORDS[page].contains(&q)
+        || trip::settingsreg::search(&q).iter().any(|s| s.page == PAGES[page])
 }
 
 pub fn first_match(q: &str) -> Option<usize> {
@@ -47,17 +50,25 @@ fn best_page(request: &str) -> Option<usize> {
     let words: Vec<String> = request.to_lowercase().split_whitespace().map(str::to_string).collect();
     (0..PAGES.len())
         .map(|i| (i, words.iter().filter(|w| w.len() > 2 && KEYWORDS[i].split(' ').any(|k| k == w.as_str())).count()))
+        .map(|(i, n)| {
+            let hits = trip::settingsreg::search(request).iter().filter(|s| s.page == PAGES[i]).count();
+            (i, n + hits)
+        })
         .filter(|x| x.1 > 0)
         .max_by_key(|x| x.1)
         .map(|x| x.0)
 }
 
-const BRIEF: &str = "You are changing this computer's settings for the person, from the Settings app. Only change \
-settings: do not install, delete or browse. Use the setting tool for volume, brightness, mute and wifi. The look is \
-the JSON file ~/.config/tripppin/appearance.json (mode \"dark\" or \"light\", auto true/false, signal 0-4, motion 0 \
-fluid/1 quick/2 off, grid true/false): read it, change only what was asked and write it back. If a request needs \
-something these cannot do, say so in one sentence. Call plan first with the steps, then do them, then reply in one sentence. \
-Request: ";
+const BRIEF_HEAD: &str = "You are changing this computer's settings for the person, from the Settings app. Only change \
+settings: do not install, delete or browse. Use the setting tool, which checks each value against its allowed range, \
+for any of these settings:\n";
+
+const BRIEF_TAIL: &str = "\nIf a request needs something these cannot do, say so in one sentence. Call plan first with the \
+steps, then do them, then reply in one sentence. Request: ";
+
+fn brief() -> String {
+    format!("{BRIEF_HEAD}{}{BRIEF_TAIL}", trip::settingsreg::brief())
+}
 
 pub struct Run {
     pub request: String,
@@ -168,7 +179,7 @@ pub fn start(request: String) -> (Run, Task<Msg>) {
     let done = tx.clone();
     std::thread::spawn(move || {
         let mut session = Session::new("settings");
-        session.ask(&format!("{BRIEF}{request}"));
+        session.ask(&format!("{}{request}", brief()));
         let mut ui = Agent { tx, answers, cancel: cancel.clone() };
         let _ask = AskAll::new();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent::run(&mut session, &cancel, &mut ui)))

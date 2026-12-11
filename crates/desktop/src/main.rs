@@ -78,6 +78,12 @@ enum What {
         #[arg(long)]
         arrange: bool,
     },
+    /// Draw one widget with given data to a PNG (used by `trip check`; needs --shot).
+    #[command(hide = true)]
+    WidgetPreview {
+        /// JSON with the widget, its data and its script's render output.
+        file: std::path::PathBuf,
+    },
     /// Lock the screen (Wayland session lock; asks for the account password).
     Lock,
     /// The installer (the live ISO opens it on start).
@@ -111,6 +117,7 @@ fn main() -> anyhow::Result<()> {
         }
         What::Shell { overview, layouts, apps, focus, .. } => shell::run_with(overview, layouts, apps, focus),
         What::Widgets { arrange } => widgets::run(arrange),
+        What::WidgetPreview { file } => widgets::preview(&file),
         What::Lock => lock::run(),
         What::Installer => installer::run(),
         What::Setup { force } => setup::run(force),
