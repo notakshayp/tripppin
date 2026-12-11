@@ -12,10 +12,12 @@ use iced::{Alignment, Background, Border, Length, Padding};
 pub enum Msg {
     /// The + key: the shell opens Ask in widget mode.
     Add,
+    /// The wheel turned over the empty desktop: scroll the widgets by this many pixels.
+    Scroll(i32),
 }
 
 pub fn view<'a>(p: &'static Palette) -> El<'a, Msg> {
-    add_key(p)
+    iced::widget::mouse_area(add_key(p)).on_scroll(|d| Msg::Scroll(-crate::widgets::scroll_px(d))).into()
 }
 
 /// The + key at the top right of the widget area: asks for a new widget.

@@ -177,7 +177,11 @@ fn view(a: &App) -> El<'_, Msg> {
         nav = nav.push(
             container(
                 row![
-                    text(format!("{:02}", i + 1)).font(theme::label_font()).size(theme::T_LABEL).color(p.dim).width(30),
+                    text(crate::theme::shown(format!("{:02}", i + 1)))
+                        .font(theme::label_font())
+                        .size(theme::T_LABEL)
+                        .color(p.dim)
+                        .width(30),
                     text(name.caps()).font(theme::label_font()).size(theme::T_LABEL).color(if on {
                         p.text
                     } else {

@@ -160,7 +160,7 @@ fn art<'a>(class: &str, name: &str, icons: &HashMap<String, Option<PathBuf>>, p:
         Some(path) => image(image::Handle::from_path(path)).width(size).height(size).into(),
         None => match super::dock::own_glyph(class) {
             // One of ours: just its glyph, no box.
-            Some(g) => container(text(g).font(label_bold()).size(22).color(p.text))
+            Some(g) => container(text(crate::theme::shown(g)).font(label_bold()).size(22).color(p.text))
                 .width(size)
                 .height(size)
                 .center(Length::Shrink)
@@ -169,7 +169,7 @@ fn art<'a>(class: &str, name: &str, icons: &HashMap<String, Option<PathBuf>>, p:
             None => {
                 let initial =
                     short_name(if name.is_empty() { class } else { name }).chars().next().unwrap_or('?').to_string();
-                container(text(initial).font(label_bold()).size(15).color(p.muted))
+                container(text(crate::theme::shown(initial)).font(label_bold()).size(15).color(p.muted))
                     .width(size)
                     .height(size)
                     .center(Length::Shrink)

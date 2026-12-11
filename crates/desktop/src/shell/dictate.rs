@@ -191,8 +191,9 @@ pub fn view<'a, M: 'a>(d: &Dictation, p: &'static Palette) -> El<'a, M> {
         Some(Face::Transcribing) => (p.signal, Some(None)),
         Some(Face::Listening) => (p.signal, Some(Some(d.lit()))),
     };
-    let mut r =
-        row![text(d.label()).font(label_bold()).size(11.5).color(fade(tone, a))].spacing(16).align_y(Alignment::Center);
+    let mut r = row![text(crate::theme::shown(d.label())).font(label_bold()).size(11.5).color(fade(tone, a))]
+        .spacing(16)
+        .align_y(Alignment::Center);
     if let Some(lit) = cells {
         let at = d.moving_cell();
         let mut meter = row![].spacing(3).align_y(Alignment::Center);

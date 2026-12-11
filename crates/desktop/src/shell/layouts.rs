@@ -208,9 +208,12 @@ pub fn view(k: &Keypad) -> El<'_, Ev> {
             let i = r * 4 + c;
             let hot = k.hover == Some(i);
             let key = button(
-                column![text(KEYS[i]).font(label_font()).size(9).color(p.dim), picture(LAYOUTS[i], hot, p, &k.thumbs)]
-                    .spacing(8)
-                    .padding(Padding { top: 6.0, right: 12.0, bottom: 12.0, left: 8.0 }),
+                column![
+                    text(crate::theme::shown(KEYS[i])).font(label_font()).size(9).color(p.dim),
+                    picture(LAYOUTS[i], hot, p, &k.thumbs)
+                ]
+                .spacing(8)
+                .padding(Padding { top: 6.0, right: 12.0, bottom: 12.0, left: 8.0 }),
             )
             .width(Length::Fill)
             .height(92)
@@ -230,9 +233,9 @@ pub fn view(k: &Keypad) -> El<'_, Ev> {
         column![
             container(
                 row![
-                    text("LAYOUT").font(label_font()).size(11).color(p.text),
+                    text(crate::theme::shown("LAYOUT")).font(label_font()).size(11).color(p.text),
                     Space::new().width(Length::Fill),
-                    text("1…9 0 - = · ESC").font(label_font()).size(11).color(p.dim)
+                    text(crate::theme::shown("1…9 0 - = · ESC")).font(label_font()).size(11).color(p.dim)
                 ]
                 .align_y(Alignment::Center)
             )
@@ -240,7 +243,10 @@ pub fn view(k: &Keypad) -> El<'_, Ev> {
             kit::rule(p.line_strong),
             grid,
             container(
-                text("APPLIES TO THIS DESKTOP · SUPER + DRAG TO SWAP").font(label_font()).size(10.5).color(p.muted)
+                text(crate::theme::shown("APPLIES TO THIS DESKTOP · SUPER + DRAG TO SWAP"))
+                    .font(label_font())
+                    .size(10.5)
+                    .color(p.muted)
             )
             .padding(Padding::from([10, 12])),
         ],

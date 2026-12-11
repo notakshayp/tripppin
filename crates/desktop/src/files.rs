@@ -1607,9 +1607,11 @@ fn context_menu(s: &Files, p: &'static Palette) -> El<'static, Msg> {
     let in_trash = s.in_trash();
     let item = |label: &'static str, m: Msg| {
         flat(
-            container(text(label).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.text))
-                .padding(Padding::from([9, 16]))
-                .width(Length::Fill),
+            container(
+                text(crate::theme::shown(label)).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.text),
+            )
+            .padding(Padding::from([9, 16]))
+            .width(Length::Fill),
             None,
             p.raised,
             Some(m),
@@ -1655,8 +1657,11 @@ fn tabs<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     for (i, t) in s.tabs.iter().enumerate() {
         let on = i == s.active;
         let label = row![
-            text(format!("{:02}", i + 1)).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.dim),
-            text(ellipsize(&t.name(), if s.win_w < 760.0 { 10 } else { 18 }))
+            text(crate::theme::shown(format!("{:02}", i + 1)))
+                .font(theme::label_font())
+                .size(crate::theme::T_LABEL)
+                .color(p.dim),
+            text(crate::theme::shown(ellipsize(&t.name(), if s.win_w < 760.0 { 10 } else { 18 })))
                 .font(theme::label_font())
                 .size(crate::theme::T_LABEL)
                 .color(if on { p.text } else { p.muted }),
@@ -1704,9 +1709,13 @@ fn tabs<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
 
 fn seg_key(p: &'static Palette, narrow: bool, label: &'static str, on: bool, i: usize) -> El<'static, Msg> {
     flat(
-        container(text(label).font(theme::label_font()).size(12).color(if on { p.text } else { p.muted }))
-            .padding(Padding::from([0, if narrow { 4 } else { 14 }]))
-            .center_y(44),
+        container(text(crate::theme::shown(label)).font(theme::label_font()).size(12).color(if on {
+            p.text
+        } else {
+            p.muted
+        }))
+        .padding(Padding::from([0, if narrow { 4 } else { 14 }]))
+        .center_y(44),
         on.then_some(p.raised),
         p.raised,
         Some(Msg::View(i)),
@@ -1739,11 +1748,13 @@ fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     for (i, (name, to)) in crumbs.into_iter().enumerate() {
         let last = i + 1 == n;
         path = path.push(flat(
-            container(text(ellipsize(&name, 18)).font(theme::label_font()).size(12).color(if last {
-                p.text
-            } else {
-                p.muted
-            }))
+            container(
+                text(crate::theme::shown(ellipsize(&name, 18))).font(theme::label_font()).size(12).color(if last {
+                    p.text
+                } else {
+                    p.muted
+                }),
+            )
             .padding(Padding::from([0, 4]))
             .center_y(44),
             None,
@@ -1755,7 +1766,10 @@ fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     path = path.push(
         flat(
             container(
-                text(if narrow { "" } else { "CLICK TO TYPE A PATH" }).font(theme::label_font()).size(11).color(p.dim),
+                text(crate::theme::shown(if narrow { "" } else { "CLICK TO TYPE A PATH" }))
+                    .font(theme::label_font())
+                    .size(11)
+                    .color(p.dim),
             )
             .padding(Padding::from([0, 12]))
             .width(Length::Fill)
@@ -1849,7 +1863,7 @@ fn sidebar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
                 p.dim
             }),
             Space::new().width(Length::Fill),
-            text(count).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.dim),
+            text(crate::theme::shown(count)).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.dim),
         ];
         let marker = container(Space::new().width(2).height(Length::Fill)).style(move |_| container::Style {
             background: on.then_some(Background::Color(p.signal)),
@@ -1964,7 +1978,7 @@ fn sidebar_rail<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
 }
 
 fn glyph_block(kind: Kind, ext: &str, size: f32, big: bool, p: &'static Palette) -> El<'static, Msg> {
-    let g = text(kind.glyph())
+    let g = text(crate::theme::shown(kind.glyph()))
         .font(theme::label_bold())
         .size(if big { 40 } else { 22 })
         .color(if kind == Kind::Folder { p.signal } else { p.muted });
@@ -2056,11 +2070,12 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
                 let on = *hi == Some(i);
                 list = list.push(
                     flat(
-                        container(text(c.display().to_string()).font(theme::label_font()).size(12).color(if on {
-                            p.text
-                        } else {
-                            p.muted
-                        }))
+                        container(
+                            text(crate::theme::shown(c.display().to_string()))
+                                .font(theme::label_font())
+                                .size(12)
+                                .color(if on { p.text } else { p.muted }),
+                        )
                         .padding(Padding::from([8, 14]))
                         .width(Length::Fill),
                         on.then_some(p.raised),
@@ -2224,7 +2239,7 @@ fn grid<'a>(s: &'a Files, vis: &[&'a Entry], sel: &[PathBuf], p: &'static Palett
 
 fn list_rows<'a>(s: &'a Files, vis: &[&'a Entry], sel: &[PathBuf], p: &'static Palette) -> El<'a, Msg> {
     let cell = |t: String, w: Length, c: Color| {
-        text(t).font(theme::label_font()).size(crate::theme::T_LABEL).color(c).width(w)
+        text(crate::theme::shown(t)).font(theme::label_font()).size(crate::theme::T_LABEL).color(c).width(w)
     };
     let narrow = s.win_w < 760.0;
     // Column titles sort: click once to order by it, again to reverse.
@@ -2239,11 +2254,10 @@ fn list_rows<'a>(s: &'a Files, vis: &[&'a Entry], sel: &[PathBuf], p: &'static P
         };
         flat(
             container(
-                text(format!("{label}{arrow}")).font(theme::label_font()).size(crate::theme::T_LABEL).color(if on {
-                    p.text
-                } else {
-                    p.dim
-                }),
+                text(crate::theme::shown(format!("{label}{arrow}")))
+                    .font(theme::label_font())
+                    .size(crate::theme::T_LABEL)
+                    .color(if on { p.text } else { p.dim }),
             )
             .padding(Padding::from([8, 0]))
             .width(Length::Fill),
@@ -2319,7 +2333,10 @@ fn details<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         dl = dl.push(column![
             row![
                 container(kit::mono(k, crate::theme::T_LABEL, p.muted)).width(90),
-                text(ellipsize(&v, 28)).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.text)
+                text(crate::theme::shown(ellipsize(&v, 28)))
+                    .font(theme::label_font())
+                    .size(crate::theme::T_LABEL)
+                    .color(p.text)
             ]
             .padding(Padding::from([11, 16])),
             kit::rule(p.line)
@@ -2328,7 +2345,7 @@ fn details<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     let act = |label: &'static str, fg: Color, bg: Option<Color>, bold: bool, m: Msg| {
         flat(
             container(
-                text(label)
+                text(crate::theme::shown(label))
                     .font(if bold { theme::label_bold() } else { theme::label_font() })
                     .size(crate::theme::T_LABEL)
                     .color(fg),

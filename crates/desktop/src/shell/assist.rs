@@ -149,7 +149,8 @@ pub fn view<'a, M: Clone + 'a>(groups: &'a [Group], p: &'static Palette, close: 
         for (keys, desc) in &g.rows {
             c = c.push(
                 row![
-                    container(text(keys.as_str()).font(label_font()).size(12).color(p.text)).width(210),
+                    container(text(crate::theme::shown(keys.as_str())).font(label_font()).size(12).color(p.text))
+                        .width(210),
                     text(desc.as_str()).size(13).color(p.muted)
                 ]
                 .spacing(12),

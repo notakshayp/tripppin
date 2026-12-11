@@ -108,6 +108,8 @@ struct Arranging {
     panel: bool,
     catalog: Vec<builtins::Entry>,
     confirm: Option<String>,
+    /// Widgets moved or resized since arrange began (saved again on the way out).
+    touched: Vec<String>,
 }
 
 struct Host {
@@ -123,6 +125,8 @@ struct Host {
     drag: Option<Drag>,
     /// How far the canvas is scrolled up, in pixels.
     scroll: i32,
+    /// The lowest row a web widget (drawn by `tripppin-widgets`) reaches.
+    web_low: i32,
 }
 
 #[to_layer_message(multi)]
@@ -144,6 +148,10 @@ enum Msg {
     Hide(String),
     Ar(Ar),
     Esc,
+}
+
+fn trip_web_scroll_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|r| std::path::Path::new(&r).join("tripppin-widgets-scroll"))
 }
 
 fn cells(w: &WebWidget) -> Cells {
@@ -169,6 +177,7 @@ impl Host {
             arranging: None,
             drag: None,
             scroll: 0,
+            web_low: 0,
         };
         let t = h.sync();
         (h, t)
@@ -187,7 +196,7 @@ impl Host {
     fn lowest(&self) -> i32 {
         let live = self.live.values().map(|l| l.meta.y + l.meta.h as i32);
         let frames = self.arranging.iter().flat_map(|a| a.frames.iter().map(|f| f.cells.y + f.cells.h as i32));
-        live.chain(frames).max().unwrap_or(0)
+        live.chain(frames).chain([self.web_low]).max().unwrap_or(0)
     }
 
     /// The screen's bounds, grown to hold the widgets and a few spare rows to drop one lower.
@@ -208,7 +217,18 @@ impl Host {
             return Task::none();
         }
         self.scroll = to;
+        self.tell_web();
         Task::batch(self.live.values().map(|l| self.place(l.win, cells(&l.meta))))
+    }
+
+    /// Hands the scroll offset to the web widget host, which draws its own surfaces.
+    fn tell_web(&self) {
+        if let Some(p) = trip_web_scroll_file() {
+            let _ = std::fs::write(p, self.scroll.to_string());
+        }
+        if self.legacy.is_running() {
+            crate::shell::signal_widgets_web("scroll");
+        }
     }
 
     fn layer(&self) -> Layer {
@@ -219,6 +239,8 @@ impl Host {
     fn sync(&mut self) -> Task<Msg> {
         let all = webwidget::load_placed_in(self.bounds);
         self.legacy.want(all.iter().any(|w| w.kind == Kind::Web && !w.hidden));
+        self.web_low =
+            all.iter().filter(|w| w.kind == Kind::Web && !w.hidden).map(|w| w.y + w.h as i32).max().unwrap_or(0);
         let want: Vec<WebWidget> = all.into_iter().filter(|w| w.kind != Kind::Web && !w.hidden).collect();
         let mut tasks = Vec::new();
         let gone: Vec<String> = self.live.keys().filter(|id| !want.iter().any(|w| &w.id == *id)).cloned().collect();
@@ -327,11 +349,22 @@ impl Host {
     }
 
     fn rebuild_frames(&mut self) {
-        let frames: Vec<Frame> = webwidget::load_placed_in(self.bounds)
+        let all = webwidget::load_placed_in(self.bounds);
+        self.web_low =
+            all.iter().filter(|w| w.kind == Kind::Web && !w.hidden).map(|w| w.y + w.h as i32).max().unwrap_or(0);
+        let shown: Vec<WebWidget> = all.into_iter().filter(|w| !w.hidden).collect();
+        let old = self.arranging.as_mut().map(|a| std::mem::take(&mut a.frames)).unwrap_or_default();
+        // Frames keep their order and the place the pointer left them (the folder watch must not
+        // shuffle them under a drag: a frame is found by index while it is held).
+        let mut frames: Vec<Frame> = old
             .into_iter()
-            .filter(|w| !w.hidden)
-            .map(|w| Frame { id: w.id.clone(), title: w.title.clone(), cells: self.clamp(cells(&w)) })
+            .filter_map(|f| shown.iter().find(|w| w.id == f.id).map(|w| Frame { title: w.title.clone(), ..f }))
             .collect();
+        for w in &shown {
+            if !frames.iter().any(|f| f.id == w.id) {
+                frames.push(Frame { id: w.id.clone(), title: w.title.clone(), cells: self.clamp(cells(w)) });
+            }
+        }
         let catalog = builtins::catalog();
         if let Some(a) = &mut self.arranging {
             a.frames = frames;
@@ -344,8 +377,14 @@ impl Host {
     fn enter_arrange(&mut self) -> Task<Msg> {
         let overlay = Id::unique();
         self.surfaces.insert(overlay, (Kind2::Overlay, String::new()));
-        self.arranging =
-            Some(Arranging { overlay, frames: Vec::new(), panel: false, catalog: Vec::new(), confirm: None });
+        self.arranging = Some(Arranging {
+            overlay,
+            frames: Vec::new(),
+            panel: false,
+            catalog: Vec::new(),
+            confirm: None,
+            touched: Vec::new(),
+        });
         self.rebuild_frames();
         Task::done(Msg::NewLayerShell {
             settings: NewLayerShellSettings {
@@ -363,6 +402,12 @@ impl Host {
 
     fn leave_arrange(&mut self) -> Task<Msg> {
         let Some(a) = self.arranging.take() else { return Task::none() };
+        // Whatever a frame shows is what is kept, even if its drop was never seen.
+        for f in &a.frames {
+            if a.touched.contains(&f.id) && webwidget::read(&f.id).is_some_and(|m| cells(&m) != f.cells) {
+                self.save_cells(&f.id, f.cells);
+            }
+        }
         self.surfaces.remove(&a.overlay);
         window::close(a.overlay)
     }
@@ -644,6 +689,9 @@ fn on_arrange(h: &mut Host, a: Ar) -> Task<Msg> {
             let busy = ar.frames.iter().enumerate().any(|(j, f)| j != i && f.cells.overlaps(target));
             if !busy && let Some(f) = ar.frames.get_mut(i) {
                 f.cells = target;
+                if !ar.touched.contains(&f.id) {
+                    ar.touched.push(f.id.clone());
+                }
             }
         }
         Ar::Drop(i) => {
@@ -855,6 +903,7 @@ fn subscription(h: &Host) -> Subscription<Msg> {
         Subscription::run(|| {
             iced::futures::StreamExt::map(overview::requests("tripppin-widgets"), |line| match line.as_str() {
                 "look" => Msg::Look,
+                l if l.starts_with("scroll ") => Msg::Scroll(l[7..].trim().parse().unwrap_or(0)),
                 _ => Msg::Arrange,
             })
         }),

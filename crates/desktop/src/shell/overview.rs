@@ -528,7 +528,7 @@ pub fn view(o: &Overview) -> El<'_, Ev> {
     let head = row![
         text("Desktops").font(ui_bold()).size(34).color(fade(p.text, o.enter.value)),
         Space::new().width(Length::Fill),
-        text(hint).font(label_font()).size(11).color(fade(hint_c, o.enter.value)),
+        text(crate::theme::shown(hint)).font(label_font()).size(11).color(fade(hint_c, o.enter.value)),
     ]
     .align_y(Alignment::End);
 
@@ -558,7 +558,7 @@ pub fn view(o: &Overview) -> El<'_, Ev> {
             Some(ws) => format!("MOVE {} → {ws:02}", d.label),
             None => format!("MOVE {}", d.label),
         };
-        let badge = container(text(pill_txt).font(label_bold()).size(11).color(p.on_signal))
+        let badge = container(text(crate::theme::shown(pill_txt)).font(label_bold()).size(11).color(p.on_signal))
             .padding(Padding::from([6.0, 10.0]))
             .style(move |_| container::Style {
                 background: Some(Background::Color(p.signal)),
@@ -598,9 +598,9 @@ fn card<'a>(o: &'a Overview, p: &'static Palette, id: i64, new: bool, t: f32) ->
     let count_c = if dropping { p.signal } else { p.dim };
     let label = mouse_area(
         row![
-            text(format!("{id:02} / {name}")).font(label_font()).size(11).color(fade(label_c, t)),
+            text(crate::theme::shown(format!("{id:02} / {name}"))).font(label_font()).size(11).color(fade(label_c, t)),
             Space::new().width(Length::Fill),
-            text(count).font(label_font()).size(11).color(fade(count_c, t)),
+            text(crate::theme::shown(count)).font(label_font()).size(11).color(fade(count_c, t)),
         ]
         .width(Length::Fill),
     )
@@ -669,7 +669,10 @@ fn big_view<'a>(o: &'a Overview, p: &'static Palette, size: Size) -> El<'a, Ev> 
     let wins: Vec<&Win> = d.wins.iter().filter(|w| w.workspace == d.current).collect();
     if wins.is_empty() {
         return container(
-            text("EMPTY DESKTOP — OPEN SOMETHING, OR PICK ANOTHER").font(label_font()).size(11).color(fade(p.dim, a)),
+            text(crate::theme::shown("EMPTY DESKTOP — OPEN SOMETHING, OR PICK ANOTHER"))
+                .font(label_font())
+                .size(11)
+                .color(fade(p.dim, a)),
         )
         .center(Length::Fill)
         .into();
@@ -687,7 +690,10 @@ fn big_view<'a>(o: &'a Overview, p: &'static Palette, size: Size) -> El<'a, Ev> 
         let strip = container(
             row![
                 icon(ic, 14.0, tile_a),
-                text(format!("W.{:02} {short}", i + 1)).font(label_bold()).size(10.5).color(fade(fg, tile_a))
+                text(crate::theme::shown(format!("W.{:02} {short}", i + 1)))
+                    .font(label_bold())
+                    .size(10.5)
+                    .color(fade(fg, tile_a))
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -699,9 +705,11 @@ fn big_view<'a>(o: &'a Overview, p: &'static Palette, size: Size) -> El<'a, Ev> 
         .style(move |_| fill(fade(bg, tile_a)));
         let body: El<'_, Ev> = match &c.thumb {
             Some(path) => live(path, tile_a),
-            None => container(text(c.title.clone()).font(label_font()).size(10.5).color(fade(p.muted, tile_a)))
-                .padding(10)
-                .into(),
+            None => container(
+                text(crate::theme::shown(c.title.clone())).font(label_font()).size(10.5).color(fade(p.muted, tile_a)),
+            )
+            .padding(10)
+            .into(),
         };
         let zone = o.drag.as_ref().filter(|dr| dr.active && dr.addr != c.address).and_then(|dr| dr.hover_win.as_ref());
         let zone = zone.filter(|(a, _)| *a == c.address).map(|(_, z)| *z);

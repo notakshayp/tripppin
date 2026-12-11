@@ -1254,7 +1254,8 @@ fn footer<'a>(s: &'a Apps, p: &'static Palette) -> El<'a, Msg> {
         s.status.caps()
     };
     let mut r = row![
-        container(text(note).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.muted)).width(Length::Fill)
+        container(text(crate::theme::shown(note)).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.muted))
+            .width(Length::Fill)
     ]
     .spacing(12)
     .align_y(Alignment::Center);
@@ -1300,7 +1301,7 @@ fn remove_button<'a>(s: &Apps, id: &RowId, p: &'static Palette) -> El<'a, Msg> {
     let sure = s.confirm.as_ref() == Some(id);
     let msg = if sure { Msg::Act(id.clone(), Action::Remove) } else { Msg::Confirm(id.clone()) };
     button(
-        text(if sure { "SURE?" } else { "REMOVE" })
+        text(crate::theme::shown(if sure { "SURE?" } else { "REMOVE" }))
             .font(theme::label_font())
             .size(crate::theme::T_LABEL)
             .color(if sure { p.signal } else { p.dim }),
@@ -1317,7 +1318,7 @@ fn cell<'a>(s: &'a Apps, r: &'a Row, lay: Layout, p: &'static Palette) -> El<'a,
         Some(e) => (kit::ellipsize(e, lay.chars), p.signal),
         None => (kit::ellipsize(&r.desc, lay.chars), p.muted),
     };
-    let line: El<'a, Msg> = text(shown_line.0)
+    let line: El<'a, Msg> = text(crate::theme::shown(shown_line.0))
         .font(theme::label_font())
         .size(crate::theme::T_LABEL)
         .color(shown_line.1)
@@ -1343,10 +1344,14 @@ fn cell<'a>(s: &'a Apps, r: &'a Row, lay: Layout, p: &'static Palette) -> El<'a,
         ]
         .spacing(2)
         .width(90);
-        let mut size =
-            column![text(r.size.clone()).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.muted)]
-                .spacing(6)
-                .width(80);
+        let mut size = column![
+            text(crate::theme::shown(r.size.clone()))
+                .font(theme::label_font())
+                .size(crate::theme::T_LABEL)
+                .color(p.muted)
+        ]
+        .spacing(6)
+        .width(80);
         if removable {
             size = size.push(remove_button(s, &id, p));
         }
@@ -1415,11 +1420,12 @@ fn progress_key<'a>(job: &Job, tick: u32, p: &'static Palette) -> El<'a, Msg> {
             bar(30, 70 - offset, offset)
         }
     };
-    let text_el = container(text(label).font(theme::label_bold()).size(crate::theme::T_LABEL).color(p.text))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
+    let text_el =
+        container(text(crate::theme::shown(label)).font(theme::label_bold()).size(crate::theme::T_LABEL).color(p.text))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center);
     let queued = job.queued;
     container(stack![inside, text_el])
         .width(Length::Fill)

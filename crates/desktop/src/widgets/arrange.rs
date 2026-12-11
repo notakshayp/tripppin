@@ -250,7 +250,7 @@ pub fn panel<'a>(entries: &[Entry], confirm: Option<&str>, p: &'static Palette) 
         let mut r = row![
             thumb(e, p),
             column![
-                text(e.title.clone()).font(label_bold()).size(13.0).color(p.text),
+                text(crate::theme::shown(e.title.clone())).font(label_bold()).size(13.0).color(p.text),
                 kit::mono(what.caps(), 10.0, p.muted)
             ]
             .spacing(4)

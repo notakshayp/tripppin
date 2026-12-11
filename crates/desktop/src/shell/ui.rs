@@ -1042,6 +1042,11 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             spawn("tripppin-desktop ask --widget");
             return Task::none();
         }
+        Msg::Desk(desk::Msg::Scroll(dy)) => {
+            // The widget host owns the scroll offset; the wheel here is over bare desktop.
+            std::thread::spawn(move || super::signal_widgets(&format!("scroll {dy}")));
+            return Task::none();
+        }
         Msg::Noop => {}
         _ => unreachable!(),
     }
@@ -1756,16 +1761,18 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     ids.dedup();
     let key = |label: String, on: bool, bold: bool, msg: Msg, right: Option<Msg>| -> El<'_, Msg> {
         let (fg, bg, bd) = if on { (p.inset, p.text, p.text) } else { (p.muted, Color::TRANSPARENT, p.line_strong) };
-        let sq = container(text(label).font(if bold { label_bold() } else { label_font() }).size(12.5).color(fg))
-            .width(DESK_KEY)
-            .height(DESK_KEY)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(bg)),
-                border: line(bd),
-                ..Default::default()
-            });
+        let sq = container(
+            text(crate::theme::shown(label)).font(if bold { label_bold() } else { label_font() }).size(12.5).color(fg),
+        )
+        .width(DESK_KEY)
+        .height(DESK_KEY)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: line(bd),
+            ..Default::default()
+        });
         let b = button(sq).padding(0).style(|_, _| button::Style::default()).on_press(msg);
         match right {
             Some(r) => mouse_area(b).on_right_press(r).into(),
@@ -1787,8 +1794,8 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     let ask = button(
         row![
             kit::led(p.spark, 6.0),
-            text("ASK").font(label_font()).size(11.5).color(p.text),
-            text("SUPER SPACE").font(label_font()).size(11.5).color(p.dim)
+            text(crate::theme::shown("ASK")).font(label_font()).size(11.5).color(p.text),
+            text(crate::theme::shown("SUPER SPACE")).font(label_font()).size(11.5).color(p.dim)
         ]
         .spacing(10)
         .align_y(Alignment::Center),
@@ -1825,7 +1832,7 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     }
     status_row = status_row.push(cell(
         row![
-            text(s.now.hhmm()).font(label_bold()).size(11.5).color(p.text),
+            text(crate::theme::shown(s.now.hhmm())).font(label_bold()).size(11.5).color(p.text),
             kit::mono(short_date(&s.now), 11.5, p.muted)
         ]
         .spacing(8),
@@ -1889,13 +1896,13 @@ fn dock_key<'a>(s: &'a Shell, i: usize, k: &'a dock::Key) -> El<'a, Msg> {
     let size = 34.0 * scale;
     let art: El<'a, Msg> = if let Some(g) = &k.glyph {
         // Just the glyph, as large as an icon.
-        container(text(g.clone()).font(label_bold()).size(24.0 * scale.max(0.5)).color(p.text))
+        container(text(crate::theme::shown(g.clone())).font(label_bold()).size(24.0 * scale.max(0.5)).color(p.text))
             .width(size)
             .height(size)
             .center(Length::Shrink)
             .into()
     } else if let (Some(g), Some(None) | None) = (dock::own_glyph(&k.class), s.icons.get(&k.class.to_lowercase())) {
-        container(text(g).font(label_bold()).size(24.0 * scale.max(0.5)).color(p.text))
+        container(text(crate::theme::shown(g)).font(label_bold()).size(24.0 * scale.max(0.5)).color(p.text))
             .width(size)
             .height(size)
             .center(Length::Shrink)
@@ -1908,7 +1915,7 @@ fn dock_key<'a>(s: &'a Shell, i: usize, k: &'a dock::Key) -> El<'a, Msg> {
         }
     } else {
         let initial = k.name.chars().next().unwrap_or('?').to_string().caps();
-        container(text(initial).font(label_bold()).size(13.0 * scale.max(0.5)).color(p.muted))
+        container(text(crate::theme::shown(initial)).font(label_bold()).size(13.0 * scale.max(0.5)).color(p.muted))
             .width(size)
             .height(size)
             .center(Length::Shrink)
@@ -2173,8 +2180,8 @@ fn toggle_key<'a>(name: &str, state: &str, on: bool, msg: Option<Msg>, p: &'stat
     let body = column![
         kit::led(led, 6.0),
         Space::new().height(Length::Fill),
-        text(name.to_string()).font(label_bold()).size(10.5).color(fg),
-        text(state.to_string())
+        text(crate::theme::shown(name)).font(label_bold()).size(10.5).color(fg),
+        text(crate::theme::shown(state))
             .font(label_font())
             .size(10.5)
             .color(Color { a: 0.65, ..fg })

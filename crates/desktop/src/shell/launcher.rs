@@ -634,7 +634,7 @@ fn art<'a>(a: &App, p: &'static Palette, t: f32) -> El<'a, Ev> {
     let size = 44.0;
     if let Some(g) = &a.glyph {
         let c = fade(p.text, t);
-        return container(text(g.clone()).font(label_bold()).size(26).color(c))
+        return container(text(crate::theme::shown(g.clone())).font(label_bold()).size(26).color(c))
             .width(size)
             .height(size)
             .center(Length::Shrink)
@@ -648,7 +648,7 @@ fn art<'a>(a: &App, p: &'static Palette, t: f32) -> El<'a, Ev> {
         None => {
             let c = fade(p.line_strong, t);
             let initial = a.name.chars().next().unwrap_or('?').to_uppercase().to_string();
-            container(text(initial).font(label_bold()).size(15).color(fade(p.muted, t)))
+            container(text(crate::theme::shown(initial)).font(label_bold()).size(15).color(fade(p.muted, t)))
                 .width(size)
                 .height(size)
                 .center(Length::Shrink)
@@ -774,7 +774,7 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
     let head = row![
         text("Apps").font(ui_bold()).size(34).color(fade(p.text, t)),
         Space::new().width(Length::Fill),
-        text("TYPE TO FIND · ENTER OPENS · RIGHT-CLICK FOR MORE · ESC TO CLOSE")
+        text(crate::theme::shown("TYPE TO FIND · ENTER OPENS · RIGHT-CLICK FOR MORE · ESC TO CLOSE"))
             .font(label_font())
             .size(11)
             .color(fade(p.dim, t)),

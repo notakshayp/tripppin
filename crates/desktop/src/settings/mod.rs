@@ -456,7 +456,7 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
         let on = i == s.page;
         let item = button(
             row![
-                text(format!("{:02}", i + 1))
+                text(crate::theme::shown(format!("{:02}", i + 1)))
                     .font(theme::label_font())
                     .size(crate::theme::T_LABEL)
                     .color(p.dim)
@@ -524,7 +524,7 @@ fn nav_rail<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
 
 fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
     let head = row![
-        text(format!("{:02}", s.page + 1)).font(theme::label_font()).size(12).color(p.dim),
+        text(crate::theme::shown(format!("{:02}", s.page + 1))).font(theme::label_font()).size(12).color(p.dim),
         text(PAGES[s.page]).font(ui_bold()).size(if narrow { 22 } else { 32 }).color(p.text),
     ]
     .spacing(16)
