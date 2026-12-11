@@ -474,7 +474,7 @@ fn live<'a, M: 'a>(path: &PathBuf, a: f32) -> El<'a, M> {
     image(image::Handle::from_path(path))
         .width(Length::Fill)
         .height(Length::Fill)
-        .content_fit(iced::ContentFit::Fill)
+        .content_fit(iced::ContentFit::Contain)
         .opacity(a)
         .into()
 }
