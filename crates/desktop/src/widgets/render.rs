@@ -95,14 +95,18 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
             let c = tone_color(tone_of(tone, sc), p);
             let face = if *mono { label_font() } else { ui() };
             let big = matches!(size, Size::Big | Size::Huge);
-            text(t.text(sc)).font(if big && !*mono { ui_bold() } else { face }).size(px(*size)).color(c).into()
+            text(if *mono { t.text(sc).caps() } else { t.text(sc) })
+                .font(if big && !*mono { ui_bold() } else { face })
+                .size(px(*size))
+                .color(c)
+                .into()
         }
         Body::Metric { label, value, unit, tone } => {
             let c = tone_color(tone_of(tone, sc), p);
             let mut v =
                 row![text(value.text(sc)).font(ui_bold()).size(34.0).color(c)].align_y(Alignment::End).spacing(6);
             if let Some(u) = unit {
-                v = v.push(text(u.text(sc)).font(label_font()).size(T_SMALL).color(p.muted));
+                v = v.push(text(crate::theme::shown(u.text(sc))).font(label_font()).size(T_SMALL).color(p.muted));
             }
             column![kit::label(label.text(sc), p), v].spacing(6).into()
         }

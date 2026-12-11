@@ -70,8 +70,64 @@ pub trait Caps {
 
 impl<T: AsRef<str> + ?Sized> Caps for T {
     fn caps(&self) -> String {
-        if UPPER.load(Ordering::Relaxed) { self.as_ref().to_uppercase() } else { self.as_ref().to_string() }
+        if UPPER.load(Ordering::Relaxed) { self.as_ref().to_uppercase() } else { fold(self.as_ref()) }
     }
+}
+
+/// Text for a label face: with Letter case = Upper it is as written; with Normal, text written in
+/// capitals ("SHARP · 0 PX") becomes "Sharp · 0 px" (key names and acronyms stay).
+pub fn shown(s: impl AsRef<str>) -> String {
+    if UPPER.load(Ordering::Relaxed) { s.as_ref().to_string() } else { fold(s.as_ref()) }
+}
+
+/// Words that stay in capitals in Normal case: key names and acronyms.
+const KEEP: [&str; 24] = [
+    "SUPER", "ALT", "CTRL", "SHIFT", "ESC", "TAB", "ENTER", "CPU", "GPU", "RAM", "USB", "DNS", "VPN", "AI", "ISO",
+    "SSID", "PIN", "OK", "UI", "LAN", "IP", "NFC", "HDR", "PDF",
+];
+
+/// Sentence case for a string written in capitals; anything with lower case in it is left alone.
+fn fold(s: &str) -> String {
+    if !s.chars().any(char::is_alphabetic) || s.chars().any(char::is_lowercase) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut first = true;
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String, first: &mut bool| {
+        if word.is_empty() {
+            return;
+        }
+        let keep = KEEP.contains(&word.as_str())
+            || (word.len() >= 2 && word.starts_with('F') && word[1..].chars().all(|c| c.is_ascii_digit()));
+        if keep {
+            out.push_str(word);
+        } else {
+            let mut cs = word.chars();
+            if let Some(c) = cs.next() {
+                if *first {
+                    out.extend(c.to_uppercase());
+                } else {
+                    out.extend(c.to_lowercase());
+                }
+                out.extend(cs.flat_map(char::to_lowercase));
+            }
+        }
+        if word.chars().any(char::is_alphabetic) {
+            *first = false;
+        }
+        word.clear();
+    };
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out, &mut first);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out, &mut first);
+    out
 }
 
 // --- type scale (px) ---
@@ -299,4 +355,17 @@ pub fn iced_theme_for(mode: Mode, signal: usize) -> iced::Theme {
             danger: p.signal,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fold;
+
+    #[test]
+    fn capitals_become_sentence_case_but_key_names_stay() {
+        assert_eq!(fold("SHARP · 0 PX"), "Sharp · 0 px");
+        assert_eq!(fold("ASK  SUPER SPACE"), "Ask  SUPER space");
+        assert_eq!(fold("ESC TO FINISH"), "ESC to finish");
+        assert_eq!(fold("Already Mixed"), "Already Mixed");
+    }
 }

@@ -357,7 +357,7 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
         container(e).padding(Padding { left: ox + x * k, top: oy + y * k, right: 0.0, bottom: 0.0 }).into()
     };
     let small = |t: &str, size: f32, c: Color| -> El<'a, Msg> {
-        text(t.to_string()).font(label_font()).size(size * k).color(c).into()
+        text(crate::theme::shown(t)).font(label_font()).size(size * k).color(c).into()
     };
 
     let backdrop = canvas(Backdrop { p, k, ox, oy }).width(Length::Fill).height(Length::Fill);
@@ -449,13 +449,13 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
         ..Default::default()
     });
     let hint = match s.phase {
-        Phase::Wrong => text("WRONG PASSWORD").font(label_bold()).size(12.0 * k).color(p.signal),
-        Phase::Checking => text("CHECKING…").font(label_font()).size(12.0 * k).color(p.muted),
+        Phase::Wrong => text(crate::theme::shown("WRONG PASSWORD")).font(label_bold()).size(12.0 * k).color(p.signal),
+        Phase::Checking => text(crate::theme::shown("CHECKING…")).font(label_font()).size(12.0 * k).color(p.muted),
         Phase::Typing => {
             if s.caps {
-                text("CAPS LOCK IS ON").font(label_bold()).size(12.0 * k).color(p.signal)
+                text(crate::theme::shown("CAPS LOCK IS ON")).font(label_bold()).size(12.0 * k).color(p.signal)
             } else {
-                text("OR FINGERPRINT · OR SAY \"UNLOCK\" (VOICE MATCH OFF)")
+                text(crate::theme::shown("OR FINGERPRINT · OR SAY \"UNLOCK\" (VOICE MATCH OFF)"))
                     .font(label_font())
                     .size(12.0 * k)
                     .color(p.dim)

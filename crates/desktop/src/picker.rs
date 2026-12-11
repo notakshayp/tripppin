@@ -276,7 +276,7 @@ pub fn list<'a, M: Clone + 'a>(
         };
         let name = column![
             text(kit::ellipsize(title, 60)).font(theme::ui()).size(theme::T_BODY).color(p.text),
-            text(kit::ellipsize(sub.trim_end_matches(" · "), 120))
+            text(crate::theme::shown(kit::ellipsize(sub.trim_end_matches(" · "), 120)))
                 .font(theme::label_font())
                 .size(theme::T_LABEL)
                 .color(p.muted)

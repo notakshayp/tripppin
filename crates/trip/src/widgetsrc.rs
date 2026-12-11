@@ -73,10 +73,16 @@ pub fn fetch(url: &str, net: &[String]) -> Result<String, String> {
     Err("too many redirects".into())
 }
 
-/// The clock as data: `hhmm`, `hh`, `mm`, `ss`, `weekday` (MON), `day`, `month` (DEC), `year`, `date` (MON 07 DEC).
+/// "monday" -> "Mon".
+fn cap3(s: &str) -> String {
+    let mut c = s.chars().take(3);
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// The clock as data: `hhmm`, `hh`, `mm`, `ss`, `weekday` (Mon), `day`, `month` (Dec), `year`, `date` (Mon 07 Dec).
 pub fn time_value(t: &timex::Local) -> Value {
-    let wd = timex::WEEKDAYS[t.weekday as usize % 7][..3].to_uppercase();
-    let mo = timex::MONTHS[(t.month as usize + 11) % 12][..3].to_uppercase();
+    let wd = cap3(timex::WEEKDAYS[t.weekday as usize % 7]);
+    let mo = cap3(timex::MONTHS[(t.month as usize + 11) % 12]);
     json!({
         "hhmm": t.hhmm(),
         "hh": format!("{:02}", t.hour),
@@ -159,6 +165,6 @@ mod tests {
         let t = timex::from_unix(timex::days_from_civil(2026, 12, 7) * 86400 + 9 * 3600 + 5 * 60);
         let v = time_value(&t);
         assert_eq!(v["hhmm"], "09:05");
-        assert_eq!(v["date"], "MON 07 DEC");
+        assert_eq!(v["date"], "Mon 07 Dec");
     }
 }

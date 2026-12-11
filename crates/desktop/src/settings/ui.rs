@@ -115,7 +115,7 @@ pub fn cell<'a, M: 'a>(e: impl Into<El<'a, M>>, w: impl Into<Length>) -> El<'a, 
 pub fn name<'a, M: 'a>(title: &str, sub: &str, p: &'static Palette) -> El<'a, M> {
     let mut c = column![text(title.to_string()).font(theme::ui()).size(crate::theme::T_BODY).color(p.text)].spacing(3);
     if !sub.is_empty() {
-        c = c.push(text(sub.to_string()).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.muted));
+        c = c.push(text(crate::theme::shown(sub)).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.muted));
     }
     c.into()
 }

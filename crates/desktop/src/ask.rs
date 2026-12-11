@@ -1531,7 +1531,7 @@ fn popover<'a>(pop: &'a Pop, p: &'static Palette) -> El<'a, Msg> {
                         row![
                             column![
                                 text(m.tier.model.clone()).font(ui()).size(crate::theme::T_BODY).color(p.text),
-                                text(kit::ellipsize(&sub, 80))
+                                text(crate::theme::shown(kit::ellipsize(&sub, 80)))
                                     .font(label_font())
                                     .size(crate::theme::T_LABEL)
                                     .color(p.muted)
@@ -1685,7 +1685,10 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
             container(
                 row![
                     kit::led(fade(t.led(p), v), 6.0),
-                    text(format!("{:02} {name}", i + 1)).font(label_font()).size(crate::theme::T_LABEL).color(fg),
+                    text(crate::theme::shown(format!("{:02} {name}", i + 1)))
+                        .font(label_font())
+                        .size(crate::theme::T_LABEL)
+                        .color(fg),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
@@ -1783,7 +1786,7 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
     let hc = if a.hist.is_some() { p.signal } else { p.text };
     let mut hrow = row![kit::icon(kit::Icon::History, 15.0, hc)].spacing(8).align_y(Alignment::Center);
     if !narrow && !kit::compact() {
-        hrow = hrow.push(text("HISTORY").font(label_font()).size(crate::theme::T_LABEL).color(hc));
+        hrow = hrow.push(text(crate::theme::shown("HISTORY")).font(label_font()).size(crate::theme::T_LABEL).color(hc));
     }
     let hist = button(container(hrow).center_y(Length::Fill))
         .width(Length::Shrink)
@@ -2072,9 +2075,10 @@ fn message<'a>(item: &'a Item, i: usize, p: &'static Palette) -> El<'a, Msg> {
 }
 
 fn who<'a>(name: &'static str, c: Color, body: El<'a, Msg>, shift: f32, v: f32) -> El<'a, Msg> {
-    let tag = container(text(name).font(label_font()).size(crate::theme::T_LABEL).color(fade(c, v)))
-        .width(if kit::compact() { 34 } else { 40 })
-        .padding(Padding { top: 3.0, ..Padding::ZERO });
+    let tag =
+        container(text(crate::theme::shown(name)).font(label_font()).size(crate::theme::T_LABEL).color(fade(c, v)))
+            .width(if kit::compact() { 34 } else { 40 })
+            .padding(Padding { top: 3.0, ..Padding::ZERO });
     row![tag, body].spacing(14).padding(Padding { left: shift, ..Padding::ZERO }).into()
 }
 
@@ -2082,21 +2086,25 @@ fn step_row<'a>(index: usize, n: usize, item: &'a Item, t: &'a ToolRow, v: f32, 
     let c = fade(if t.status == Status::Ok { p.spark } else { p.signal }, v);
     let detail = t.detail.as_str();
     let head = row![
-        text(format!("{n:02}")).font(label_font()).size(crate::theme::T_LABEL).color(fade(p.dim, v)).width(34),
+        text(crate::theme::shown(format!("{n:02}")))
+            .font(label_font())
+            .size(crate::theme::T_LABEL)
+            .color(fade(p.dim, v))
+            .width(34),
         text(t.label.caps()).font(label_font()).size(crate::theme::T_LABEL).color(c).width(if kit::compact() {
             64
         } else {
             100
         }),
         container(
-            text(detail)
+            text(crate::theme::shown(detail))
                 .font(label_font())
                 .size(crate::theme::T_LABEL)
                 .color(fade(p.text, v * 0.85))
                 .wrapping(text::Wrapping::WordOrGlyph)
         )
         .width(Length::Fill),
-        text(state_label(t.status))
+        text(crate::theme::shown(state_label(t.status)))
             .font(label_font())
             .size(crate::theme::T_LABEL)
             .color(c)
@@ -2289,7 +2297,7 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
     });
     if t.widget {
         col = col.push(
-            text("DESCRIBE A WIDGET · e.g. 'CPU graph with refresh', 'bitcoin price', 'pomodoro timer', 'battery and Wi-Fi'")
+            text(crate::theme::shown("DESCRIBE A WIDGET · e.g. 'CPU graph with refresh', 'bitcoin price', 'pomodoro timer', 'battery and Wi-Fi'"))
                 .font(label_font())
                 .size(crate::theme::T_LABEL)
                 .color(p.muted)
@@ -2334,7 +2342,8 @@ fn sidebar<'a>(t: &'a Tab, width: Length, p: &'static Palette) -> El<'a, Msg> {
         } else {
             (p.dim, Color::TRANSPARENT, "")
         };
-        let glyph = text(mark).font(label_bold()).size(9).color(p.signal).align_x(Alignment::Center);
+        let glyph =
+            text(crate::theme::shown(mark)).font(label_bold()).size(9).color(p.signal).align_x(Alignment::Center);
         let boxed = container(glyph).width(12).height(12).style(move |_| container::Style {
             background: Some(Background::Color(fill)),
             border: Border { color: c, width: 1.0, radius: 0.0.into() },
@@ -2342,7 +2351,7 @@ fn sidebar<'a>(t: &'a Tab, width: Length, p: &'static Palette) -> El<'a, Msg> {
         });
         let line = row![
             container(boxed).padding(Padding { top: 2.0, ..Padding::ZERO }),
-            text(s.text.as_str()).font(label_font()).size(crate::theme::T_LABEL).color(c),
+            text(crate::theme::shown(s.text.as_str())).font(label_font()).size(crate::theme::T_LABEL).color(c),
         ]
         .spacing(10)
         .padding(Padding::from([12, 18]));

@@ -1311,7 +1311,11 @@ fn rail<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
                 bar,
                 container(
                     row![
-                        text(format!("{n:02}")).font(label_font()).size(crate::theme::T_LABEL).color(p.dim).width(30),
+                        text(crate::theme::shown(format!("{n:02}")))
+                            .font(label_font())
+                            .size(crate::theme::T_LABEL)
+                            .color(p.dim)
+                            .width(30),
                         text(name.caps()).font(label_font()).size(12).color(c).width(Length::Fill),
                         mark,
                     ]
@@ -1343,7 +1347,10 @@ fn stepped<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     let w = &a.w;
     let (title, sub) = titles(w.step);
     let head = row![
-        text(format!("{:02}", w.step.number().unwrap_or(0))).font(label_font()).size(12).color(p.dim),
+        text(crate::theme::shown(format!("{:02}", w.step.number().unwrap_or(0))))
+            .font(label_font())
+            .size(12)
+            .color(p.dim),
         column![
             text(title).font(ui_bold()).size(32).color(p.text),
             text(sub).size(crate::theme::T_BODY).color(p.muted)
@@ -1716,7 +1723,11 @@ fn install_page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
         };
         steps = steps.push(column![
             row![
-                text(format!("{:02}", i + 1)).font(label_font()).size(crate::theme::T_LABEL).color(p.dim).width(30),
+                text(crate::theme::shown(format!("{:02}", i + 1)))
+                    .font(label_font())
+                    .size(crate::theme::T_LABEL)
+                    .color(p.dim)
+                    .width(30),
                 mark,
                 text(name.caps()).font(label_font()).size(12).color(c).width(220),
                 text(*what).size(crate::theme::T_SMALL).color(p.muted),

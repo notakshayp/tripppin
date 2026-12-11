@@ -40,7 +40,7 @@ pub fn heading<'a, M: 'a>(s: impl ToString, size: f32, p: &'static Palette) -> E
 }
 
 pub fn mono<'a, M: 'a>(s: impl ToString, size: f32, c: Color) -> El<'a, M> {
-    text(s.to_string()).font(label_font()).size(size).color(c).into()
+    text(crate::theme::shown(s.to_string())).font(label_font()).size(size).color(c).into()
 }
 
 /// A square status light.
@@ -401,13 +401,14 @@ pub fn icon<'a, M: 'a>(i: Icon, size: f32, c: Color) -> El<'a, M> {
 
 /// A tooltip in the Industrial style: inset ground, hairline, 12 px mono.
 pub fn tip<'a, M: 'a>(content: impl Into<El<'a, M>>, label: impl ToString, p: &'static Palette) -> El<'a, M> {
-    let words = container(text(label.to_string()).font(label_font()).size(theme::T_LABEL).color(p.text))
-        .padding(Padding::from([6, 10]))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.inset)),
-            border: border(p.line_strong),
-            ..Default::default()
-        });
+    let words =
+        container(text(crate::theme::shown(label.to_string())).font(label_font()).size(theme::T_LABEL).color(p.text))
+            .padding(Padding::from([6, 10]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.inset)),
+                border: border(p.line_strong),
+                ..Default::default()
+            });
     tooltip(content, words, tooltip::Position::Bottom).gap(6).into()
 }
 
