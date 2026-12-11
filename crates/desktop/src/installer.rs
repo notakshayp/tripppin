@@ -309,8 +309,8 @@ impl Wizard {
     }
 
     pub fn pass_problem(&self) -> Option<&'static str> {
-        if self.pass.chars().count() < install::MIN_PASSWORD {
-            Some("a few more characters")
+        if let Some(why) = install::password_problem(&self.pass) {
+            Some(why)
         } else if self.pass != self.pass2 {
             Some("the two passwords differ")
         } else {
@@ -1514,9 +1514,21 @@ fn you_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
         ]
         .spacing(24),
         row![
-            column![field("inst-pass", "Password", "", &w.pass, true, None, Msg::Pass, p), strength]
-                .spacing(8)
-                .width(Length::Fill),
+            column![
+                field(
+                    "inst-pass",
+                    "Password",
+                    "",
+                    &w.pass,
+                    true,
+                    bad(install::password_problem(&w.pass), w.pass.chars().count() >= install::MIN_PASSWORD),
+                    Msg::Pass,
+                    p
+                ),
+                strength
+            ]
+            .spacing(8)
+            .width(Length::Fill),
             field("inst-pass2", "Again", "", &w.pass2, true, p2note, Msg::Pass2, p),
         ]
         .spacing(24),
@@ -1864,6 +1876,10 @@ mod tests {
         assert!(w.can_next());
         w.pass2 = "different".into();
         assert!(!w.can_next());
+        // The live ISO's public password can't carry over to the installed system.
+        (w.pass, w.pass2) = ("tripppin".into(), "tripppin".into());
+        assert!(!w.can_next());
+        w.pass = "hunter22".into();
         w.pass2 = w.pass.clone();
         w.user = "Root!".into();
         assert!(!w.can_next());
