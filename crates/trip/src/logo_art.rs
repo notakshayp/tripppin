@@ -1,7 +1,7 @@
 //! `trip logo --art`: the mark drawn in characters, full screen. A field of drifting glyphs; the
 //! spark condenses out of it first (growing, never turning), then the ring draws itself round from
 //! its left end with a bright head, the field thins away, and the finished mark idles: it breathes,
-//! and every few seconds plays one of a few shows at random. Any key ends it.
+//! and every few seconds plays one of a few shows at random. Any key, click or mouse movement ends it.
 
 use crate::logo::{BOX, RING, along, in_spark, ring_at};
 use crossterm::{cursor, event, execute, queue, style, terminal};
@@ -10,10 +10,52 @@ use std::time::{Duration, Instant};
 
 const NOISE: &[char] = &['0', '1', '<', '>', '/', '\\', '|', '{', '}', '[', ']', '#', '%', '&', '*', '+', '=', '?'];
 const RAMP: &[char] = &[' ', '.', ':', '-', '=', '+', '*', '#', '%', '@'];
-const INK: (f64, f64, f64) = (226.0, 232.0, 226.0);
-const DIM: (f64, f64, f64) = (70.0, 78.0, 74.0);
-const GREEN: (f64, f64, f64) = (87.0, 217.0, 154.0);
-const GLOW: (f64, f64, f64) = (200.0, 250.0, 222.0);
+type Rgb = (f64, f64, f64);
+
+/// The colours of one run: the screen, the mark's ink, faint field glyphs, the accent and its tint.
+#[derive(Clone, Copy)]
+struct Theme {
+    bg: Rgb,
+    ink: Rgb,
+    dim: Rgb,
+    green: Rgb,
+    glow: Rgb,
+}
+
+fn rgb(hex: u32) -> Rgb {
+    (f64::from(hex >> 16 & 255), f64::from(hex >> 8 & 255), f64::from(hex & 255))
+}
+
+impl Theme {
+    /// From Settings -> Appearance (`appearance.json`): light or dark, and the signal colour.
+    fn load() -> Theme {
+        let v = std::fs::read_to_string(crate::paths::config_dir().join("appearance.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .unwrap_or_default();
+        let light = v["mode"].as_str() == Some("light");
+        let signal = v["signal"].as_u64().map_or(0, |i| (i as usize).min(crate::idle::SIGNALS.len() - 1));
+        Theme::new(light, signal)
+    }
+
+    fn new(light: bool, signal: usize) -> Theme {
+        let mut accent = crate::idle::SIGNALS[signal].1;
+        // Bone vanishes on paper: the desktop uses near-black there too.
+        if light && signal == 4 {
+            accent = 0x121212;
+        }
+        let green = rgb(accent);
+        let (bg, ink, dim) = if light {
+            (rgb(0xe6e3dc), rgb(0x121212), rgb(0x5f5c56))
+        } else {
+            (rgb(0x101010), rgb(0xe8e4dc), rgb(0x8f8c85))
+        };
+        // The tint moves away from the page: lighter on dark, deeper on paper.
+        let glow = mix(green, if light { (0.0, 0.0, 0.0) } else { (255.0, 255.0, 255.0) }, 0.55);
+        // Field glyphs are faint: pull the dim colour well into the background.
+        Theme { bg, ink, dim: mix(bg, dim, 0.45), green, glow }
+    }
+}
 
 // Timeline, in seconds.
 const SPARK_IN: (f64, f64) = (0.5, 1.5);
@@ -30,7 +72,7 @@ fn span(t: f64, (a, b): (f64, f64)) -> f64 {
     ((t - a) / (b - a)).clamp(0.0, 1.0)
 }
 
-fn mix(a: (f64, f64, f64), b: (f64, f64, f64), t: f64) -> (f64, f64, f64) {
+fn mix(a: Rgb, b: Rgb, t: f64) -> Rgb {
     let t = t.clamp(0.0, 1.0);
     (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
 }
@@ -127,14 +169,17 @@ fn show_at(idle: f64, seed: u32) -> (Show, f64) {
     (SHOWS[k], (idle - n as f64 * CYCLE_SECS) / SHOW_SECS)
 }
 
+#[allow(non_snake_case)]
 /// One frame at `t` seconds, as (glyph, colour) per cell. `asp` is a cell's height over its width.
 fn frame(
     t: f64,
     (cols, rows, asp): (usize, usize, f64),
     mark: &[Cell],
+    th: Theme,
     sparks: &[Vec<Cell>],
     seed: u32,
-) -> Vec<(char, (f64, f64, f64))> {
+) -> Vec<(char, Rgb)> {
+    let Theme { ink: INK, dim: DIM, green: GREEN, glow: GLOW, .. } = th;
     let tick = (t * 14.0) as u32;
     let field = 1.0 - span(t, FIELD_OUT);
     let field_in = span(t, (0.0, 0.5));
@@ -241,7 +286,14 @@ fn frame(
 pub fn run(secs: Option<f64>) -> io::Result<()> {
     let mut out = io::stdout();
     terminal::enable_raw_mode()?;
-    execute!(out, terminal::EnterAlternateScreen, cursor::Hide, terminal::Clear(terminal::ClearType::All))?;
+    execute!(
+        out,
+        terminal::EnterAlternateScreen,
+        event::EnableMouseCapture,
+        cursor::Hide,
+        terminal::Clear(terminal::ClearType::All)
+    )?;
+    let th = Theme::load();
     let start = Instant::now();
     let result = (|| -> io::Result<()> {
         let mut size = (0, 0);
@@ -267,13 +319,22 @@ pub fn run(secs: Option<f64>) -> io::Result<()> {
             if secs.is_some_and(|s| t >= s) {
                 return Ok(());
             }
-            let cells = frame(t, (cols, rows, asp), &mark, &sparks, seed);
+            let cells = frame(t, (cols, rows, asp), &mark, th, &sparks, seed);
             for r in 0..rows {
                 queue!(out, cursor::MoveTo(0, r as u16))?;
                 let mut last = None;
+                let mut last_bg = None;
                 for c in 0..cols {
                     let (g, (cr, cg, cb)) = cells[r * cols + c];
                     let rgb = (cr as u8, cg as u8, cb as u8);
+                    if last_bg != Some(th.bg) {
+                        let (br, bg, bb) = th.bg;
+                        queue!(
+                            out,
+                            style::SetBackgroundColor(style::Color::Rgb { r: br as u8, g: bg as u8, b: bb as u8 })
+                        )?;
+                        last_bg = Some(th.bg);
+                    }
                     if g != ' ' && last != Some(rgb) {
                         queue!(out, style::SetForegroundColor(style::Color::Rgb { r: rgb.0, g: rgb.1, b: rgb.2 }))?;
                         last = Some(rgb);
@@ -282,12 +343,15 @@ pub fn run(secs: Option<f64>) -> io::Result<()> {
                 }
             }
             out.flush()?;
-            if event::poll(Duration::from_millis(33))? && matches!(event::read()?, event::Event::Key(_)) {
-                return Ok(());
+            if event::poll(Duration::from_millis(33))? {
+                // Any key, click, scroll or mouse movement ends it; a resize just redraws.
+                if let event::Event::Key(_) | event::Event::Mouse(_) = event::read()? {
+                    return Ok(());
+                }
             }
         }
     })();
-    execute!(out, style::ResetColor, cursor::Show, terminal::LeaveAlternateScreen)?;
+    execute!(out, style::ResetColor, event::DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen)?;
     terminal::disable_raw_mode()?;
     result
 }
@@ -303,7 +367,7 @@ mod tests {
         assert!(m.iter().any(|c| c.ring > 0.5));
         // The spark is drawn before the ring: at the end of its grow-in, no ring yet.
         let sparks: Vec<Vec<Cell>> = (0..=4).map(|k| sample(60, 36, 2.0, k as f64 / 4.0)).collect();
-        let f = frame(SPARK_IN.0 + 0.2, (60, 36, 2.0), &m, &sparks, 1);
+        let f = frame(SPARK_IN.0 + 0.2, (60, 36, 2.0), &m, Theme::new(false, 1), &sparks, 1);
         assert!(f.iter().zip(&m).filter(|(_, c)| c.ring > 0.5).all(|((g, _), _)| *g == ' ' || NOISE.contains(g)));
     }
 

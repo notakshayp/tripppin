@@ -11,6 +11,7 @@ pub mod caps;
 pub mod daemon;
 pub mod diag;
 pub mod dictate;
+pub mod idle;
 pub mod install;
 pub mod jobs;
 pub mod logo;

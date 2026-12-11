@@ -1,0 +1,22 @@
+#!/bin/sh
+# Idle watcher for the session: the logo screensaver after a while, the lock after longer, and a
+# lock before sleep. The minutes come from Settings -> Display (~/.config/tripppin/idle.conf);
+# 0 turns one off. Fullscreen windows (video, the live installer) inhibit idle through Hyprland.
+screensaver=5
+lock=10
+conf="${XDG_CONFIG_HOME:-$HOME/.config}/tripppin/idle.conf"
+[ -r "$conf" ] && . "$conf"
+
+# Restarting for new settings: stop the old watcher first.
+pkill -x swayidle 2>/dev/null
+
+set --
+if [ "$screensaver" -gt 0 ] 2>/dev/null; then
+	set -- "$@" timeout "$((screensaver * 60))" \
+		'kitty --class tripppin-screensaver --start-as=fullscreen trip logo --art' \
+		resume 'hyprctl dispatch closewindow class:tripppin-screensaver'
+fi
+if [ "$lock" -gt 0 ] 2>/dev/null; then
+	set -- "$@" timeout "$((lock * 60))" 'tripppin-desktop lock'
+fi
+exec swayidle -w "$@" before-sleep 'tripppin-desktop lock'
