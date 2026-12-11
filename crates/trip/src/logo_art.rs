@@ -44,7 +44,8 @@ impl Theme {
         if light && signal == 4 {
             accent = 0x121212;
         }
-        let green = rgb(accent);
+        // On paper a bright accent washes out: deepen it (spark green becomes about #1f6b45).
+        let green = if light { mix(rgb(accent), (0.0, 0.0, 0.0), 0.55) } else { rgb(accent) };
         let (bg, ink, dim) = if light {
             (rgb(0xe6e3dc), rgb(0x121212), rgb(0x5f5c56))
         } else {
