@@ -127,6 +127,8 @@ struct Host {
     scroll: i32,
     /// The lowest row a web widget (drawn by `tripppin-widgets`) reaches.
     web_low: i32,
+    /// Windows cover the focused desktop: the widgets are closed until it is empty again.
+    covered: bool,
 }
 
 #[to_layer_message(multi)]
@@ -142,6 +144,7 @@ enum Msg {
     Hit(String, chart::Hit),
     Hover(String, bool),
     Scroll(i32),
+    Covered(bool),
     DragStart(String, Zone),
     DragPoll,
     DragEnd,
@@ -178,6 +181,7 @@ impl Host {
             drag: None,
             scroll: 0,
             web_low: 0,
+            covered: webwidget::desktop_covered(),
         };
         let t = h.sync();
         (h, t)
@@ -212,6 +216,9 @@ impl Host {
 
     /// Moves the canvas by `dy` pixels (within its length) and puts the widgets where it shows them.
     fn scroll_by(&mut self, dy: i32) -> Task<Msg> {
+        if self.covered {
+            return Task::none();
+        }
         let to = (self.scroll + dy).clamp(0, self.max_scroll());
         if to == self.scroll {
             return Task::none();
@@ -226,6 +233,7 @@ impl Host {
         if let Some(p) = trip_web_scroll_file() {
             let _ = std::fs::write(p, self.scroll.to_string());
         }
+        crate::shell::signal_shell(&format!("desk-scroll {}", self.scroll));
         if self.legacy.is_running() {
             crate::shell::signal_widgets_web("scroll");
         }
@@ -241,7 +249,8 @@ impl Host {
         self.legacy.want(all.iter().any(|w| w.kind == Kind::Web && !w.hidden));
         self.web_low =
             all.iter().filter(|w| w.kind == Kind::Web && !w.hidden).map(|w| w.y + w.h as i32).max().unwrap_or(0);
-        let want: Vec<WebWidget> = all.into_iter().filter(|w| w.kind != Kind::Web && !w.hidden).collect();
+        let shown = !self.covered || self.arranging.is_some();
+        let want: Vec<WebWidget> = all.into_iter().filter(|w| shown && w.kind != Kind::Web && !w.hidden).collect();
         let mut tasks = Vec::new();
         let gone: Vec<String> = self.live.keys().filter(|id| !want.iter().any(|w| &w.id == *id)).cloned().collect();
         for id in gone {
@@ -518,6 +527,12 @@ fn update(h: &mut Host, m: Msg) -> Task<Msg> {
     match m {
         Msg::Bg(ev) => return background(h, ev),
         Msg::Poll => return h.sync(),
+        Msg::Covered(c) => {
+            if c != h.covered {
+                h.covered = c;
+                return h.sync();
+            }
+        }
         Msg::Look => {
             h.mode = Mode::load();
             h.signal = theme::load_signal();
@@ -988,10 +1003,17 @@ fn hypr_events() -> impl iced::futures::Stream<Item = Msg> {
     iced::stream::channel(8, async |mut out: iced::futures::channel::mpsc::Sender<Msg>| {
         let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<Msg>();
         std::thread::spawn(move || {
+            let mut covered = webwidget::desktop_covered();
             hypr::listen_lines(|line| {
                 let t = line.trim();
                 let m = if t == "submap>>arrange" {
                     Some(Msg::Arrange)
+                } else if webwidget::desktop_event(t) {
+                    let now = webwidget::desktop_covered();
+                    (now != covered).then(|| {
+                        covered = now;
+                        Msg::Covered(now)
+                    })
                 } else if t.starts_with("monitor") || t == "configreloaded>>" {
                     Some(Msg::Bounds(webwidget::desktop_bounds()))
                 } else {

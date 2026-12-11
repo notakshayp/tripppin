@@ -56,6 +56,7 @@ pub struct Host {
     /// The lowest cell row any widget (of any kind) reaches.
     low: Cell<i32>,
     bounds: Cell<Bounds>,
+    covered: Cell<bool>,
 }
 
 fn theme_css(theme: &str, signal: usize) -> String {
@@ -158,6 +159,7 @@ impl Host {
             type_vars: RefCell::new(String::new()),
             low: Cell::new(0),
             bounds: Cell::new(webwidget::desktop_bounds()),
+            covered: Cell::new(webwidget::desktop_covered()),
         })
     }
 
@@ -254,8 +256,22 @@ impl Host {
             });
         }
         live.view.load_uri(&format!("tripppin://{id}/index.html"));
-        live.win.present();
+        if !self.covered.get() {
+            live.win.present();
+        }
         self.live.borrow_mut().insert(id, live);
+    }
+
+    /// Widgets show only on the widget screen: unmap them while windows cover the desktop.
+    fn set_covered(&self, covered: bool) {
+        self.covered.set(covered);
+        for l in self.live.borrow().values() {
+            if covered {
+                l.win.set_visible(false);
+            } else {
+                l.win.present();
+            }
+        }
     }
 
     fn destroy(&self, id: &str) {
@@ -420,6 +436,7 @@ enum HostEvent {
     Look,
     Scroll,
     Bounds(Bounds),
+    Covered(bool),
 }
 
 /// Control socket requests (arrange toggle or live look reload from Settings / Shell).
@@ -451,6 +468,7 @@ fn sock_events(tx: async_channel::Sender<HostEvent>) {
 fn hypr_events(tx: async_channel::Sender<HostEvent>) {
     std::thread::spawn(move || {
         use std::io::BufRead;
+        let mut covered = webwidget::desktop_covered();
         loop {
             let path = std::env::var_os("XDG_RUNTIME_DIR")
                 .zip(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE"))
@@ -460,6 +478,15 @@ fn hypr_events(tx: async_channel::Sender<HostEvent>) {
             {
                 for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
                     let t = line.trim();
+                    if webwidget::desktop_event(t) {
+                        let now = webwidget::desktop_covered();
+                        if now != covered {
+                            covered = now;
+                            if tx.send_blocking(HostEvent::Covered(now)).is_err() {
+                                return;
+                            }
+                        }
+                    }
                     if t.starts_with("monitor") || t == "configreloaded>>" {
                         let b = webwidget::desktop_bounds();
                         if tx.send_blocking(HostEvent::Bounds(b)).is_err() {
@@ -531,6 +558,7 @@ pub fn run() -> ExitCode {
                     HostEvent::Look => h.apply_look(true),
                     HostEvent::Scroll => h.rescroll(),
                     HostEvent::Bounds(b) => h.update_bounds(b),
+                    HostEvent::Covered(c) => h.set_covered(c),
                 }
             }
         });

@@ -79,6 +79,33 @@ pub fn desktop_bounds() -> Bounds {
     Bounds::default()
 }
 
+/// True for the Hyprland events after which the focused desktop may have gained or lost windows.
+pub fn desktop_event(line: &str) -> bool {
+    let name = line.split(">>").next().unwrap_or_default();
+    matches!(
+        name,
+        "workspace" | "workspacev2" | "focusedmon" | "openwindow" | "closewindow" | "movewindow" | "movewindowv2"
+    )
+}
+
+/// Reads the window count out of `hyprctl activeworkspace -j`.
+pub fn parse_windows(json: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(json).ok()?["windows"].as_u64()
+}
+
+/// Whether windows cover the focused desktop, so the widgets (which belong on the empty widget
+/// screen) should be hidden. `false` when Hyprland cannot be asked.
+pub fn desktop_covered() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::quiet::{self, Limited};
+        if let Ok(o) = quiet::command("hyprctl").args(["activeworkspace", "-j"]).out() {
+            return parse_windows(&String::from_utf8_lossy(&o.stdout)).is_some_and(|n| n > 0);
+        }
+    }
+    false
+}
+
 /// A command a widget may run by name through `tripppin.run(name)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cmd {
@@ -862,6 +889,14 @@ mod tests {
         };
         let (x, y) = place(&[a], 8, 4, DESK_COLS);
         assert!(x >= 9 || y >= 6);
+    }
+
+    #[test]
+    fn reads_window_counts_and_events() {
+        assert_eq!(parse_windows(r#"{"id":1,"windows":2}"#), Some(2));
+        assert_eq!(parse_windows("nope"), None);
+        assert!(desktop_event("openwindow>>80a,1,x,y"));
+        assert!(!desktop_event("activewindow>>x,y"));
     }
 
     #[test]
