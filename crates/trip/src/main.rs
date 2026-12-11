@@ -29,6 +29,18 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Check a widget (an id, a folder or a widget.json): validate it, read its data sources once,
+    /// and draw a PNG preview with the live data. Exits 0 when fine, 1 on errors, 2 for bad arguments.
+    Check {
+        /// A widget id or title, or the path of its folder or widget.json.
+        widget: String,
+        /// Where to save the preview (default: ~/.cache/tripppin/check/<id>.png).
+        #[arg(long, value_name = "FILE")]
+        png: Option<std::path::PathBuf>,
+        /// Skip the preview.
+        #[arg(long)]
+        no_preview: bool,
+    },
     /// Ask one question and print the answer (for scripts and testing).
     #[command(hide = true)]
     Ask {
@@ -163,6 +175,21 @@ struct HwReport<'a> {
     recommended: Option<&'a Tier>,
 }
 
+/// `trip check`: prints the report and exits 0 (fine), 1 (errors) or 2 (no such widget).
+fn check(arg: &str, png: Option<std::path::PathBuf>, no_preview: bool) -> Result<()> {
+    let (w, script) = match trip::check::resolve(arg) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("trip check: {e}");
+            std::process::exit(2);
+        }
+    };
+    let png = (!no_preview).then(|| png.unwrap_or_else(|| trip::check::preview_path(&w.id)));
+    let report = trip::check::run(&w, &script, png.as_deref());
+    print!("{}", report.text());
+    std::process::exit(if report.ok() { 0 } else { 1 });
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if cli.debug {
@@ -171,6 +198,7 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Debug(cmd) => debug(cmd),
         Command::Hw { json } => hw(json),
+        Command::Check { widget, png, no_preview } => check(&widget, png, no_preview),
         Command::Doctor { export } => doctor::run(export),
         Command::Ask { words } => ask(&words.join(" ")),
         Command::Do { words } => agent::once(&words.join(" ")),

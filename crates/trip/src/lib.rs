@@ -8,6 +8,7 @@ pub mod apps;
 pub mod automations;
 pub mod builtins;
 pub mod caps;
+pub mod check;
 pub mod daemon;
 pub mod diag;
 pub mod dictate;

@@ -687,19 +687,28 @@ pub fn run(name: &str, a: &Value, _cancel: &AtomicBool, _ui: &mut dyn Ui) -> Str
                 Err(e) => format!("Error: rc-service didn't start: {e}"),
             }
         }
-        "widget_create" | "widget_update" => match widget_spec_of(a).and_then(|spec| webwidget::create_native(&spec)) {
-            Ok(w) => format!(
-                "Put the {} widget \"{}\" on the desktop ({}x{} cells at {},{}; {}). The person can move and resize it \
-in arrange mode (Settings, Widgets). Check widget_logs in a few seconds for errors.",
-                w.kind.name(),
-                w.title,
-                w.w,
-                w.h,
-                w.x,
-                w.y,
-                desk_size()
-            ),
+        "widget_create" | "widget_update" => match widget_spec_of(a) {
             Err(e) => format!("Error: {e}"),
+            Ok(spec) => match webwidget::create_native(&spec) {
+                Err(e) => format!("Error: {e}"),
+                Ok(w) => {
+                    // The same check `trip check` runs: real data from each source, the render, and a picture.
+                    let report = crate::check::run(&w, &spec.script, Some(&crate::check::preview_path(&w.id)));
+                    let fix = if report.ok() { "" } else { "Fix the errors above with widget_update. " };
+                    format!(
+                        "Put the {} widget \"{}\" on the desktop ({}x{} cells at {},{}; {}). The person can move and \
+resize it in arrange mode (Settings, Widgets). Check result:\n{}{fix}",
+                        w.kind.name(),
+                        w.title,
+                        w.w,
+                        w.h,
+                        w.x,
+                        w.y,
+                        desk_size(),
+                        report.text()
+                    )
+                }
+            },
         },
         "widget_remove" => {
             if webwidget::remove(s(a, "name")) {
