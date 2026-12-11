@@ -108,6 +108,8 @@ struct Arranging {
     panel: bool,
     catalog: Vec<builtins::Entry>,
     confirm: Option<String>,
+    /// Widgets moved or resized since arrange began (saved again on the way out).
+    touched: Vec<String>,
 }
 
 struct Host {
@@ -327,11 +329,20 @@ impl Host {
     }
 
     fn rebuild_frames(&mut self) {
-        let frames: Vec<Frame> = webwidget::load_placed_in(self.bounds)
+        let all = webwidget::load_placed_in(self.bounds);
+        let shown: Vec<WebWidget> = all.into_iter().filter(|w| !w.hidden).collect();
+        let old = self.arranging.as_mut().map(|a| std::mem::take(&mut a.frames)).unwrap_or_default();
+        // Frames keep their order and the place the pointer left them (the folder watch must not
+        // shuffle them under a drag: a frame is found by index while it is held).
+        let mut frames: Vec<Frame> = old
             .into_iter()
-            .filter(|w| !w.hidden)
-            .map(|w| Frame { id: w.id.clone(), title: w.title.clone(), cells: self.clamp(cells(&w)) })
+            .filter_map(|f| shown.iter().find(|w| w.id == f.id).map(|w| Frame { title: w.title.clone(), ..f }))
             .collect();
+        for w in &shown {
+            if !frames.iter().any(|f| f.id == w.id) {
+                frames.push(Frame { id: w.id.clone(), title: w.title.clone(), cells: self.clamp(cells(w)) });
+            }
+        }
         let catalog = builtins::catalog();
         if let Some(a) = &mut self.arranging {
             a.frames = frames;
@@ -344,8 +355,14 @@ impl Host {
     fn enter_arrange(&mut self) -> Task<Msg> {
         let overlay = Id::unique();
         self.surfaces.insert(overlay, (Kind2::Overlay, String::new()));
-        self.arranging =
-            Some(Arranging { overlay, frames: Vec::new(), panel: false, catalog: Vec::new(), confirm: None });
+        self.arranging = Some(Arranging {
+            overlay,
+            frames: Vec::new(),
+            panel: false,
+            catalog: Vec::new(),
+            confirm: None,
+            touched: Vec::new(),
+        });
         self.rebuild_frames();
         Task::done(Msg::NewLayerShell {
             settings: NewLayerShellSettings {
@@ -363,6 +380,12 @@ impl Host {
 
     fn leave_arrange(&mut self) -> Task<Msg> {
         let Some(a) = self.arranging.take() else { return Task::none() };
+        // Whatever a frame shows is what is kept, even if its drop was never seen.
+        for f in &a.frames {
+            if a.touched.contains(&f.id) && webwidget::read(&f.id).is_some_and(|m| cells(&m) != f.cells) {
+                self.save_cells(&f.id, f.cells);
+            }
+        }
         self.surfaces.remove(&a.overlay);
         window::close(a.overlay)
     }
@@ -644,6 +667,9 @@ fn on_arrange(h: &mut Host, a: Ar) -> Task<Msg> {
             let busy = ar.frames.iter().enumerate().any(|(j, f)| j != i && f.cells.overlaps(target));
             if !busy && let Some(f) = ar.frames.get_mut(i) {
                 f.cells = target;
+                if !ar.touched.contains(&f.id) {
+                    ar.touched.push(f.id.clone());
+                }
             }
         }
         Ar::Drop(i) => {
