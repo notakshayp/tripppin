@@ -1,7 +1,7 @@
 //! `trip logo --art`: the mark drawn in characters, full screen. A field of drifting glyphs; the
 //! spark condenses out of it first (growing, never turning), then the ring draws itself round from
-//! its left end with a bright head, the field thins away, and the finished mark idles: a slow
-//! light sweeps the ring and the spark breathes. Any key ends it.
+//! its left end with a bright head, the field thins away, and the finished mark idles: it breathes,
+//! and every few seconds plays one of a few shows at random. Any key ends it.
 
 use crate::logo::{BOX, RING, along, in_spark, ring_at};
 use crossterm::{cursor, event, execute, queue, style, terminal};
@@ -19,7 +19,7 @@ const GLOW: (f64, f64, f64) = (200.0, 250.0, 222.0);
 const SPARK_IN: (f64, f64) = (0.5, 1.5);
 const RING_IN: (f64, f64) = (1.3, 2.9);
 const FIELD_OUT: (f64, f64) = (2.6, 3.6);
-const IDLE: f64 = 3.6;
+const IDLE: f64 = 3.4;
 
 fn ease(t: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
@@ -101,8 +101,40 @@ fn ramp(cover: f64) -> char {
     RAMP[((cover.clamp(0.0, 1.0) * (RAMP.len() - 1) as f64).round() as usize).min(RAMP.len() - 1)]
 }
 
-/// One frame at `t` seconds, as (glyph, colour) per cell.
-fn frame(t: f64, cols: usize, rows: usize, mark: &[Cell], sparks: &[Vec<Cell>]) -> Vec<(char, (f64, f64, f64))> {
+/// The idle shows, one at a time in random order: a light runs round the ring, a ripple leaves
+/// the spark, the mark scrambles and resettles, the spark flares, or a light rain falls behind.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Show {
+    Sweep,
+    Ripple,
+    Scramble,
+    Flare,
+    Rain,
+}
+const SHOWS: [Show; 5] = [Show::Sweep, Show::Ripple, Show::Scramble, Show::Flare, Show::Rain];
+/// Each show lasts this long, then the mark rests (breathing) before the next.
+const SHOW_SECS: f64 = 2.6;
+const CYCLE_SECS: f64 = 5.0;
+
+/// Which show runs in idle cycle `n` (never the same twice in a row), and how far through it is (0 to 1, or more while resting).
+fn show_at(idle: f64, seed: u32) -> (Show, f64) {
+    let n = (idle / CYCLE_SECS) as u32;
+    let pick = |k: u32| (hash(seed, k, 99) as usize) % SHOWS.len();
+    let (mut now, prev) = (pick(n), if n > 0 { pick(n - 1) } else { usize::MAX });
+    if now == prev {
+        now = (now + 1) % SHOWS.len();
+    }
+    (SHOWS[now], (idle - n as f64 * CYCLE_SECS) / SHOW_SECS)
+}
+
+/// One frame at `t` seconds, as (glyph, colour) per cell. `asp` is a cell's height over its width.
+fn frame(
+    t: f64,
+    (cols, rows, asp): (usize, usize, f64),
+    mark: &[Cell],
+    sparks: &[Vec<Cell>],
+    seed: u32,
+) -> Vec<(char, (f64, f64, f64))> {
     let tick = (t * 14.0) as u32;
     let field = 1.0 - span(t, FIELD_OUT);
     let field_in = span(t, (0.0, 0.5));
@@ -110,47 +142,91 @@ fn frame(t: f64, cols: usize, rows: usize, mark: &[Cell], sparks: &[Vec<Cell>]) 
     let spark = &sparks[((grow * (sparks.len() - 1) as f64).round() as usize).min(sparks.len() - 1)];
     let drawn = ease(span(t, RING_IN));
     let idle = (t - IDLE).max(0.0);
-    // The idle sweep: a band of light that goes round the ring every 4 s, resting in between.
-    let sweep = (idle / 4.0).fract() * 1.6 - 0.3;
+    let (show, u) = if t >= IDLE { show_at(idle, seed) } else { (Show::Sweep, 2.0) };
+    let on = (0.0..1.0).contains(&u);
     let breath = 0.5 + 0.5 * (idle * std::f64::consts::TAU / 3.2).sin();
     let (scx, scy) = centre(&sparks[sparks.len() - 1], cols);
+    let far = ((cols as f64).powi(2) + (rows as f64 * asp).powi(2)).sqrt();
     (0..rows * cols)
         .map(|i| {
             let (r, c) = (i / cols, i % cols);
             let m = mark[i];
             let s = spark[i].spark;
+            // Distance from the spark in cell widths, and the shows' light on this cell.
+            let d = ((c as f64 - scx).powi(2) + ((r as f64 - scy) * asp).powi(2)).sqrt();
+            let wave = |front: f64, width: f64| (1.0 - ((d - front).abs() / width)).clamp(0.0, 1.0);
+            let scramble = on && show == Show::Scramble && wave(u * far, 4.0) > 0.0;
+            let ripple = if on && show == Show::Ripple { wave(ease(u) * far * 0.9, 1.6) * (1.0 - u) } else { 0.0 };
             if s > 0.05 {
-                // The spark: condensing out of the field, then breathing in green.
-                let flick = if grow < 1.0 && hash(c as u32, r as u32, tick).is_multiple_of(3) {
+                let noisy = (grow < 1.0 && hash(c as u32, r as u32, tick).is_multiple_of(3)) || scramble;
+                let glyph = if noisy {
                     NOISE[(hash(r as u32, c as u32, tick) as usize) % NOISE.len()]
                 } else {
                     ramp(0.35 + 0.65 * s)
                 };
-                let lit = 0.15 * breath * (idle > 0.0) as u8 as f64;
-                return (flick, mix(GREEN, GLOW, lit + (1.0 - grow) * 0.5));
+                let flare = if on && show == Show::Flare { (1.0 - (u * 2.0 - 1.0).abs()) * 0.8 } else { 0.0 };
+                let lit = if t >= IDLE { 0.25 * breath } else { 0.0 };
+                return (glyph, mix(GREEN, GLOW, lit + flare + (1.0 - grow) * 0.5 + ripple));
             }
             if m.ring > 0.05 && m.at <= drawn {
                 let behind = drawn - m.at;
                 let head = if drawn < 1.0 { (1.0 - behind / 0.12).clamp(0.0, 1.0) } else { 0.0 };
-                let swept = if idle > 0.0 { (1.0 - ((m.at - sweep).abs() / 0.12)).clamp(0.0, 1.0) } else { 0.0 };
-                let glyph = if head > 0.6 && hash(c as u32, r as u32, tick).is_multiple_of(2) {
+                let swept = if on && show == Show::Sweep {
+                    (1.0 - ((m.at - (u * 1.3 - 0.15)).abs() / 0.1)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let glyph = if (head > 0.6 && hash(c as u32, r as u32, tick).is_multiple_of(2)) || scramble {
                     NOISE[(hash(c as u32, r as u32, tick + 7) as usize) % NOISE.len()]
+                } else if swept > 0.4 {
+                    '@'
                 } else {
                     ramp(0.3 + 0.7 * m.ring)
                 };
-                let col = mix(mix(INK, GREEN, head), GLOW, swept * 0.55);
+                let rest = if t >= IDLE { 0.82 + 0.18 * breath } else { 1.0 };
+                let base = mix(INK, GREEN, head.max(swept).max(ripple * 0.8));
+                let col = mix(
+                    (base.0 * rest, base.1 * rest, base.2 * rest),
+                    GLOW,
+                    swept * 0.6 + if scramble { 0.4 } else { 0.0 },
+                );
                 return (glyph, col);
             }
-            // The field: drifting glyphs that thin away once the mark is whole, densest near the spark.
-            let dx = (c as f64 - scx) / cols as f64;
-            let dy = (r as f64 - scy) / rows as f64;
-            let near = (1.0 - (dx * dx + dy * dy).sqrt() * 1.6).clamp(0.0, 1.0);
+            // Empty space: the opening field, then whatever the idle show draws there.
+            if on {
+                match show {
+                    Show::Ripple if ripple > 0.3 => return ('·', mix(DIM, GREEN, ripple)),
+                    Show::Flare => {
+                        let reach = (1.0 - (u * 2.0 - 1.0).abs()) * cols as f64 * 0.22;
+                        let (dx, dy) = ((c as f64 - scx).abs(), (r as f64 - scy).abs() * asp);
+                        if dy < 0.6 && dx < reach {
+                            return ('─', mix(GREEN, DIM, dx / reach.max(1.0)));
+                        }
+                        if dx < 0.6 && dy < reach * 0.6 {
+                            return ('│', mix(GREEN, DIM, dy / (reach * 0.6).max(1.0)));
+                        }
+                    }
+                    Show::Rain => {
+                        // A few columns of falling glyphs, sparse and dim.
+                        if hash(c as u32, seed, 5).is_multiple_of(9) {
+                            let speed = 10.0 + (hash(c as u32, 3, seed) % 8) as f64;
+                            let head = (u * (rows as f64 + 12.0) * speed / 12.0) % (rows as f64 + 12.0);
+                            let k = head - r as f64;
+                            if (0.0..8.0).contains(&k) {
+                                let g = NOISE[(hash(c as u32, r as u32, tick) as usize) % NOISE.len()];
+                                return (g, mix(GREEN, DIM, k / 8.0 + u * 0.4));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let near = (1.0 - d / far * 2.2).clamp(0.0, 1.0);
             let drift = (r as u32).wrapping_add(tick / 3);
             let h = hash(c as u32, drift, tick / 2);
-            let keep = field * field_in * (0.10 + 0.25 * near);
+            let keep = field * field_in * (0.03 + 0.12 * near);
             if (h % 1000) as f64 / 1000.0 < keep {
-                let glyph = NOISE[(h as usize >> 8) % NOISE.len()];
-                (glyph, mix(DIM, GREEN, near * 0.35 * field))
+                (NOISE[(h as usize >> 8) % NOISE.len()], mix(DIM, GREEN, near * 0.3 * field))
             } else {
                 (' ', DIM)
             }
@@ -166,6 +242,8 @@ pub fn run(secs: Option<f64>) -> io::Result<()> {
     let start = Instant::now();
     let result = (|| -> io::Result<()> {
         let mut size = (0, 0);
+        let mut asp = 2.0;
+        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.subsec_nanos());
         let (mut mark, mut sparks) = (Vec::new(), Vec::new());
         loop {
             // The window may still be growing to full screen: follow its size.
@@ -173,7 +251,7 @@ pub fn run(secs: Option<f64>) -> io::Result<()> {
             if now != size {
                 size = now;
                 let (cols, rows) = (now.0 as usize, now.1 as usize);
-                let asp = terminal::window_size()
+                asp = terminal::window_size()
                     .ok()
                     .filter(|w| w.width > 0 && w.height > 0)
                     .map_or(2.0, |w| (w.height as f64 / rows as f64) / (w.width as f64 / cols as f64));
@@ -186,7 +264,7 @@ pub fn run(secs: Option<f64>) -> io::Result<()> {
             if secs.is_some_and(|s| t >= s) {
                 return Ok(());
             }
-            let cells = frame(t, cols, rows, &mark, &sparks);
+            let cells = frame(t, (cols, rows, asp), &mark, &sparks, seed);
             for r in 0..rows {
                 queue!(out, cursor::MoveTo(0, r as u16))?;
                 let mut last = None;
@@ -222,7 +300,14 @@ mod tests {
         assert!(m.iter().any(|c| c.ring > 0.5));
         // The spark is drawn before the ring: at the end of its grow-in, no ring yet.
         let sparks: Vec<Vec<Cell>> = (0..=4).map(|k| sample(60, 36, 2.0, k as f64 / 4.0)).collect();
-        let f = frame(SPARK_IN.0 + 0.2, 60, 36, &m, &sparks);
+        let f = frame(SPARK_IN.0 + 0.2, (60, 36, 2.0), &m, &sparks, 1);
         assert!(f.iter().zip(&m).filter(|(_, c)| c.ring > 0.5).all(|((g, _), _)| *g == ' ' || NOISE.contains(g)));
+    }
+
+    #[test]
+    fn idle_shows_vary_and_never_repeat_back_to_back() {
+        let picks: Vec<Show> = (0..40).map(|n| show_at(n as f64 * CYCLE_SECS + 0.1, 12345).0).collect();
+        assert!(picks.windows(2).all(|w| w[0] != w[1]));
+        assert!(SHOWS.iter().all(|s| picks.contains(s)));
     }
 }
