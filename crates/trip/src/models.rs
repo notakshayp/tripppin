@@ -447,14 +447,15 @@ fn systemctl(verb: &str) -> Result<()> {
     } else {
         ("rc-service", vec![SERVICE.trim_end_matches(".service"), verb])
     };
-    let mut cmd = if program == "rc-service" && crate::quiet::my_uid() != 0 {
-        let mut c = crate::quiet::command("doas");
-        c.args(["-n", program]);
-        c
+    let mut cmd = if program == "rc-service" {
+        // Through the root helper (no password; tripppin-llm is on its list).
+        crate::rootcmd::command(&["service", args[0], args[1]])
     } else {
-        crate::quiet::command(program)
+        let mut c = crate::quiet::command(program);
+        c.args(&args);
+        c
     };
-    let out = crate::quiet::run(cmd.args(&args), Duration::from_secs(90))
+    let out = crate::quiet::run(&mut cmd, Duration::from_secs(90))
         .with_context(|| format!("couldn't {verb} the model service"))?;
     if out.status.success() {
         Ok(())

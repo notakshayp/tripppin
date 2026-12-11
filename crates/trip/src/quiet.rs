@@ -36,7 +36,8 @@ pub fn my_uid() -> u32 {
 }
 
 /// `bin` as administrator: directly when already root, else `doas -n` (never asks for a
-/// password; the commands we use are allowed in doas.conf, anything else just fails).
+/// password, so it fails unless doas.conf allows `bin` without one). Installed systems allow
+/// only the root helper ([`crate::rootcmd::command`]); the live image also allows trip-install.
 pub fn root(bin: &str) -> Command {
     if my_uid() == 0 {
         command(bin)

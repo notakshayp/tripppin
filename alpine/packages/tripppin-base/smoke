@@ -18,8 +18,10 @@ uid=$(id -u "$u" 2>/dev/null)
 for s in trip-runtime seatd dbus; do check "service $s" rc-service "$s" status; done
 check "runtime dir" test -d "/run/user/$uid"
 # What the shell asks doas for runs without a prompt: harmless allowed commands must work for the user.
-check "doas -n rc-service" su -s /bin/sh "$u" -c "doas -n rc-service -l"
-check "doas -n trip-update" su -s /bin/sh "$u" -c "doas -n trip-update --channel"
+check "doas -n trip-root" su -s /bin/sh "$u" -c "doas -n /usr/bin/trip-root help"
+# ...and nothing else does: no nopass apk, and the helper refuses a repository flag.
+check "no nopass apk" sh -c "! su -s /bin/sh '$u' -c 'doas -n apk info'"
+check "trip-root refuses flags" sh -c "! su -s /bin/sh '$u' -c 'doas -n /usr/bin/trip-root add --allow-untrusted x'"
 check "trip hw" su -s /bin/sh "$u" -c "trip hw"
 check "trip-update --channel" sh -c 'trip-update --channel | grep -qE "^(stable|beta|nightly)$"'
 

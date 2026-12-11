@@ -5,7 +5,9 @@
 #   trip-install --disk /dev/vda --user ann --name "Ann Lee" [--hostname tripppin]
 #                [--keyboard us] [--timezone UTC] [--wifi] --password-stdin
 #
-# The password is read from the first line of stdin (never argv, never a file).
+# The password is read from the first line of stdin (never argv, never a file). It must be
+# the person's own: the live ISO's public password ("tripppin") is refused, except with
+# --test-login (only the unattended test install uses it). root gets no usable password.
 # stdout is machine-readable, one line each:
 #   STEP <partition|format|system|bootloader|account>   PROGRESS <0-100>
 #   INFO <text>   ERROR <text>   DONE
@@ -16,7 +18,7 @@
 # ERASES THE WHOLE DISK.
 set -u
 
-disk=; host=tripppin; user=; full=; kbd=us; tz=UTC; wifi=0; pwstdin=0
+disk=; host=tripppin; user=; full=; kbd=us; tz=UTC; wifi=0; pwstdin=0; testlogin=0
 while [ $# -gt 0 ]; do
 	case $1 in
 		--disk) disk=$2; shift ;;
@@ -27,6 +29,7 @@ while [ $# -gt 0 ]; do
 		--timezone) tz=$2; shift ;;
 		--wifi) wifi=1 ;;
 		--password-stdin) pwstdin=1 ;;
+		--test-login) testlogin=1 ;;
 		*) echo "ERROR unknown option $1"; exit 2 ;;
 	esac
 	shift
@@ -36,6 +39,8 @@ log=/tmp/trip-install.log
 : > "$log"; chmod 600 "$log" 2>/dev/null
 exec 2>>"$log"
 die() { echo "ERROR $*"; exit 1; }
+# Whether root's password field in shadow file $1 is locked ("!..." or "*"): no password works.
+root_locked() { awk -F: '$1=="root"{f=$2; n++} END{exit !(n==1 && f ~ /^[!*]/)}' "$1"; }
 step() { echo "STEP $1"; }
 prog() { echo "PROGRESS $1"; }
 
@@ -45,6 +50,10 @@ prog() { echo "PROGRESS $1"; }
 [ "$pwstdin" = 1 ] || die "the password must come on stdin (--password-stdin)"
 IFS= read -r pw || die "no password on stdin"
 [ -n "$pw" ] || die "empty password"
+[ "${#pw}" -ge 4 ] || die "the password is too short"
+# The live ISO's password is public; an installed system never keeps it.
+[ "$(printf '%s' "$pw" | tr -d ' \t' | tr 'A-Z' 'a-z')" != tripppin ] || [ "$testlogin" = 1 ] ||
+	die "choose your own password (not the live USB's)"
 case $user in [a-z]*) ;; *) die "bad user name" ;; esac
 case $user in *[!a-z0-9_-]*|root) die "bad user name" ;; esac
 case $host in ''|*[!a-zA-Z0-9-]*|-*) die "bad computer name" ;; esac
@@ -192,9 +201,14 @@ chroot /mnt sh -c "grub-mkconfig -o /boot/grub/grub.cfg" >>"$log" 2>&1 || die "c
 prog 96
 
 step account
+# root has no usable password: administration is the person's doas (wheel) with their own.
 chroot /mnt passwd -l root >>"$log" 2>&1
+root_locked /mnt/etc/shadow || die "could not lock the root account"
 # The live "trip" user is only for the live system; the installed one is the person.
-[ "$user" = trip ] || chroot /mnt deluser --remove-home trip >>"$log" 2>&1
+if [ "$user" != trip ]; then
+	chroot /mnt deluser --remove-home trip >>"$log" 2>&1
+	! chroot /mnt id trip >/dev/null 2>&1 || die "could not remove the live user"
+fi
 # (A user named "trip" already exists from the package; keep it.)
 chroot /mnt id "$user" >/dev/null 2>&1 || chroot /mnt adduser -D -s /bin/ash -g "$full" "$user" >>"$log" 2>&1 || die "could not create your account"
 for g in wheel video audio input seat netdev plugdev; do

@@ -466,9 +466,9 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
     let shake = s.shake.value;
 
     let keys = iced::widget::row![
-        kit::key("SLEEP", Key::Ghost, Some(Msg::Run("loginctl suspend || doas -n /usr/sbin/zzz")), p),
-        kit::key("RESTART", Key::Ghost, Some(Msg::Run("doas -n /sbin/reboot")), p),
-        kit::key("OFF", Key::Ghost, Some(Msg::Run("doas -n /sbin/poweroff")), p),
+        kit::key("SLEEP", Key::Ghost, Some(Msg::Run("loginctl suspend || doas -n /usr/bin/trip-root suspend")), p),
+        kit::key("RESTART", Key::Ghost, Some(Msg::Run("doas -n /usr/bin/trip-root reboot")), p),
+        kit::key("OFF", Key::Ghost, Some(Msg::Run("doas -n /usr/bin/trip-root poweroff")), p),
     ];
 
     stack![
