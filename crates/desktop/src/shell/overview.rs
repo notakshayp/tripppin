@@ -272,6 +272,41 @@ pub struct Drag {
     pub hover_win: Option<(String, Zone)>,
 }
 
+impl Overview {
+    /// The desktop a drop on the left or right screen edge goes to: the next or previous one,
+    /// or a new one past the last.
+    fn edge_ws(&self, d: &Drag) -> Option<i64> {
+        let dir = if d.cursor.x <= 3.0 {
+            -1
+        } else if d.cursor.x >= self.data.monitor.0 - 4.0 {
+            1
+        } else {
+            return None;
+        };
+        let ids = self.data.workspaces.iter().copied().filter(|&w| w > 0);
+        let t = if dir > 0 {
+            ids.clone().filter(|&w| w > d.from_ws).min().unwrap_or(d.from_ws.max(ids.max().unwrap_or(0)) + 1)
+        } else {
+            ids.filter(|&w| w < d.from_ws).max().or((d.from_ws > 1).then_some(d.from_ws - 1))?
+        };
+        Some(t)
+    }
+
+    fn move_to(&mut self, addr: &str, target: i64) {
+        if let Some(w) = self.data.wins.iter_mut().find(|w| w.address == addr) {
+            w.workspace = target;
+        }
+        if !self.data.workspaces.contains(&target) {
+            self.data.workspaces.push(target);
+            self.data.workspaces.sort_unstable();
+        }
+        let addr = addr.to_string();
+        std::thread::spawn(move || {
+            hypr::dispatch(&format!("movetoworkspacesilent {target},address:{addr}"));
+        });
+    }
+}
+
 pub struct Overview {
     pub mode: Mode,
     data: Data,
@@ -383,6 +418,10 @@ impl Overview {
                     std::thread::spawn(move || hypr::dispatch(&format!("focuswindow address:{addr}")));
                     return Act::Close;
                 }
+                if let Some(target) = self.edge_ws(&d) {
+                    self.move_to(&d.addr, target);
+                    return Act::None;
+                }
                 if let Some((t, zone)) = d.hover_win.clone().filter(|(t, _)| *t != d.addr) {
                     let ws = self.data.current;
                     let cmds = wm::drop_cmds(&d.addr, &t, zone, ws);
@@ -390,17 +429,7 @@ impl Overview {
                     return Act::None;
                 }
                 if let Some(target) = d.hover_ws.filter(|&w| w != d.from_ws) {
-                    if let Some(w) = self.data.wins.iter_mut().find(|w| w.address == d.addr) {
-                        w.workspace = target;
-                    }
-                    if !self.data.workspaces.contains(&target) {
-                        self.data.workspaces.push(target);
-                        self.data.workspaces.sort_unstable();
-                    }
-                    let addr = d.addr;
-                    std::thread::spawn(move || {
-                        hypr::dispatch(&format!("movetoworkspacesilent {target},address:{addr}"));
-                    });
+                    self.move_to(&d.addr, target);
                 }
             }
             Ev::Label(id) => {
@@ -554,6 +583,16 @@ pub fn view(o: &Overview) -> El<'_, Ev> {
 
     let mut layers = stack![page];
     if let Some(d) = active_drag {
+        if let Some(t) = o.edge_ws(d) {
+            let left = d.cursor.x <= 3.0;
+            let bar = container(Space::new()).width(6.0).height(Length::Fill).style(move |_| container::Style {
+                background: Some(Background::Color(p.signal)),
+                ..Default::default()
+            });
+            let bar = container(bar).width(Length::Fill).align_x(if left { Alignment::Start } else { Alignment::End });
+            layers = layers.push(bar);
+            let _ = t;
+        }
         let pill_txt = match d.hover_ws.filter(|&w| w != d.from_ws) {
             Some(ws) => format!("MOVE {} → {ws:02}", d.label),
             None => format!("MOVE {}", d.label),

@@ -1,7 +1,7 @@
 //! What the window controls, the drop indicator, the shelf and the tray look like (Industrial
 //! v2: sharp, hairline, mono labels, signal orange).
 
-use super::wm::{Act, Ev, Win, Wm, Zone, short_name};
+use super::wm::{Act, Ev, Win, Wm, short_name};
 use crate::kit::{self, El, Icon};
 use crate::theme::{Palette, label_bold};
 use iced::widget::{Space, button, column, container, image, mouse_area, pin, row, svg, text};
@@ -108,46 +108,36 @@ pub fn ctl_view<'a>(wm: &'a Wm, w: &'a Win, p: &'static Palette) -> El<'a, Ev> {
     pin(body).y(-(1.0 - t) * CTL_H as f32).width(Length::Fill).height(Length::Fill).into()
 }
 
-/// The translucent orange square over the tile a drag would swap with.
+/// While a drag is up: an edge bar when the pointer is on a screen edge (the window goes to
+/// another desktop), else an outline round the dragged window, whose layout is already live.
 pub fn drop_view<'a>(wm: &'a Wm, p: &'static Palette) -> El<'a, Ev> {
     let Some(d) = &wm.drag else { return Space::new().into() };
-    let Some(t) = d.target.as_deref().and_then(|a| wm.win(a)) else { return Space::new().into() };
-    let (x, y) = ((t.at.0 - wm.f.mon.x) as f32, (t.at.1 - wm.f.mon.y) as f32);
-    let src = wm.win(&d.src).map(|w| short_name(&w.class)).unwrap_or_default();
-    let (sig, fillc) = (p.signal, Color { a: 0.22, ..p.signal });
-    let (tw, th) = (t.size.0 as f32, t.size.1 as f32);
-    // The half the window would take, drawn solid inside the faint tile.
-    let (zx, zy, zw, zh) = match d.zone {
-        Zone::Swap => (0.0, 0.0, tw, th),
-        Zone::Left => (0.0, 0.0, tw / 2.0, th),
-        Zone::Right => (tw / 2.0, 0.0, tw / 2.0, th),
-        Zone::Up => (0.0, 0.0, tw, th / 2.0),
-        Zone::Down => (0.0, th / 2.0, tw, th / 2.0),
-    };
-    let half = container(Space::new()).width(zw).height(zh).style(move |_| container::Style {
-        background: Some(Background::Color(Color { a: 0.35, ..sig })),
-        ..Default::default()
+    let sig = p.signal;
+    if d.edge != 0 {
+        let ws = super::wm::edge_ws(&wm.f.wins, wm.f.ws, d.edge);
+        let word = match ws {
+            Some(n) if wm.f.wins.iter().any(|w| w.ws == n) => format!("TO DESKTOP {n}"),
+            Some(n) => format!("TO NEW DESKTOP {n}"),
+            None => "NO DESKTOP THERE".to_string(),
+        };
+        let bar = container(Space::new()).width(6.0).height(Length::Fill).style(move |_| fill(sig));
+        let label =
+            container(kit::mono(word, 11.0, p.on_signal)).padding(Padding::from([5.0, 10.0])).style(move |_| fill(sig));
+        let label = container(label)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_y(Length::Fill)
+            .align_x(if d.edge < 0 { Alignment::Start } else { Alignment::End });
+        let bar =
+            container(bar).width(Length::Fill).align_x(if d.edge < 0 { Alignment::Start } else { Alignment::End });
+        return iced::widget::stack![bar, label].into();
+    }
+    let Some(w) = d.live.as_ref().and_then(|_| wm.win(&d.src)) else { return Space::new().into() };
+    let (x, y) = ((w.at.0 - wm.f.mon.x) as f32, (w.at.1 - wm.f.mon.y) as f32);
+    let frame = container(Space::new()).width(w.size.0 as f32).height(w.size.1 as f32).style(move |_| {
+        container::Style { border: Border { color: sig, width: 2.0, radius: 0.0.into() }, ..Default::default() }
     });
-    let half = pin(half).x(zx).y(zy).width(Length::Fill).height(Length::Fill);
-    let word = if d.zone == Zone::Swap {
-        format!("SWAP {src} WITH {}", short_name(&t.class))
-    } else {
-        format!("{} {src}", d.zone.word())
-    };
-    let frame = container(Space::new()).width(tw).height(th).style(move |_| container::Style {
-        background: Some(Background::Color(fillc)),
-        border: Border { color: sig, width: 2.0, radius: 0.0.into() },
-        ..Default::default()
-    });
-    let label = container(
-        container(kit::mono(word, 11.0, p.on_signal)).padding(Padding::from([5.0, 10.0])).style(move |_| fill(sig)),
-    )
-    .width(tw)
-    .height(th)
-    .align_x(Alignment::Center)
-    .align_y(Alignment::Center);
-    let tile = iced::widget::stack![frame, half, label];
-    pin(tile).x(x).y(y).width(Length::Fill).height(Length::Fill).into()
+    pin(frame).x(x).y(y).width(Length::Fill).height(Length::Fill).into()
 }
 
 fn art<'a>(class: &str, name: &str, icons: &HashMap<String, Option<PathBuf>>, p: &'static Palette) -> El<'a, Ev> {

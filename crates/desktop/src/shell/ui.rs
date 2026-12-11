@@ -1420,10 +1420,15 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
         }
         WmEv::Pointer(p) => {
             s.wm.poll_busy = false;
+            let mut run = Task::none();
             if let Some((c, geo)) = p {
                 s.wm.pointer(c, geo, now);
+                let cmds = std::mem::take(&mut s.wm.pending);
+                if !cmds.is_empty() {
+                    run = wm_run(cmds);
+                }
             }
-            wm_sync(s)
+            Task::batch([run, wm_sync(s)])
         }
         WmEv::Hover(h) => {
             s.wm.hover = h;
@@ -1441,7 +1446,8 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
                 wm::Act::Maximise => wm_run(vec![focus, wm::maximise_cmd(&w)]),
                 wm::Act::Close => wm_run(vec![format!("closewindow address:{}", w.addr)]),
                 wm::Act::Grip => {
-                    s.wm.drag = Some(wm::Drag { src: w.addr, target: None, zone: wm::Zone::Swap });
+                    let orig = wm::anchor(&s.wm.f.wins, s.wm.f.ws, &w.addr);
+                    s.wm.drag = Some(wm::Drag::new(w.addr, orig));
                     let id = Id::unique();
                     s.drop_id = Some(id);
                     s.surfaces.insert(id, Kind::Drop);
@@ -1467,10 +1473,22 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
         WmEv::DragEnd | WmEv::Cancel => {
             let Some(d) = s.wm.drag.take() else { return Task::none() };
             let close = s.drop_id.take().map_or_else(Task::none, window::close);
-            match d.target.filter(|_| matches!(ev, WmEv::DragEnd)) {
-                Some(t) => Task::batch([close, wm_run(wm::drop_cmds(&d.src, &t, d.zone, s.wm.f.ws))]),
-                None => close,
-            }
+            let end = matches!(ev, WmEv::DragEnd);
+            let cmds = if end && d.edge != 0 {
+                wm::edge_ws(&s.wm.f.wins, s.wm.f.ws, d.edge).map(|ws| wm::edge_cmds(&d.src, ws)).unwrap_or_default()
+            } else if end {
+                match d.cand.clone().filter(|c| Some(c) != d.live.as_ref()) {
+                    Some((t, z)) => wm::drop_cmds(&d.src, &t, z, s.wm.f.ws),
+                    None => vec![format!("focuswindow address:{}", d.src)],
+                }
+            } else {
+                // Cancelled: put the window back where it was.
+                match (&d.live, &d.orig) {
+                    (Some(_), Some((t, z))) => wm::drop_cmds(&d.src, t, *z, s.wm.f.ws),
+                    _ => Vec::new(),
+                }
+            };
+            Task::batch([close, wm_run(cmds)])
         }
         WmEv::FocusToggle => {
             if let Some(f) = s.wm.focus.take() {
