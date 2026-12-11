@@ -600,8 +600,12 @@ fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
             return Task::none();
         }
         Msg::DeskScroll(n) => {
-            s.desk_scroll = n;
-            s.desk_cache.clear();
+            // Handled here only: update_main has no arm for it (falling through crashed the shell, #107).
+            if n != s.desk_scroll {
+                s.desk_scroll = n;
+                s.desk_cache.clear();
+            }
+            return Task::none();
         }
         Msg::RefreshLook => {
             s.desk_cache.clear();
@@ -1058,11 +1062,14 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
         }
         Msg::Desk(desk::Msg::Scroll(dy)) => {
             // The widget host owns the scroll offset; the wheel here is over bare desktop.
-            std::thread::spawn(move || super::signal_widgets(&format!("scroll {dy}")));
+            if dy != 0 {
+                std::thread::spawn(move || super::signal_widgets(&format!("scroll {dy}")));
+            }
             return Task::none();
         }
         Msg::Noop => {}
-        _ => unreachable!(),
+        // Everything else is handled in `update`; a message that slips through is logged, never fatal.
+        other => diag::log("shell", "UPDATE", "unhandled", &format!("{other:?}").chars().take(64).collect::<String>()),
     }
     Task::none()
 }

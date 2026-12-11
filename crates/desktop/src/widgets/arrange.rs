@@ -41,6 +41,7 @@ pub enum Ar {
     Noop,
 }
 
+/// The vertical part of a wheel turn, in pixels; a horizontal wheel gives 0 and is ignored.
 pub fn scroll_px(d: mouse::ScrollDelta) -> i32 {
     match d {
         mouse::ScrollDelta::Lines { y, .. } => (y * 60.0) as i32,
@@ -107,7 +108,7 @@ impl canvas::Program<Ar> for Program<'_> {
         use iced::Event::Mouse;
         let at = cursor.position_in(area).map(|a| Point::new(a.x, a.y + self.scroll as f32));
         match event {
-            Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(area) => {
+            Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(area) && scroll_px(*delta) != 0 => {
                 Some(canvas::Action::publish(Ar::Scroll(-scroll_px(*delta))).and_capture())
             }
             Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {

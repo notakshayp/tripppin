@@ -230,6 +230,11 @@ pub fn signal(name: &str, line: &str) -> bool {
     UnixStream::connect(path).and_then(|mut s| s.write_all(format!("{line}\n").as_bytes())).is_ok()
 }
 
+/// Whether something is listening on the socket `name` (connects and sends nothing).
+pub fn is_listening(name: &str) -> bool {
+    sock_path(name).is_some_and(|p| UnixStream::connect(p).is_ok())
+}
+
 /// Lines sent to the socket `name`, as a stream (a thread accepts, this forwards).
 pub fn requests(name: &'static str) -> impl iced::futures::Stream<Item = String> {
     iced::stream::channel(4, async move |mut out: iced::futures::channel::mpsc::Sender<String>| {
@@ -240,7 +245,8 @@ pub fn requests(name: &'static str) -> impl iced::futures::Stream<Item = String>
                 std::thread::spawn(move || {
                     for conn in l.incoming().flatten() {
                         let mut line = String::new();
-                        if BufReader::new(conn).read_line(&mut line).is_ok()
+                        // A bare connect (`is_listening`) sends nothing: not a request.
+                        if BufReader::new(conn).read_line(&mut line).is_ok_and(|n| n > 0)
                             && tx.unbounded_send(line.trim().into()).is_err()
                         {
                             break;

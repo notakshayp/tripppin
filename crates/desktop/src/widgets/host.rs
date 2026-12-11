@@ -209,9 +209,18 @@ impl Host {
         Bounds { bottom_cell: b.bottom_cell.max(self.lowest() + 8), ..b }
     }
 
+    /// How far the canvas may scroll: the lowest widget stays on screen with a row of room under it
+    /// (eight while arranging, to drop one lower). Never below 0, so the top stops at the bar.
     fn max_scroll(&self) -> i32 {
-        let spare = if self.arranging.is_some() { 8 } else { 0 };
-        (self.lowest() + spare - self.bounds.bottom_cell).max(0) * webwidget::CELL as i32
+        let (low, bottom) = (self.lowest(), self.bounds.bottom_cell);
+        let rows = if self.arranging.is_some() {
+            low + 8 - bottom
+        } else if low > bottom {
+            low + 1 - bottom
+        } else {
+            0
+        };
+        rows.max(0) * webwidget::CELL as i32
     }
 
     /// Moves the canvas by `dy` pixels (within its length) and puts the widgets where it shows them.
@@ -233,10 +242,9 @@ impl Host {
         if let Some(p) = trip_web_scroll_file() {
             let _ = std::fs::write(p, self.scroll.to_string());
         }
+        // Web widgets first, then the shell's background: both just re-place, so they land together.
+        crate::shell::signal_widgets_web("scroll");
         crate::shell::signal_shell(&format!("desk-scroll {}", self.scroll));
-        if self.legacy.is_running() {
-            crate::shell::signal_widgets_web("scroll");
-        }
     }
 
     fn layer(&self) -> Layer {
