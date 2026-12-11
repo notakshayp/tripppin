@@ -1,0 +1,217 @@
+//! `trip logo --art`: the mark drawn in characters, full screen. A field of drifting glyphs; the
+//! spark condenses out of it first (growing, never turning), then the ring draws itself round from
+//! its left end with a bright head, the field thins away, and the finished mark idles: a slow
+//! light sweeps the ring and the spark breathes. Any key ends it.
+
+use crate::logo::{BOX, RING, along, in_spark, ring_at};
+use crossterm::{cursor, event, execute, queue, style, terminal};
+use std::io::{self, Write};
+use std::time::{Duration, Instant};
+
+const NOISE: &[char] = &['0', '1', '<', '>', '/', '\\', '|', '{', '}', '[', ']', '#', '%', '&', '*', '+', '=', '?'];
+const RAMP: &[char] = &[' ', '.', ':', '-', '=', '+', '*', '#', '%', '@'];
+const INK: (f64, f64, f64) = (226.0, 232.0, 226.0);
+const DIM: (f64, f64, f64) = (70.0, 78.0, 74.0);
+const GREEN: (f64, f64, f64) = (87.0, 217.0, 154.0);
+const GLOW: (f64, f64, f64) = (200.0, 250.0, 222.0);
+
+// Timeline, in seconds.
+const SPARK_IN: (f64, f64) = (0.5, 1.5);
+const RING_IN: (f64, f64) = (1.3, 2.9);
+const FIELD_OUT: (f64, f64) = (2.6, 3.6);
+const IDLE: f64 = 3.6;
+
+fn ease(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn span(t: f64, (a, b): (f64, f64)) -> f64 {
+    ((t - a) / (b - a)).clamp(0.0, 1.0)
+}
+
+fn mix(a: (f64, f64, f64), b: (f64, f64, f64), t: f64) -> (f64, f64, f64) {
+    let t = t.clamp(0.0, 1.0);
+    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t)
+}
+
+/// A cheap, stable hash: the same cell and tick always give the same number.
+fn hash(a: u32, b: u32, c: u32) -> u32 {
+    let mut h = a.wrapping_mul(0x9E37_79B1) ^ b.wrapping_mul(0x85EB_CA77) ^ c.wrapping_mul(0xC2B2_AE3D);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2C1B_3C6D);
+    h ^ (h >> 12)
+}
+
+/// What one cell of the mark holds: ring and spark coverage (0 to 1), and for the ring, how far
+/// round it is (0 at the left end, 1 at the right).
+#[derive(Clone, Copy, Default)]
+struct Cell {
+    ring: f64,
+    spark: f64,
+    at: f64,
+}
+
+/// Samples the finished mark into `cols` × `rows` cells (each cell twice as tall as wide).
+fn sample(cols: usize, rows: usize, spark_scale: f64) -> Vec<Cell> {
+    let (bx, by, bw, bh) = BOX;
+    let pad = 22.0;
+    let (bx, by, bw, bh) = (bx - pad, by - pad, bw + 2.0 * pad, bh + 2.0 * pad);
+    // Fit the box, keeping the mark's shape: a cell is 1 unit wide and 2 tall.
+    let unit = (bw / cols as f64).max(bh / (rows as f64 * 2.0));
+    let (ox, oy) = (bx + bw / 2.0 - cols as f64 * unit / 2.0, by + bh / 2.0 - rows as f64 * unit);
+    const SX: usize = 3;
+    const SY: usize = 5;
+    let n = (SX * SY) as f64;
+    let (cx, cy, _, _) = RING;
+    let mut out = vec![Cell::default(); cols * rows];
+    for r in 0..rows {
+        for c in 0..cols {
+            let (mut ring, mut spark, mut at) = (0.0, 0.0, 0.0);
+            for sy in 0..SY {
+                for sx in 0..SX {
+                    let x = ox + (c as f64 + (sx as f64 + 0.5) / SX as f64) * unit;
+                    let y = oy + (r as f64 + (sy as f64 + 0.5) / SY as f64) * unit * 2.0;
+                    if in_spark(x, y, spark_scale, 0.0) {
+                        spark += 1.0;
+                    } else if ring_at(x, y, 1.0).is_some() {
+                        ring += 1.0;
+                        at = along((x - cx).atan2(-(y - cy)).to_degrees());
+                    }
+                }
+            }
+            out[r * cols + c] = Cell { ring: ring / n, spark: spark / n, at };
+        }
+    }
+    out
+}
+
+/// Where the spark sits, in cells.
+fn centre(spark: &[Cell], cols: usize) -> (f64, f64) {
+    let (mut x, mut y, mut n) = (0.0, 0.0, 0.0);
+    for (i, c) in spark.iter().enumerate().filter(|(_, c)| c.spark > 0.5) {
+        x += (i % cols) as f64 * c.spark;
+        y += (i / cols) as f64 * c.spark;
+        n += c.spark;
+    }
+    if n > 0.0 { (x / n, y / n) } else { (cols as f64 / 2.0, 0.0) }
+}
+
+fn ramp(cover: f64) -> char {
+    RAMP[((cover.clamp(0.0, 1.0) * (RAMP.len() - 1) as f64).round() as usize).min(RAMP.len() - 1)]
+}
+
+/// One frame at `t` seconds, as (glyph, colour) per cell.
+fn frame(t: f64, cols: usize, rows: usize, mark: &[Cell], sparks: &[Vec<Cell>]) -> Vec<(char, (f64, f64, f64))> {
+    let tick = (t * 14.0) as u32;
+    let field = 1.0 - span(t, FIELD_OUT);
+    let field_in = span(t, (0.0, 0.5));
+    let grow = ease(span(t, SPARK_IN));
+    let spark = &sparks[((grow * (sparks.len() - 1) as f64).round() as usize).min(sparks.len() - 1)];
+    let drawn = ease(span(t, RING_IN));
+    let idle = (t - IDLE).max(0.0);
+    // The idle sweep: a band of light that goes round the ring every 4 s, resting in between.
+    let sweep = (idle / 4.0).fract() * 1.6 - 0.3;
+    let breath = 0.5 + 0.5 * (idle * std::f64::consts::TAU / 3.2).sin();
+    let (scx, scy) = centre(&sparks[sparks.len() - 1], cols);
+    (0..rows * cols)
+        .map(|i| {
+            let (r, c) = (i / cols, i % cols);
+            let m = mark[i];
+            let s = spark[i].spark;
+            if s > 0.05 {
+                // The spark: condensing out of the field, then breathing in green.
+                let flick = if grow < 1.0 && hash(c as u32, r as u32, tick).is_multiple_of(3) {
+                    NOISE[(hash(r as u32, c as u32, tick) as usize) % NOISE.len()]
+                } else {
+                    ramp(0.35 + 0.65 * s)
+                };
+                let lit = 0.15 * breath * (idle > 0.0) as u8 as f64;
+                return (flick, mix(GREEN, GLOW, lit + (1.0 - grow) * 0.5));
+            }
+            if m.ring > 0.05 && m.at <= drawn {
+                let behind = drawn - m.at;
+                let head = if drawn < 1.0 { (1.0 - behind / 0.12).clamp(0.0, 1.0) } else { 0.0 };
+                let swept = if idle > 0.0 { (1.0 - ((m.at - sweep).abs() / 0.12)).clamp(0.0, 1.0) } else { 0.0 };
+                let glyph = if head > 0.6 && hash(c as u32, r as u32, tick).is_multiple_of(2) {
+                    NOISE[(hash(c as u32, r as u32, tick + 7) as usize) % NOISE.len()]
+                } else {
+                    ramp(0.3 + 0.7 * m.ring)
+                };
+                let col = mix(mix(INK, GREEN, head), GLOW, swept * 0.55);
+                return (glyph, col);
+            }
+            // The field: drifting glyphs that thin away once the mark is whole, densest near the spark.
+            let dx = (c as f64 - scx) / cols as f64;
+            let dy = (r as f64 - scy) / rows as f64;
+            let near = (1.0 - (dx * dx + dy * dy).sqrt() * 1.6).clamp(0.0, 1.0);
+            let drift = (r as u32).wrapping_add(tick / 3);
+            let h = hash(c as u32, drift, tick / 2);
+            let keep = field * field_in * (0.10 + 0.25 * near);
+            if (h % 1000) as f64 / 1000.0 < keep {
+                let glyph = NOISE[(h as usize >> 8) % NOISE.len()];
+                (glyph, mix(DIM, GREEN, near * 0.35 * field))
+            } else {
+                (' ', DIM)
+            }
+        })
+        .collect()
+}
+
+/// Runs the animation full screen until a key is pressed (or `secs` pass, when given).
+pub fn run(secs: Option<f64>) -> io::Result<()> {
+    let mut out = io::stdout();
+    let (tw, th) = terminal::size()?;
+    let (cols, rows) = (tw as usize, th as usize);
+    let (left, top) = (0, 0);
+    let mark = sample(cols, rows, 1.0);
+    let sparks: Vec<Vec<Cell>> = (0..=24).map(|k| sample(cols, rows, k as f64 / 24.0)).collect();
+    terminal::enable_raw_mode()?;
+    execute!(out, terminal::EnterAlternateScreen, cursor::Hide, terminal::Clear(terminal::ClearType::All))?;
+    let start = Instant::now();
+    let result = (|| -> io::Result<()> {
+        loop {
+            let t = start.elapsed().as_secs_f64();
+            if secs.is_some_and(|s| t >= s) {
+                return Ok(());
+            }
+            let cells = frame(t, cols, rows, &mark, &sparks);
+            for r in 0..rows {
+                queue!(out, cursor::MoveTo(left as u16, (top + r) as u16))?;
+                let mut last = None;
+                for c in 0..cols {
+                    let (g, (cr, cg, cb)) = cells[r * cols + c];
+                    let rgb = (cr as u8, cg as u8, cb as u8);
+                    if g != ' ' && last != Some(rgb) {
+                        queue!(out, style::SetForegroundColor(style::Color::Rgb { r: rgb.0, g: rgb.1, b: rgb.2 }))?;
+                        last = Some(rgb);
+                    }
+                    queue!(out, style::Print(g))?;
+                }
+            }
+            out.flush()?;
+            if event::poll(Duration::from_millis(33))? && matches!(event::read()?, event::Event::Key(_)) {
+                return Ok(());
+            }
+        }
+    })();
+    execute!(out, style::ResetColor, cursor::Show, terminal::LeaveAlternateScreen)?;
+    terminal::disable_raw_mode()?;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mark_has_a_spark_and_a_ring() {
+        let m = sample(60, 36, 1.0);
+        assert!(m.iter().any(|c| c.spark > 0.5));
+        assert!(m.iter().any(|c| c.ring > 0.5));
+        // The spark is drawn before the ring: at the end of its grow-in, no ring yet.
+        let sparks: Vec<Vec<Cell>> = (0..=4).map(|k| sample(60, 36, k as f64 / 4.0)).collect();
+        let f = frame(SPARK_IN.0 + 0.2, 60, 36, &m, &sparks);
+        assert!(f.iter().zip(&m).filter(|(_, c)| c.ring > 0.5).all(|((g, _), _)| *g == ' ' || NOISE.contains(g)));
+    }
+}

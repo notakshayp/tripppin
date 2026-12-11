@@ -14,6 +14,7 @@ pub mod dictate;
 pub mod install;
 pub mod jobs;
 pub mod logo;
+pub mod logo_art;
 pub mod markdown;
 pub mod model;
 pub mod models;
