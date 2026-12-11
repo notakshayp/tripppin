@@ -1938,8 +1938,8 @@ fn md_settings(color: Color, p: &'static Palette) -> markdown::Settings {
             border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
         },
         inline_code_color: color,
-        inline_code_font: label_font(),
-        code_block_font: label_font(),
+        inline_code_font: crate::theme::code_font(),
+        code_block_font: crate::theme::code_font(),
         link_color: p.signal,
     };
     markdown::Settings {

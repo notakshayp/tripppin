@@ -130,8 +130,15 @@ pub fn type_vars(json: &str) -> String {
         _ => (500, 700),
     };
     let case = if v["case"].as_str() == Some("normal") { "none" } else { "uppercase" };
+    let sans = "\"Inter Tight\", system-ui, sans-serif";
+    let mono = "\"JetBrains Mono\", ui-monospace, monospace";
+    let (ui, lab) = match v["family"].as_str() {
+        Some("sans") => (sans, sans),
+        Some("mono") => (mono, mono),
+        _ => (sans, mono),
+    };
     format!(
-        "s.style.setProperty('--wt','{wt}');s.style.setProperty('--wt-bold','{bold}');s.style.setProperty('--case','{case}');"
+        "s.style.setProperty('--wt','{wt}');s.style.setProperty('--wt-bold','{bold}');s.style.setProperty('--case','{case}');s.style.setProperty('--ui',`{ui}`);s.style.setProperty('--lab',`{lab}`);"
     )
 }
 

@@ -45,6 +45,7 @@ pub const PAGES: [&str; 14] = [
 
 const MOTION: [&str; 3] = ["Fluid", "Quick", "Off"];
 const WEIGHTS: [&str; 3] = ["Regular", "Medium", "Bold"];
+const FAMILIES: [&str; 3] = ["Mixed", "Sans", "Mono"];
 const CASES: [&str; 2] = ["UPPERCASE", "Normal"];
 
 #[derive(Clone, Debug)]
@@ -59,6 +60,7 @@ pub enum Msg {
     Signal(usize),
     Motion(usize),
     Weight(usize),
+    Family(usize),
     Case(usize),
     Grid,
     Win(kit::Win),
@@ -96,6 +98,8 @@ struct Appearance {
     weight: theme::Weight,
     #[serde(default)]
     case: theme::Case,
+    #[serde(default)]
+    family: theme::Family,
 }
 
 fn yes() -> bool {
@@ -107,10 +111,12 @@ impl Appearance {
         trip::paths::config_dir().join("appearance.json")
     }
     fn load() -> Self {
-        std::fs::read_to_string(Self::path())
+        let a: Self = std::fs::read_to_string(Self::path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(Appearance { grid: true, ..Default::default() })
+            .unwrap_or(Appearance { grid: true, ..Default::default() });
+        theme::set_type(a.weight, a.case, a.family);
+        a
     }
     fn save(&self) {
         let _ = std::fs::create_dir_all(trip::paths::config_dir());
@@ -336,12 +342,17 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
         Msg::Weight(i) => {
             s.look.weight = [theme::Weight::Regular, theme::Weight::Medium, theme::Weight::Bold][i.min(2)];
             s.look.save();
-            theme::set_type(s.look.weight, s.look.case);
+            theme::set_type(s.look.weight, s.look.case, s.look.family);
         }
         Msg::Case(i) => {
             s.look.case = if i == 0 { theme::Case::Upper } else { theme::Case::Normal };
             s.look.save();
-            theme::set_type(s.look.weight, s.look.case);
+            theme::set_type(s.look.weight, s.look.case, s.look.family);
+        }
+        Msg::Family(i) => {
+            s.look.family = [theme::Family::Mixed, theme::Family::Sans, theme::Family::Mono][i.min(2)];
+            s.look.save();
+            theme::set_type(s.look.weight, s.look.case, s.look.family);
         }
         Msg::Motion(i) => {
             s.look.motion = i;
@@ -629,6 +640,7 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
     .wrap();
 
     let weight = kit::segmented(&WEIGHTS, look.weight as usize, Msg::Weight, p);
+    let family = kit::segmented(&FAMILIES, look.family as usize, Msg::Family, p);
     let case = kit::segmented(&CASES, look.case as usize, Msg::Case, p);
 
     let grid = row![
@@ -645,6 +657,7 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
         kit::spec_row("Signal colour", swatches, p),
         kit::spec_row("Motion", motion, p),
         kit::spec_row("Font weight", weight, p),
+        kit::spec_row("Font", family, p),
         kit::spec_row("Letter case", case, p),
         kit::spec_row("Grid", grid, p),
         kit::spec_row("Corners", corners, p),

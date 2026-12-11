@@ -44,7 +44,7 @@ hr, .hair { border: 0; border-top: 1px solid var(--line); margin: 10px 0; height
 .scroll { overflow: auto; }
 
 /* text */
-.label { font: var(--wt-bold) 11px/1 var(--mono); text-transform: var(--case); letter-spacing: 0.12em; color: var(--muted); }
+.label { font: var(--wt-bold) 11px/1 var(--lab, var(--mono)); text-transform: var(--case); letter-spacing: 0.12em; color: var(--muted); }
 .big { font: 600 40px/1.05 var(--mono); letter-spacing: -0.02em; }
 .huge { font: 600 64px/1 var(--mono); letter-spacing: -0.03em; }
 .mono { font-family: var(--mono); }
@@ -56,7 +56,7 @@ hr, .hair { border: 0; border-top: 1px solid var(--line); margin: 10px 0; height
 
 /* keys (buttons) */
 .btn, button {
-  font: var(--wt-bold) 11px/1 var(--mono); text-transform: var(--case); letter-spacing: 0.12em; cursor: pointer;
+  font: var(--wt-bold) 11px/1 var(--lab, var(--mono)); text-transform: var(--case); letter-spacing: 0.12em; cursor: pointer;
   color: var(--text); background: var(--raised); border: 1px solid var(--line-strong); padding: 9px 12px;
 }
 .btn:hover, button:hover { border-color: var(--text); }

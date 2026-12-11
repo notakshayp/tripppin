@@ -97,6 +97,7 @@ enum What {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    theme::init();
     if let Some(path) = cli.shot {
         shot::set(path);
     }

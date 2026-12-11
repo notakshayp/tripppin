@@ -29,10 +29,22 @@ pub enum Case {
     Normal,
 }
 
+/// Settings → Appearance: which face the text uses. Mixed is sans text with mono labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Family {
+    #[default]
+    Mixed,
+    Sans,
+    Mono,
+}
+
+static FAMILY: AtomicU8 = AtomicU8::new(0);
 static WEIGHT: AtomicU8 = AtomicU8::new(1);
 static UPPER: AtomicBool = AtomicBool::new(true);
 
-pub fn set_type(w: Weight, c: Case) {
+pub fn set_type(w: Weight, c: Case, f: Family) {
+    FAMILY.store(f as u8, Ordering::Relaxed);
     WEIGHT.store(w as u8, Ordering::Relaxed);
     UPPER.store(c == Case::Upper, Ordering::Relaxed);
 }
@@ -45,22 +57,42 @@ fn weights(regular: font::Weight, medium: font::Weight, bold: font::Weight) -> f
     }
 }
 
-/// The interface face and its heavier cut, at the saved weight.
+fn family(label: bool) -> Font {
+    match FAMILY.load(Ordering::Relaxed) {
+        1 => UI_FACE,
+        2 => LABEL_FACE,
+        _ if label => LABEL_FACE,
+        _ => UI_FACE,
+    }
+}
+
+/// The interface face and its heavier cut, at the saved weight and family.
 pub fn ui() -> Font {
-    Font { weight: weights(font::Weight::Normal, font::Weight::Medium, font::Weight::Semibold), ..UI_FACE }
+    Font { weight: weights(font::Weight::Normal, font::Weight::Medium, font::Weight::Bold), ..family(false) }
 }
 
 pub fn ui_bold() -> Font {
-    Font { weight: weights(font::Weight::Semibold, font::Weight::Bold, font::Weight::ExtraBold), ..UI_FACE }
+    Font { weight: weights(font::Weight::Semibold, font::Weight::Bold, font::Weight::ExtraBold), ..family(false) }
 }
 
 /// The label face and its heavier cut.
 pub fn label_font() -> Font {
-    Font { weight: weights(font::Weight::Normal, font::Weight::Medium, font::Weight::Bold), ..LABEL_FACE }
+    Font { weight: weights(font::Weight::Normal, font::Weight::Medium, font::Weight::Bold), ..family(true) }
 }
 
 pub fn label_bold() -> Font {
-    Font { weight: weights(font::Weight::Bold, font::Weight::Bold, font::Weight::ExtraBold), ..LABEL_FACE }
+    Font { weight: weights(font::Weight::Bold, font::Weight::Bold, font::Weight::ExtraBold), ..family(true) }
+}
+
+/// Code and numbers stay mono whatever the family.
+pub fn code_font() -> Font {
+    Font { weight: weights(font::Weight::Normal, font::Weight::Medium, font::Weight::Bold), ..LABEL_FACE }
+}
+
+/// Reads the saved type settings; `main` calls it before any window is built, so the default
+/// font handed to iced already matches the file.
+pub fn init() {
+    Mode::load();
 }
 
 /// Capitals for labels, or the text as written, as Appearance says.
@@ -283,7 +315,7 @@ impl Mode {
         fn get<T: serde::de::DeserializeOwned + Default>(v: &serde_json::Value, k: &str) -> T {
             serde_json::from_value(v[k].clone()).unwrap_or_default()
         }
-        set_type(get(&v, "weight"), get(&v, "case"));
+        set_type(get(&v, "weight"), get(&v, "case"), get(&v, "family"));
         let mode: Mode = get(&v, "mode");
         LAST.store((mode == Mode::Light) as u8, Ordering::Relaxed);
         mode
