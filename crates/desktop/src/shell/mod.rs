@@ -108,8 +108,15 @@ pub fn run_with(overview: bool, layouts: bool, apps: bool, focus: bool) -> anyho
         }
         return overlay::run_overview();
     }
-    if std::env::var_os("TRIPPPIN_SHELL_CHILD").is_none() && supervise() {
-        return Ok(());
+    if std::env::var_os("TRIPPPIN_SHELL_CHILD").is_none() {
+        // Two shells fight over the socket, the bar and the dock: leave the running one alone.
+        if overview::is_listening("tripppin-shell") {
+            eprintln!("tripppin-desktop shell: already running");
+            return Ok(());
+        }
+        if supervise() {
+            return Ok(());
+        }
     }
     run()
 }

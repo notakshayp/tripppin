@@ -47,6 +47,7 @@ const MOTION: [&str; 3] = ["Fluid", "Quick", "Off"];
 const WEIGHTS: [&str; 3] = ["Regular", "Medium", "Bold"];
 const FAMILIES: [&str; 3] = ["Mixed", "Sans", "Mono"];
 const CASES: [&str; 2] = ["UPPERCASE", "Normal"];
+const DESKS: [&str; 2] = ["Dots", "Topography"];
 
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -62,6 +63,7 @@ pub enum Msg {
     Weight(usize),
     Family(usize),
     Case(usize),
+    Desk(usize),
     Grid,
     Win(kit::Win),
     Ev(kit::WinEvent),
@@ -100,6 +102,8 @@ struct Appearance {
     case: theme::Case,
     #[serde(default)]
     family: theme::Family,
+    #[serde(default)]
+    desk: theme::Desk,
 }
 
 fn yes() -> bool {
@@ -363,6 +367,11 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
                 let _ = ui::hypr("animations:enabled", enabled);
             })
             .map(|()| Msg::Tick);
+        }
+        Msg::Desk(i) => {
+            s.look.desk = if i == 0 { theme::Desk::Dots } else { theme::Desk::Topography };
+            s.look.save();
+            crate::shell::signal_look();
         }
         Msg::Grid => {
             s.look.grid = !s.look.grid;
@@ -642,6 +651,19 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
     let weight = kit::segmented(&WEIGHTS, look.weight as usize, Msg::Weight, p);
     let family = kit::segmented(&FAMILIES, look.family as usize, Msg::Family, p);
     let case = kit::segmented(&CASES, look.case as usize, Msg::Case, p);
+    let desk = row![
+        kit::segmented(&DESKS, look.desk as usize, Msg::Desk, p),
+        Space::new().width(16),
+        kit::label(
+            match look.desk {
+                theme::Desk::Dots => "dots on the 40 px grid · still",
+                theme::Desk::Topography => "moving contour lines · pauses when covered or locked",
+            },
+            p,
+        ),
+    ]
+    .align_y(Alignment::Center)
+    .wrap();
 
     let grid = row![
         kit::toggle(look.grid, Msg::Grid, p),
@@ -660,6 +682,7 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
         kit::spec_row("Font", family, p),
         kit::spec_row("Letter case", case, p),
         kit::spec_row("Grid", grid, p),
+        kit::spec_row("Desk background", desk, p),
         kit::spec_row("Corners", corners, p),
         kit::spec_row("Lock screen", lock, p),
         container(kit::key("Done", Key::Ghost, Some(Msg::Win(kit::Win::Close)), p)).padding(32),

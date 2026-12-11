@@ -39,6 +39,26 @@ pub enum Family {
     Mono,
 }
 
+/// Settings → Appearance: what the widget screen is drawn on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Desk {
+    /// A dot grid on the widgets' 40 px cells, still.
+    #[default]
+    Dots,
+    /// Contour lines of a slowly changing terrain, like a hiking map.
+    Topography,
+}
+
+/// The saved desk background (Dots when there is none).
+pub fn load_desk() -> Desk {
+    std::fs::read_to_string(trip::paths::config_dir().join("appearance.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| serde_json::from_value(v["desk"].clone()).ok())
+        .unwrap_or_default()
+}
+
 static FAMILY: AtomicU8 = AtomicU8::new(0);
 static WEIGHT: AtomicU8 = AtomicU8::new(1);
 static UPPER: AtomicBool = AtomicBool::new(true);

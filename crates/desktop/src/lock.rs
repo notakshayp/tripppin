@@ -26,7 +26,30 @@ fn field_id() -> iced::widget::Id {
     iced::widget::Id::new(FIELD)
 }
 
+/// Where the running lock screen leaves its pid, so the shell can pause the desk animation.
+fn marker() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|d| std::path::PathBuf::from(d).join("tripppin-locked"))
+}
+
+/// Whether the lock screen is up: its marker names a process that is still running.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn is_locked() -> bool {
+    marker()
+        .and_then(|m| std::fs::read_to_string(m).ok())
+        .and_then(|t| t.trim().parse::<u32>().ok())
+        .is_some_and(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+}
+
+fn unmark() {
+    if let Some(m) = marker() {
+        let _ = std::fs::remove_file(m);
+    }
+}
+
 pub fn run() -> anyhow::Result<()> {
+    if let Some(m) = marker() {
+        let _ = std::fs::write(m, std::process::id().to_string());
+    }
     #[cfg(target_os = "linux")]
     {
         iced_sessionlock::application(Lock::new, update, view_on)
@@ -193,6 +216,7 @@ fn update(s: &mut Lock, m: Msg) -> Task<Msg> {
         }
         Msg::Checked(true) => {
             s.password.clear();
+            unmark();
             #[cfg(target_os = "linux")]
             return Task::done(Msg::UnLock);
             #[cfg(not(target_os = "linux"))]
