@@ -150,6 +150,14 @@ struct Shell {
     /// How far the widget host has scrolled the widget screen, and the canvas drawn for it.
     desk_scroll: i32,
     desk_cache: iced::widget::canvas::Cache,
+    /// The desk background chosen in Settings → Appearance, and how far its terrain has evolved.
+    desk_style: theme::Desk,
+    /// How far the topography has evolved, in seconds since the shell started.
+    desk_secs: f32,
+    desk_t0: Instant,
+    desk_frames: (u32, Instant),
+    /// The lock screen is up: the desk animation stops.
+    locked: bool,
     snap_busy: bool,
     snap_again: bool,
     pins: Vec<dock::Pin>,
@@ -237,6 +245,11 @@ impl Shell {
             snap: hypr::Snapshot::default(),
             desk_scroll: 0,
             desk_cache: iced::widget::canvas::Cache::new(),
+            desk_style: theme::load_desk(),
+            desk_secs: 0.0,
+            desk_t0: Instant::now(),
+            desk_frames: (0, Instant::now()),
+            locked: false,
             snap_busy: true,
             snap_again: false,
             pins: dock::load_pins(),
@@ -394,6 +407,38 @@ impl Shell {
     }
 }
 
+/// How often the contours move: the terrain changes slowly, so a dozen frames a second is smooth.
+const DESK_FRAME: std::time::Duration = std::time::Duration::from_micros(1_000_000 / desk::FPS);
+
+impl Shell {
+    /// Windows cover the desktop in view: the desk shows nothing and stays still.
+    fn desk_covered(&self) -> bool {
+        self.snap.clients.iter().any(|c| c.workspace == self.snap.workspace)
+    }
+
+    fn desk_animating(&self) -> bool {
+        self.desk_style == theme::Desk::Topography && !self.locked && !self.desk_covered()
+    }
+
+    /// The look changed: redraw the ground in the new colours.
+    fn reload_desk(&mut self) {
+        self.desk_style = theme::load_desk();
+        self.desk_cache.clear();
+    }
+
+    /// Moves the terrain on to where the clock says it is now.
+    fn tick_desk(&mut self) {
+        self.desk_secs = self.desk_t0.elapsed().as_secs_f32();
+        let (n, since) = &mut self.desk_frames;
+        *n += 1;
+        if since.elapsed().as_secs() >= 10 {
+            diag::log("shell", "DESK", "fps", &format!("{:.1}", *n as f32 / since.elapsed().as_secs_f32()));
+            *n = 0;
+            *since = Instant::now();
+        }
+    }
+}
+
 fn look_mtime() -> Option<SystemTime> {
     std::fs::metadata(trip::paths::config_dir().join("appearance.json")).and_then(|m| m.modified()).ok()
 }
@@ -499,6 +544,8 @@ enum Msg {
     RefreshLook,
     /// The widget host scrolled the widget screen.
     DeskScroll(i32),
+    /// Time for the next topography frame.
+    DeskFrame,
     Wm(WmEv),
 }
 
@@ -607,12 +654,15 @@ fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
             }
             return Task::none();
         }
+        Msg::DeskFrame => {
+            s.tick_desk();
+            return Task::none();
+        }
         Msg::RefreshLook => {
-            s.desk_cache.clear();
             s.look_mtime = look_mtime();
             s.mode = Mode::load();
-            s.desk_cache.clear();
             s.signal = theme::load_signal();
+            s.reload_desk();
             if (s.mode, s.signal) != s.applied {
                 s.applied = (s.mode, s.signal);
                 let mode = s.mode;
@@ -1091,9 +1141,10 @@ fn tick(s: &mut Shell) -> Task<Msg> {
     if m != s.look_mtime {
         s.look_mtime = m;
         s.mode = Mode::load();
-        s.desk_cache.clear();
         s.signal = theme::load_signal();
+        s.reload_desk();
     }
+    s.locked = crate::lock::is_locked();
     // Light, dark, or signal colour, whoever changed it: the rest of the system follows.
     if (s.mode, s.signal) != s.applied {
         s.applied = (s.mode, s.signal);
@@ -1213,6 +1264,9 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
             })
         }),
     ];
+    if s.desk_animating() {
+        subs.push(iced::time::every(DESK_FRAME).map(|_| Msg::DeskFrame));
+    }
     if s.assist_wait {
         subs.push(iced::time::every(assist::HOLD).map(|_| Msg::AssistShow));
     }
@@ -1714,8 +1768,8 @@ fn view(s: &Shell, id: Id) -> El<'_, Msg> {
         None => bar(s),
         Some(Kind::Dock) => dock_view(s),
         Some(Kind::Desk) => {
-            let covered = s.snap.clients.iter().any(|c| c.workspace == s.snap.workspace);
-            desk::view(s.p(), s.desk_scroll, covered, &s.desk_cache).map(Msg::Desk)
+            let topo = (s.desk_style == theme::Desk::Topography).then_some(s.desk_secs);
+            desk::view(s.p(), s.desk_scroll, s.desk_covered(), &s.desk_cache, topo).map(Msg::Desk)
         }
         Some(Kind::Panel) => panel_view(s),
         Some(Kind::Dictate) => dictate::view(&s.dict, s.p()),
