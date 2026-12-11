@@ -432,6 +432,83 @@ pub struct Drag {
     pub src: String,
     pub target: Option<String>,
     pub zone: Zone,
+    /// The split or swap already applied to the real layout as a live preview.
+    pub live: Option<(String, Zone)>,
+    /// Where the window sat before the drag, to put it back on cancel.
+    pub orig: Option<(String, Zone)>,
+    /// The drop the pointer has settled on, and since when.
+    pub cand: Option<(String, Zone)>,
+    pub since: Option<Instant>,
+    /// -1 or 1 while the pointer is on the left or right screen edge.
+    pub edge: i32,
+}
+
+impl Drag {
+    pub fn new(src: String, orig: Option<(String, Zone)>) -> Drag {
+        Drag { src, target: None, zone: Zone::Swap, live: None, orig, cand: None, since: None, edge: 0 }
+    }
+}
+
+/// How long the pointer rests on a drop before the layout reflows to show it.
+const PREVIEW_AFTER: Duration = Duration::from_millis(110);
+const EDGE_PX: f32 = 3.0;
+
+/// -1 or 1 when the pointer is on the left or right edge of the monitor, else 0.
+pub fn edge_of(c: (f32, f32), mon: &Mon) -> i32 {
+    let x = c.0 - mon.x as f32;
+    if x <= EDGE_PX {
+        -1
+    } else if x >= mon.w - 1.0 - EDGE_PX {
+        1
+    } else {
+        0
+    }
+}
+
+/// The desktop a window dragged off the `dir` edge goes to: the next or previous one, or a new
+/// one past the last. None when there is nothing before the first.
+pub fn edge_ws(wins: &[Win], cur: i64, dir: i32) -> Option<i64> {
+    let ids = wins.iter().map(|w| w.ws).filter(|&w| w > 0);
+    if dir > 0 {
+        Some(ids.filter(|&w| w > cur).min().unwrap_or(cur.max(ids_max(wins)) + 1))
+    } else {
+        ids.filter(|&w| w < cur).max().or((cur > 1).then_some(cur - 1))
+    }
+}
+
+fn ids_max(wins: &[Win]) -> i64 {
+    wins.iter().map(|w| w.ws).filter(|&w| w > 0).max().unwrap_or(0)
+}
+
+pub fn edge_cmds(src: &str, ws: i64) -> Vec<String> {
+    vec![format!("movetoworkspace {ws},address:{src}")]
+}
+
+/// The tile `src` sits beside and which side of it, so a preview can be undone.
+pub fn anchor(wins: &[Win], ws: i64, src: &str) -> Option<(String, Zone)> {
+    let s = wins.iter().find(|w| w.addr == src)?;
+    let (sx, sy, sr, sb) = (s.at.0, s.at.1, s.at.0 + s.size.0, s.at.1 + s.size.1);
+    let ov = |a0: i32, a1: i32, b0: i32, b1: i32| (a1.min(b1) - a0.max(b0)).max(0);
+    wins.iter()
+        .filter(|w| w.ws == ws && w.addr != src && !w.floating)
+        .filter_map(|w| {
+            let (wr, wb) = (w.at.0 + w.size.0, w.at.1 + w.size.1);
+            let (vo, ho) = (ov(sy, sb, w.at.1, wb), ov(sx, sr, w.at.0, wr));
+            let near = |a: i32, b: i32| (a - b).abs() <= 30;
+            if near(sr, w.at.0) && vo > 0 {
+                Some((vo, w.addr.clone(), Zone::Left))
+            } else if near(sx, wr) && vo > 0 {
+                Some((vo, w.addr.clone(), Zone::Right))
+            } else if near(sb, w.at.1) && ho > 0 {
+                Some((ho, w.addr.clone(), Zone::Up))
+            } else if near(sy, wb) && ho > 0 {
+                Some((ho, w.addr.clone(), Zone::Down))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|c| c.0)
+        .map(|(_, a, z)| (a, z))
 }
 
 /// Where on the target window a dragged window is dropped: the middle swaps, an edge splits.
@@ -501,6 +578,8 @@ pub struct Wm {
     pub want: bool,
     pub cursor: Option<(f32, f32)>,
     pub drag: Option<Drag>,
+    /// Commands a drag preview wants run now.
+    pub pending: Vec<String>,
     pub focus: Option<Focus>,
     /// Where a minimised window came from.
     pub from_ws: HashMap<String, i64>,
@@ -548,6 +627,7 @@ impl Wm {
             want: false,
             cursor: None,
             drag: None,
+            pending: Vec::new(),
             focus: None,
             from_ws: HashMap::new(),
             fetch_busy: false,
@@ -615,8 +695,16 @@ impl Wm {
             w.fullscreen = g.fullscreen;
             w.floating = g.floating;
         }
+        let mut cmds = Vec::new();
         if let Some(d) = &mut self.drag {
             let t = drop_target(&self.f.wins, self.f.ws, &d.src, c);
+            let in_src = self.f.wins.iter().find(|w| w.addr == d.src).is_some_and(|w| {
+                c.0 >= w.at.0 as f32
+                    && c.0 < (w.at.0 + w.size.0) as f32
+                    && c.1 >= w.at.1 as f32
+                    && c.1 < (w.at.1 + w.size.1) as f32
+            });
+            d.edge = edge_of(c, &self.f.mon);
             d.zone = t
                 .map(|w| {
                     Zone::at(
@@ -626,7 +714,23 @@ impl Wm {
                 })
                 .unwrap_or_default();
             d.target = t.map(|w| w.addr.clone());
+            let cand = if d.edge != 0 || (in_src && d.live.is_some()) {
+                d.live.clone()
+            } else {
+                d.target.clone().map(|a| (a, d.zone))
+            };
+            if cand != d.cand {
+                d.cand = cand;
+                d.since = Some(now);
+            }
+            if d.edge == 0 && d.since.is_some_and(|t| now.duration_since(t) >= PREVIEW_AFTER) && d.cand != d.live {
+                if let Some((t, z)) = d.cand.clone().or_else(|| d.orig.clone().filter(|_| d.live.is_some())) {
+                    cmds = drop_cmds(&d.src, &t, z, self.f.ws);
+                }
+                d.live = d.cand.clone();
+            }
         }
+        self.pending = cmds;
         self.decide(now);
     }
 
