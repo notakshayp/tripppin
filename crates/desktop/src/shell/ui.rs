@@ -1512,8 +1512,13 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
                 return Task::batch([wm_run(f.leave_cmds()), wm_sync(s)]);
             }
             let Some(a) = s.wm.active_win().cloned() else { return Task::none() };
-            if a.ws <= 0 || s.wm.f.wins.iter().filter(|w| w.ws == a.ws).count() < 2 {
+            if a.ws <= 0 {
                 return Task::none();
+            }
+            // Alone on its desktop there is nothing to shelve: the window takes the whole
+            // screen instead (and the key gives it back), so the key never does nothing.
+            if s.wm.f.wins.iter().filter(|w| w.ws == a.ws).count() < 2 {
+                return wm_run(vec![wm::maximise_cmd(&a)]);
             }
             let f = wm::Focus::enter(a.ws, &a.addr, &s.wm.f.wins);
             let cmds = f.enter_cmds();

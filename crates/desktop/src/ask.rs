@@ -670,9 +670,13 @@ pub enum Msg {
     /// A pill from the dictation (only the words matter here).
     Dictated(trip::dictate::Pill),
     Focus(bool),
+    /// Ctrl Shift F: in or out of focus mode.
+    FocusToggle,
     Win(kit::Win),
     /// Shows or hides the plan and memory panel.
     Side(bool),
+    /// Enters or leaves focus mode.
+    FocusMode(bool),
     ModelSettings,
     /// Opens (or closes) the model list over the composer.
     PickOpen,
@@ -764,6 +768,9 @@ pub struct Ask {
     win_focus: bool,
     /// The last frame's time, for the working indicator.
     now: Instant,
+    /// Focus mode: only the conversation and the composer, in a readable column the full
+    /// height of the window (Ctrl Shift F or the FOCUS key; Esc or LEAVE to go back).
+    focus_mode: bool,
     /// `None` hides when the active tab has no plan and reveals on wide screens once a plan starts.
     side_open: Option<bool>,
     hist: Option<Hist>,
@@ -879,6 +886,7 @@ impl Ask {
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
             now: Instant::now(),
+            focus_mode: false,
             side_open: None,
             hist: None,
             remember: std::env::var_os("TRIPPPIN_ASK_DEMO").is_none() && crate::shot::target().is_none(),
@@ -1341,6 +1349,17 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
             a.hist = None;
             return iced::widget::operation::focus(COMPOSER);
         }
+        Msg::Win(kit::Win::Escape) if a.focus_mode => {
+            a.focus_mode = false;
+            return iced::widget::operation::focus(COMPOSER);
+        }
+        Msg::FocusToggle => return step(a, Msg::FocusMode(!a.focus_mode)),
+        Msg::FocusMode(on) => {
+            a.focus_mode = on;
+            a.hist = None;
+            a.pop = None;
+            return iced::widget::operation::focus(COMPOSER);
+        }
         Msg::Win(w) => return kit::win_task(w),
         Msg::Side(show) => a.side_open = Some(show),
         Msg::PickOpen => {
@@ -1475,12 +1494,19 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
 }
 
 fn subscription(a: &Ask) -> Subscription<Msg> {
-    let keys = iced::event::listen_with(|e, _, _| match e {
+    let keys = iced::event::listen_with(|e, status, _| match e {
+        // The composer keeps Esc for itself; it still leaves focus mode (and closes the lists).
+        // An Esc nothing took comes through `kit::win_events`.
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            ..
+        }) if status == iced::event::Status::Captured => Some(Msg::Win(kit::Win::Escape)),
         iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) if modifiers.control() => {
             match key.as_ref() {
                 keyboard::Key::Character("t") => Some(Msg::New),
                 keyboard::Key::Character("w") => Some(Msg::CloseActive),
                 keyboard::Key::Character("h") => Some(Msg::HistOpen),
+                keyboard::Key::Character("f" | "F") if modifiers.shift() => Some(Msg::FocusToggle),
                 keyboard::Key::Named(keyboard::key::Named::Tab) => Some(Msg::Next),
                 _ => None,
             }
@@ -1519,8 +1545,70 @@ fn view(a: &Ask) -> El<'_, Msg> {
     .into()
 }
 
+/// The widest the conversation gets in focus mode: a comfortable line of text.
+const FOCUS_W: f32 = 820.0;
+
+/// Focus mode: a slim bar to leave by, then the conversation and the composer in one centred
+/// column the full height of the window. No tabs, plan pane or hints.
+fn focus_view(a: &Ask) -> El<'_, Msg> {
+    let p = a.mode.palette();
+    let t = &a.tabs[a.active];
+    let leave = button(
+        container(
+            row![
+                kit::icon(kit::Icon::Restore, 13.0, p.signal),
+                kit::mono("LEAVE FOCUS · ESC", crate::theme::T_LABEL, p.text)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding(Padding::from([0, 14]))
+        .center_y(Length::Fill),
+    )
+    .height(Length::Fill)
+    .padding(0)
+    .style(move |_, s| button::Style {
+        background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
+        ..Default::default()
+    })
+    .on_press(Msg::FocusMode(false));
+    let title = if t.title.is_empty() { "NEW CHAT".to_string() } else { short_title(&t.title) };
+    let bar = container(
+        row![
+            leave,
+            kit::vrule(p.line),
+            container(kit::mono(title, crate::theme::T_LABEL, p.muted))
+                .padding(Padding::from([0, 14]))
+                .center_y(Length::Fill),
+            Space::new().width(Length::Fill),
+            kit::strip_room(),
+        ]
+        .height(Length::Fill),
+    )
+    .height(32);
+    let body = iced::widget::responsive(move |size| {
+        let w = size.width.min(FOCUS_W);
+        kit::set_layout(w < COMPACT_AT, w < COMPACT_AT);
+        let pad = if w < COMPACT_AT { 12.0 } else { 24.0 };
+        let column = column![conversation(t, a.now, true, p), notice_and_composer(a, w, p)]
+            .spacing(16)
+            .padding(Padding { top: pad, right: pad, bottom: 16.0, left: pad })
+            .max_width(FOCUS_W)
+            .height(Length::Fill);
+        container(column).center_x(Length::Fill).height(Length::Fill).into()
+    });
+    container(column![bar, kit::rule(p.line), body])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
+        .into()
+}
+
 fn full_view(a: &Ask) -> El<'_, Msg> {
     let p = a.mode.palette();
+    if a.focus_mode {
+        return focus_view(a);
+    }
     let t = &a.tabs[a.active];
     let body = iced::widget::responsive(move |size| {
         let narrow = size.width < SIDE_AT;
@@ -1882,6 +1970,20 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
         .align_y(Alignment::Center)
         .into()
     };
+    let mut frow = row![kit::icon(kit::Icon::Maximise, 13.0, p.text)].spacing(8).align_y(Alignment::Center);
+    if !narrow && !kit::compact() {
+        frow =
+            frow.push(text(crate::theme::shown("FOCUS")).font(label_font()).size(crate::theme::T_LABEL).color(p.text));
+    }
+    let focus = button(container(frow).center_y(Length::Fill))
+        .height(Length::Fill)
+        .padding(Padding::from([0, 12]))
+        .style(move |_, s| button::Style {
+            background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
+            ..Default::default()
+        })
+        .on_press(Msg::FocusMode(true));
+    let focus = kit::tip(focus, "Focus: just the conversation (Ctrl Shift F)", p);
     let hc = if a.hist.is_some() { p.signal } else { p.text };
     let mut hrow = row![kit::icon(kit::Icon::History, 15.0, hc)].spacing(8).align_y(Alignment::Center);
     if !narrow && !kit::compact() {
@@ -1898,10 +2000,22 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
         .on_press(Msg::HistOpen);
     let hist = kit::tip(hist, "History: past chats (Ctrl H)", p);
     // The window strip slides down over the top right corner: keep it clear.
-    container(row![tabs, kit::vrule(p.line_strong), hist, end, kit::vrule(p.line_strong), kit::strip_room()].height(40))
-        .height(40)
-        .style(move |_| container::Style { background: Some(Background::Color(p.inset)), ..Default::default() })
-        .into()
+    container(
+        row![
+            tabs,
+            kit::vrule(p.line_strong),
+            focus,
+            kit::vrule(p.line_strong),
+            hist,
+            end,
+            kit::vrule(p.line_strong),
+            kit::strip_room()
+        ]
+        .height(40),
+    )
+    .height(40)
+    .style(move |_| container::Style { background: Some(Background::Color(p.inset)), ..Default::default() })
+    .into()
 }
 
 /// The beat of the working indicator: one lap of the border, and one breath of the mark.
@@ -2861,6 +2975,7 @@ mod tests {
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
             now: Instant::now(),
+            focus_mode: false,
             side_open: None,
             hist: None,
             remember: false,
@@ -2893,6 +3008,7 @@ mod tests {
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
             now: Instant::now(),
+            focus_mode: false,
             side_open: None,
             hist: None,
             remember: false,
@@ -2907,6 +3023,12 @@ mod tests {
         assert!(!a.show_side(false, &a.tabs[0]));
         a.side_open = Some(true);
         assert!(a.show_side(true, &a.tabs[0]));
+        // Focus mode: in with the key, out with Esc; history and the model list close on entry.
+        a.hist = Some(Hist { all: Vec::new(), query: String::new(), loading: false, confirm: None });
+        let _ = super::step(&mut a, Msg::FocusToggle);
+        assert!(a.focus_mode && a.hist.is_none());
+        let _ = super::step(&mut a, Msg::Win(kit::Win::Escape));
+        assert!(!a.focus_mode);
     }
 
     #[test]
@@ -2933,6 +3055,7 @@ mod tests {
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
             now: Instant::now(),
+            focus_mode: false,
             side_open: None,
             hist: None,
             remember: false,
