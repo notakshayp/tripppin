@@ -233,6 +233,7 @@ impl Host {
         if let Some(p) = trip_web_scroll_file() {
             let _ = std::fs::write(p, self.scroll.to_string());
         }
+        crate::shell::signal_shell(&format!("desk-scroll {}", self.scroll));
         if self.legacy.is_running() {
             crate::shell::signal_widgets_web("scroll");
         }

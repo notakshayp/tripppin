@@ -46,6 +46,11 @@ pub fn signal_widgets(line: &str) -> bool {
     overview::signal("tripppin-widgets", line)
 }
 
+/// Sends a line to the shell; false when it is not running.
+pub fn signal_shell(line: &str) -> bool {
+    overview::signal("tripppin-shell", line)
+}
+
 /// Sends a line to the web widget host (`tripppin-widgets`); false when it is not running.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn signal_widgets_web(line: &str) -> bool {

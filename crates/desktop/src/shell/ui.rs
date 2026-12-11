@@ -147,6 +147,9 @@ struct Shell {
     ticks: u32,
 
     snap: hypr::Snapshot,
+    /// How far the widget host has scrolled the widget screen, and the canvas drawn for it.
+    desk_scroll: i32,
+    desk_cache: iced::widget::canvas::Cache,
     snap_busy: bool,
     snap_again: bool,
     pins: Vec<dock::Pin>,
@@ -232,6 +235,8 @@ impl Shell {
             unix: trip::timex::unix_now(),
             ticks: 0,
             snap: hypr::Snapshot::default(),
+            desk_scroll: 0,
+            desk_cache: iced::widget::canvas::Cache::new(),
             snap_busy: true,
             snap_again: false,
             pins: dock::load_pins(),
@@ -492,6 +497,8 @@ enum Msg {
     DockSet(bool),
     /// Re-read theme mode and signal colour immediately.
     RefreshLook,
+    /// The widget host scrolled the widget screen.
+    DeskScroll(i32),
     Wm(WmEv),
 }
 
@@ -592,9 +599,15 @@ fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
             }
             return Task::none();
         }
+        Msg::DeskScroll(n) => {
+            s.desk_scroll = n;
+            s.desk_cache.clear();
+        }
         Msg::RefreshLook => {
+            s.desk_cache.clear();
             s.look_mtime = look_mtime();
             s.mode = Mode::load();
+            s.desk_cache.clear();
             s.signal = theme::load_signal();
             if (s.mode, s.signal) != s.applied {
                 s.applied = (s.mode, s.signal);
@@ -811,6 +824,7 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             }
             s.rebuild_keys();
             s.snap_busy = false;
+            s.desk_cache.clear();
             if std::mem::take(&mut s.snap_again) {
                 s.snap_busy = true;
                 return Task::perform(async { hypr::snapshot() }, Msg::Hypr);
@@ -1070,6 +1084,7 @@ fn tick(s: &mut Shell) -> Task<Msg> {
     if m != s.look_mtime {
         s.look_mtime = m;
         s.mode = Mode::load();
+        s.desk_cache.clear();
         s.signal = theme::load_signal();
     }
     // Light, dark, or signal colour, whoever changed it: the rest of the system follows.
@@ -1110,6 +1125,7 @@ fn toggle(s: &mut Shell, sw: Switch) -> Task<Msg> {
     match sw {
         Switch::Dark => {
             s.mode = if s.mode == Mode::Dark { Mode::Light } else { Mode::Dark };
+            s.desk_cache.clear();
             let mode = s.mode;
             s.applied = (mode, s.signal);
             return Task::perform(
@@ -1183,6 +1199,7 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
                 "dock-on" => Msg::DockSet(true),
                 "dock-off" => Msg::DockSet(false),
                 "look" => Msg::RefreshLook,
+                l if l.starts_with("desk-scroll ") => Msg::DeskScroll(l[12..].trim().parse().unwrap_or(0)),
                 "assist-down" => Msg::AssistDown,
                 "assist-up" => Msg::AssistUp,
                 _ => Msg::OvToggle,
@@ -1671,7 +1688,10 @@ fn view(s: &Shell, id: Id) -> El<'_, Msg> {
     match s.surfaces.get(&id) {
         None => bar(s),
         Some(Kind::Dock) => dock_view(s),
-        Some(Kind::Desk) => desk::view(s.p()).map(Msg::Desk),
+        Some(Kind::Desk) => {
+            let covered = s.snap.clients.iter().any(|c| c.workspace == s.snap.workspace);
+            desk::view(s.p(), s.desk_scroll, covered, &s.desk_cache).map(Msg::Desk)
+        }
         Some(Kind::Panel) => panel_view(s),
         Some(Kind::Dictate) => dictate::view(&s.dict, s.p()),
         Some(Kind::Overview) => match &s.ov {
