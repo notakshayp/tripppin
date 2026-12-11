@@ -52,14 +52,14 @@ struct Cell {
     at: f64,
 }
 
-/// Samples the finished mark into `cols` × `rows` cells (each cell twice as tall as wide).
-fn sample(cols: usize, rows: usize, spark_scale: f64) -> Vec<Cell> {
+/// Samples the finished mark into `cols` × `rows` cells, each `asp` times as tall as it is wide.
+fn sample(cols: usize, rows: usize, asp: f64, spark_scale: f64) -> Vec<Cell> {
     let (bx, by, bw, bh) = BOX;
     let pad = 22.0;
     let (bx, by, bw, bh) = (bx - pad, by - pad, bw + 2.0 * pad, bh + 2.0 * pad);
-    // Fit the box, keeping the mark's shape: a cell is 1 unit wide and 2 tall.
-    let unit = (bw / cols as f64).max(bh / (rows as f64 * 2.0));
-    let (ox, oy) = (bx + bw / 2.0 - cols as f64 * unit / 2.0, by + bh / 2.0 - rows as f64 * unit);
+    // Fit the box, keeping the mark's shape: a cell is 1 unit wide and `asp` tall.
+    let unit = (bw / cols as f64).max(bh / (rows as f64 * asp));
+    let (ox, oy) = (bx + bw / 2.0 - cols as f64 * unit / 2.0, by + bh / 2.0 - rows as f64 * unit * asp / 2.0);
     const SX: usize = 3;
     const SY: usize = 5;
     let n = (SX * SY) as f64;
@@ -71,7 +71,7 @@ fn sample(cols: usize, rows: usize, spark_scale: f64) -> Vec<Cell> {
             for sy in 0..SY {
                 for sx in 0..SX {
                     let x = ox + (c as f64 + (sx as f64 + 0.5) / SX as f64) * unit;
-                    let y = oy + (r as f64 + (sy as f64 + 0.5) / SY as f64) * unit * 2.0;
+                    let y = oy + (r as f64 + (sy as f64 + 0.5) / SY as f64) * unit * asp;
                     if in_spark(x, y, spark_scale, 0.0) {
                         spark += 1.0;
                     } else if ring_at(x, y, 1.0).is_some() {
@@ -161,23 +161,34 @@ fn frame(t: f64, cols: usize, rows: usize, mark: &[Cell], sparks: &[Vec<Cell>]) 
 /// Runs the animation full screen until a key is pressed (or `secs` pass, when given).
 pub fn run(secs: Option<f64>) -> io::Result<()> {
     let mut out = io::stdout();
-    let (tw, th) = terminal::size()?;
-    let (cols, rows) = (tw as usize, th as usize);
-    let (left, top) = (0, 0);
-    let mark = sample(cols, rows, 1.0);
-    let sparks: Vec<Vec<Cell>> = (0..=24).map(|k| sample(cols, rows, k as f64 / 24.0)).collect();
     terminal::enable_raw_mode()?;
     execute!(out, terminal::EnterAlternateScreen, cursor::Hide, terminal::Clear(terminal::ClearType::All))?;
     let start = Instant::now();
     let result = (|| -> io::Result<()> {
+        let mut size = (0, 0);
+        let (mut mark, mut sparks) = (Vec::new(), Vec::new());
         loop {
+            // The window may still be growing to full screen: follow its size.
+            let now = terminal::size()?;
+            if now != size {
+                size = now;
+                let (cols, rows) = (now.0 as usize, now.1 as usize);
+                let asp = terminal::window_size()
+                    .ok()
+                    .filter(|w| w.width > 0 && w.height > 0)
+                    .map_or(2.0, |w| (w.height as f64 / rows as f64) / (w.width as f64 / cols as f64));
+                mark = sample(cols, rows, asp, 1.0);
+                sparks = (0..=24).map(|k| sample(cols, rows, asp, k as f64 / 24.0)).collect();
+                execute!(out, terminal::Clear(terminal::ClearType::All))?;
+            }
+            let (cols, rows) = (size.0 as usize, size.1 as usize);
             let t = start.elapsed().as_secs_f64();
             if secs.is_some_and(|s| t >= s) {
                 return Ok(());
             }
             let cells = frame(t, cols, rows, &mark, &sparks);
             for r in 0..rows {
-                queue!(out, cursor::MoveTo(left as u16, (top + r) as u16))?;
+                queue!(out, cursor::MoveTo(0, r as u16))?;
                 let mut last = None;
                 for c in 0..cols {
                     let (g, (cr, cg, cb)) = cells[r * cols + c];
@@ -206,11 +217,11 @@ mod tests {
 
     #[test]
     fn the_mark_has_a_spark_and_a_ring() {
-        let m = sample(60, 36, 1.0);
+        let m = sample(60, 36, 2.0, 1.0);
         assert!(m.iter().any(|c| c.spark > 0.5));
         assert!(m.iter().any(|c| c.ring > 0.5));
         // The spark is drawn before the ring: at the end of its grow-in, no ring yet.
-        let sparks: Vec<Vec<Cell>> = (0..=4).map(|k| sample(60, 36, k as f64 / 4.0)).collect();
+        let sparks: Vec<Vec<Cell>> = (0..=4).map(|k| sample(60, 36, 2.0, k as f64 / 4.0)).collect();
         let f = frame(SPARK_IN.0 + 0.2, 60, 36, &m, &sparks);
         assert!(f.iter().zip(&m).filter(|(_, c)| c.ring > 0.5).all(|((g, _), _)| *g == ' ' || NOISE.contains(g)));
     }
