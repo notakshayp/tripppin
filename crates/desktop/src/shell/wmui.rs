@@ -1,7 +1,7 @@
 //! What the window controls, the drop indicator, the shelf and the tray look like (Industrial
 //! v2: sharp, hairline, mono labels, signal orange).
 
-use super::wm::{Act, Ev, Win, Wm, short_name};
+use super::wm::{Act, Ev, Win, Wm, Zone, short_name};
 use crate::kit::{self, El, Icon};
 use crate::theme::{Palette, label_bold};
 use iced::widget::{Space, button, column, container, image, mouse_area, pin, row, svg, text};
@@ -115,19 +115,38 @@ pub fn drop_view<'a>(wm: &'a Wm, p: &'static Palette) -> El<'a, Ev> {
     let (x, y) = ((t.at.0 - wm.f.mon.x) as f32, (t.at.1 - wm.f.mon.y) as f32);
     let src = wm.win(&d.src).map(|w| short_name(&w.class)).unwrap_or_default();
     let (sig, fillc) = (p.signal, Color { a: 0.22, ..p.signal });
-    let tile = container(
-        container(kit::mono(format!("SWAP {src} WITH {}", short_name(&t.class)), 11.0, p.on_signal))
-            .padding(Padding::from([5.0, 10.0]))
-            .style(move |_| fill(sig)),
-    )
-    .width(t.size.0 as f32)
-    .height(t.size.1 as f32)
-    .center(Length::Shrink)
-    .style(move |_| container::Style {
+    let (tw, th) = (t.size.0 as f32, t.size.1 as f32);
+    // The half the window would take, drawn solid inside the faint tile.
+    let (zx, zy, zw, zh) = match d.zone {
+        Zone::Swap => (0.0, 0.0, tw, th),
+        Zone::Left => (0.0, 0.0, tw / 2.0, th),
+        Zone::Right => (tw / 2.0, 0.0, tw / 2.0, th),
+        Zone::Up => (0.0, 0.0, tw, th / 2.0),
+        Zone::Down => (0.0, th / 2.0, tw, th / 2.0),
+    };
+    let half = container(Space::new()).width(zw).height(zh).style(move |_| container::Style {
+        background: Some(Background::Color(Color { a: 0.35, ..sig })),
+        ..Default::default()
+    });
+    let half = pin(half).x(zx).y(zy).width(Length::Fill).height(Length::Fill);
+    let word = if d.zone == Zone::Swap {
+        format!("SWAP {src} WITH {}", short_name(&t.class))
+    } else {
+        format!("{} {src}", d.zone.word())
+    };
+    let frame = container(Space::new()).width(tw).height(th).style(move |_| container::Style {
         background: Some(Background::Color(fillc)),
         border: Border { color: sig, width: 2.0, radius: 0.0.into() },
         ..Default::default()
     });
+    let label = container(
+        container(kit::mono(word, 11.0, p.on_signal)).padding(Padding::from([5.0, 10.0])).style(move |_| fill(sig)),
+    )
+    .width(tw)
+    .height(th)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center);
+    let tile = iced::widget::stack![frame, half, label];
     pin(tile).x(x).y(y).width(Length::Fill).height(Length::Fill).into()
 }
 

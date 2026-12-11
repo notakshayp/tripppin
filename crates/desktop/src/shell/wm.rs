@@ -431,6 +431,63 @@ pub enum Ev {
 pub struct Drag {
     pub src: String,
     pub target: Option<String>,
+    pub zone: Zone,
+}
+
+/// Where on the target window a dragged window is dropped: the middle swaps, an edge splits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Zone {
+    #[default]
+    Swap,
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Zone {
+    /// The zone at a point given as fractions (0 to 1) of the target's width and height.
+    pub fn at(fx: f32, fy: f32) -> Zone {
+        let (dx, dy) = (fx - 0.5, fy - 0.5);
+        if dx.abs() < 0.25 && dy.abs() < 0.25 {
+            Zone::Swap
+        } else if dx.abs() >= dy.abs() {
+            if dx < 0.0 { Zone::Left } else { Zone::Right }
+        } else if dy < 0.0 {
+            Zone::Up
+        } else {
+            Zone::Down
+        }
+    }
+
+    pub fn word(self) -> &'static str {
+        match self {
+            Zone::Swap => "SWAP",
+            Zone::Left => "SPLIT LEFT",
+            Zone::Right => "SPLIT RIGHT",
+            Zone::Up => "SPLIT ABOVE",
+            Zone::Down => "SPLIT BELOW",
+        }
+    }
+}
+
+/// Hyprland commands that drop `src` onto `target` in `zone`: a swap, or a re-tile into the
+/// chosen half (the target's pre-selected side takes the window as it comes back from a stash).
+pub fn drop_cmds(src: &str, target: &str, zone: Zone, ws: i64) -> Vec<String> {
+    let dir = match zone {
+        Zone::Swap => return vec![format!("focuswindow address:{src}"), format!("swapwindow address:{target}")],
+        Zone::Left => "l",
+        Zone::Right => "r",
+        Zone::Up => "u",
+        Zone::Down => "d",
+    };
+    vec![
+        format!("focuswindow address:{target}"),
+        format!("layoutmsg preselect {dir}"),
+        format!("movetoworkspacesilent special:tilingtmp,address:{src}"),
+        format!("movetoworkspacesilent {ws},address:{src}"),
+        format!("focuswindow address:{src}"),
+    ]
 }
 
 pub struct Wm {
@@ -559,7 +616,16 @@ impl Wm {
             w.floating = g.floating;
         }
         if let Some(d) = &mut self.drag {
-            d.target = drop_target(&self.f.wins, self.f.ws, &d.src, c).map(|w| w.addr.clone());
+            let t = drop_target(&self.f.wins, self.f.ws, &d.src, c);
+            d.zone = t
+                .map(|w| {
+                    Zone::at(
+                        (c.0 - w.at.0 as f32) / w.size.0.max(1) as f32,
+                        (c.1 - w.at.1 as f32) / w.size.1.max(1) as f32,
+                    )
+                })
+                .unwrap_or_default();
+            d.target = t.map(|w| w.addr.clone());
         }
         self.decide(now);
     }
@@ -610,6 +676,16 @@ pub fn maximise_cmd(w: &Win) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_zones_split_by_edge_and_swap_in_the_middle() {
+        assert_eq!(Zone::at(0.5, 0.5), Zone::Swap);
+        assert_eq!(Zone::at(0.1, 0.5), Zone::Left);
+        assert_eq!(Zone::at(0.9, 0.4), Zone::Right);
+        assert_eq!(Zone::at(0.5, 0.1), Zone::Up);
+        assert_eq!(Zone::at(0.6, 0.95), Zone::Down);
+        assert_eq!(drop_cmds("a", "b", Zone::Left, 2)[1], "layoutmsg preselect l");
+    }
 
     fn win(a: &str, ws: i64, at: (i32, i32), size: (i32, i32)) -> Win {
         Win { addr: a.into(), class: "kitty".into(), ws, ws_name: ws.to_string(), at, size, ..Default::default() }
