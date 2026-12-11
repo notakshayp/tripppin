@@ -70,7 +70,9 @@ pub fn ctl_view<'a>(wm: &'a Wm, w: &'a Win, p: &'static Palette) -> El<'a, Ev> {
     };
     let ink = |act: Act, danger: bool| if wm.hover == Some(act) && danger { p.on_signal } else { p.text };
     let max_icon = if w.fullscreen == 1 { Icon::Restore } else { Icon::Maximise };
-    let label = wm.hover.map_or_else(|| short_name(&w.class), |a| a.name().to_string());
+    let label = wm
+        .hover
+        .map_or_else(|| short_name(if w.class.is_empty() { &w.title } else { &w.class }), |a| a.name().to_string());
     let grip = mouse_area(
         container(glyph(1, 16.0, if wm.hover == Some(Act::Grip) { p.signal } else { p.muted }))
             .width(CELL - 2.0)
