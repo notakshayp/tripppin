@@ -169,29 +169,43 @@ pub fn download(t: &Tier, cancel: &AtomicBool, on_progress: &mut dyn FnMut(Progr
     let part = part_path(&dir, t);
     let have = fs::metadata(&part).map_or(0, |m| m.len());
     if let Some(free) = free_space() {
-        let need = t.size_bytes.saturating_sub(have);
-        // Leave a little room for everything else.
-        if free < need + 1_000_000_000 {
-            bail!(
-                "Not enough space: it needs {:.1} GB free and there's {:.1} GB. Delete a model or other files first.",
-                need as f64 / 1e9,
-                free as f64 / 1e9
-            );
-        }
+        check_space(free, t.size_bytes.saturating_sub(have))?;
     }
     fetch(&t.url, &part, have, t.size_bytes, cancel, on_progress)?;
     on_progress(Progress::Checking);
-    let actual = sha256_file(&part, cancel)?;
-    if actual != t.sha256 {
-        fs::remove_file(&part).ok();
-        bail!("The download was damaged (its checksum didn't match), so it was deleted. Try again.");
-    }
+    verify_part(&part, t, cancel)?;
     fs::rename(&part, dir.join(&t.file)).map_err(|e| not_allowed(e, &dir))?;
     // Readable by the model service.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir.join(&t.file), fs::Permissions::from_mode(0o664)).ok();
+    }
+    Ok(())
+}
+
+/// Room to leave free after a download, for everything else.
+const SPACE_MARGIN: u64 = 200_000_000;
+
+/// Refuses a download that would leave less than the margin free.
+fn check_space(free: u64, need: u64) -> Result<()> {
+    if free < need.saturating_add(SPACE_MARGIN) {
+        bail!(
+            "Not enough space: it needs {:.1} GB free (plus 0.2 GB spare) and there's {:.1} GB. Delete a model or other files first.",
+            need as f64 / 1e9,
+            free as f64 / 1e9
+        );
+    }
+    Ok(())
+}
+
+/// Checks a finished download against the catalog's checksum and size; a bad file is deleted.
+fn verify_part(part: &Path, t: &Tier, cancel: &AtomicBool) -> Result<()> {
+    let len = fs::metadata(part).map_or(0, |m| m.len());
+    let actual = sha256_file(part, cancel)?;
+    if len != t.size_bytes || actual != t.sha256 {
+        fs::remove_file(part).ok();
+        bail!("The download was damaged (its checksum didn't match), so it was deleted. Try again.");
     }
     Ok(())
 }
@@ -346,9 +360,8 @@ pub fn import(src: &Path, cancel: &AtomicBool, on_progress: &mut dyn FnMut(Progr
     let dest = dir.join(&file);
     if !dest.exists() || fs::metadata(&dest).map_or(0, |m| m.len()) != size {
         if let Some(free) = free_space()
-            && free < size + 1_000_000_000
         {
-            bail!("Not enough space: it needs {:.1} GB free. Delete a model or other files first.", size as f64 / 1e9);
+            check_space(free, size)?;
         }
         let part = dir.join(format!("{file}.part"));
         let mut input = File::open(src)?;
@@ -579,5 +592,37 @@ mod tests {
         let stop = AtomicBool::new(true);
         assert!(sha256_file(&f, &stop).unwrap_err().is::<Cancelled>());
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn space_check_keeps_a_margin() {
+        assert!(check_space(1_000_000_000, 800_000_000).is_ok());
+        let e = check_space(1_000_000_000, 850_000_000).unwrap_err().to_string();
+        assert!(e.contains("Not enough space"));
+        assert!(check_space(0, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn bad_download_is_deleted_and_good_one_passes() {
+        let dir = std::env::temp_dir().join(format!("trip-models-verify-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut t = Catalog::builtin().unwrap().tiers[0].clone();
+        let part = dir.join("x.part");
+        fs::write(&part, b"abc").unwrap();
+        let go = AtomicBool::new(false);
+        t.size_bytes = 3;
+        t.sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into();
+        assert!(verify_part(&part, &t, &go).is_ok() && part.exists());
+        t.sha256 = "0".repeat(64);
+        let e = verify_part(&part, &t, &go).unwrap_err().to_string();
+        assert!(e.contains("damaged") && !part.exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn every_catalog_file_is_pinned() {
+        for t in &Catalog::builtin().unwrap().tiers {
+            assert!(t.size_bytes > 0 && t.sha256.len() == 64, "{}", t.id);
+        }
     }
 }
