@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-pub const CTL_W: u32 = 244;
+pub const CTL_W: u32 = kit::STRIP_W;
 pub const CTL_H: u32 = 30;
 const CELL: f32 = 30.0;
 /// The shelf and tray keys: square, like the dock's.

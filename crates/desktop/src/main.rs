@@ -3,6 +3,7 @@
 mod apps;
 mod ask;
 mod files;
+mod highlight;
 mod installer;
 // The toolkit is shared by every screen; each uses part of it.
 #[cfg(test)]

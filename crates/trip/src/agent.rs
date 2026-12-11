@@ -579,6 +579,12 @@ pub trait Ui {
     fn result(&mut self, _text: &str) {}
     /// The next step's command, query or path in full (`step` gets it cut to one line).
     fn full_detail(&mut self, _full: &str) {}
+    /// A piece of the model's working as it streams: its reasoning, or the text it writes beside
+    /// a tool call. Not the answer (that comes through `text`).
+    fn reasoning(&mut self, _piece: &str) {}
+    /// The model server failed (`status`, 0 for a dropped connection); trying again in `secs`.
+    /// `waiting` hears the same in words.
+    fn retrying(&mut self, _secs: u64, _status: u16) {}
 }
 
 /// How a task ended.
@@ -1316,14 +1322,17 @@ fn ask(
             });
         }
         model::Event::Writing => ui.waiting("writing"),
-        model::Event::Retry { secs, status } => ui.waiting(&match status {
-            0 => format!("connection dropped; retrying in {secs}s"),
-            429 => format!("rate limited (429); retrying in {secs}s"),
-            s => format!("the model server is busy ({s}); retrying in {secs}s"),
-        }),
+        model::Event::Retry { secs, status } => {
+            ui.retrying(secs, status);
+            ui.waiting(&match status {
+                0 => format!("connection dropped; retrying in {secs}s"),
+                429 => format!("rate limited (429); retrying in {secs}s"),
+                s => format!("the model server is busy ({s}); retrying in {secs}s"),
+            })
+        }
         // The person hears from the model only through `reply`; text it writes beside a tool
-        // call is its own working, kept in the conversation but not shown.
-        model::Event::Text(_) => {}
+        // call is its own working, shown as the thinking trace.
+        model::Event::Text(t) | model::Event::Thought(t) => ui.reasoning(t),
     })?;
     if reply.usage.prompt > 0 {
         budget.learn(chars, reply.usage.prompt);
@@ -1572,6 +1581,19 @@ fn describe_action(action: &Action) -> (String, String) {
     }
 }
 
+/// What the model is told when the person says no.
+const DENIED: &str = "Error: not run. The person said no. Don't try it again, and don't reach the same goal another way \
+(no other command, tool or workaround). Tell them what you wanted to do and ask what they'd like instead.";
+
+/// What the model is told when the person says no and what to do instead.
+fn denied_instead(note: &str) -> String {
+    format!(
+        "Error: not run. The person said no, and said what to do instead: \"{}\". Do that. Don't try what you \
+were going to do again, and don't reach the same goal another way (no other command, tool or workaround).",
+        note.trim()
+    )
+}
+
 /// Asks the person first when the call is risky. `Some` is the result to give the model when
 /// they said no; `None` means go ahead.
 fn approval(action: &Action, label: &str, detail: &str, ui: &mut dyn Ui) -> Option<String> {
@@ -1583,13 +1605,11 @@ fn approval(action: &Action, label: &str, detail: &str, ui: &mut dyn Ui) -> Opti
     }?;
     use crate::tools::Decision;
     match ui.confirm(label, detail, &req) {
-        Decision::Deny => Some(
-            "Error: not run. The person said no. Don't try the same thing again; tell them what you wanted to do \
-and ask what they'd like instead."
-                .to_string(),
-        ),
+        Decision::Deny => Some(DENIED.to_string()),
+        Decision::DenyInstead(note) if !note.trim().is_empty() => Some(denied_instead(&note)),
+        Decision::DenyInstead(_) => Some(DENIED.to_string()),
         Decision::AllowAlways => {
-            crate::tools::allow_always(req.kind);
+            crate::tools::allow_always(&req.pattern);
             None
         }
         Decision::Allow => None,

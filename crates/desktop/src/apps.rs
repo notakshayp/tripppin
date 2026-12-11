@@ -1232,7 +1232,8 @@ fn tabs<'a>(s: &'a Apps, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
         for e in extra {
             r = r.push(e);
         }
-        r.height(46)
+        // The window strip slides down over the top right corner.
+        r.push(kit::vrule(p.line_strong)).push(kit::strip_room()).height(46)
     };
     if narrow {
         column![

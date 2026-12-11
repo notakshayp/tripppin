@@ -20,6 +20,8 @@ serde_json.workspace = true
 trip = { path = "../trip" }
 hwdetect.workspace = true
 png = "0.18"
+# Code colours in Ask: the grammars and a pure-Rust regex engine; no themes (colours come from the palette).
+syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "wayland", "crisp", "thread-pool", "svg", "image", "tokio", "advanced", "canvas", "fira-sans", "markdown"] }
 

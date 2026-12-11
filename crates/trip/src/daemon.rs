@@ -77,8 +77,13 @@ pub enum Request {
     Ask { text: String },
     /// The ids of the sessions running now.
     Status,
-    /// On a run or attach connection: the answer to the pending `confirm`.
-    Decide { decision: String },
+    /// On a run or attach connection: the answer to the pending `confirm`. `note` goes with
+    /// `instead` (newer clients only; it defaults to empty).
+    Decide {
+        decision: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        note: String,
+    },
     /// On a run or attach connection: stop the task.
     Stop,
 }
@@ -86,34 +91,84 @@ pub enum Request {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "ev", rename_all = "snake_case")]
 pub enum Event {
-    Started { session: String },
-    Text { text: String },
-    Step { label: String, detail: String, full: String },
-    Output { line: String },
-    Note { text: String },
-    StepDone { ok: bool },
+    Started {
+        session: String,
+    },
+    Text {
+        text: String,
+    },
+    Step {
+        label: String,
+        detail: String,
+        full: String,
+    },
+    Output {
+        line: String,
+    },
+    Note {
+        text: String,
+    },
+    StepDone {
+        ok: bool,
+    },
     Thinking,
-    Waiting { what: String },
-    Usage { usage: Usage },
-    Plan { steps: Vec<PlanStep> },
-    Confirm { label: String, detail: String, kind: String, title: String, lines: Vec<(String, String)> },
-    Result { text: String },
-    Done { ok: bool, answer: String, error: String, stats: Option<String> },
-    Status { running: Vec<String> },
+    Waiting {
+        what: String,
+    },
+    Usage {
+        usage: Usage,
+    },
+    Plan {
+        steps: Vec<PlanStep>,
+    },
+    Confirm {
+        label: String,
+        detail: String,
+        kind: String,
+        title: String,
+        lines: Vec<(String, String)>,
+        /// What "always allow" remembers (newer servers only).
+        #[serde(default)]
+        pattern: String,
+    },
+    Result {
+        text: String,
+    },
+    Done {
+        ok: bool,
+        answer: String,
+        error: String,
+        stats: Option<String>,
+    },
+    Status {
+        running: Vec<String>,
+    },
+    /// The model's working as it streams (newer clients only; older ones skip events they
+    /// don't know).
+    Reasoning {
+        text: String,
+    },
+    /// The model server failed; trying again in `secs` (`status` 0: the connection dropped).
+    Retrying {
+        secs: u64,
+        status: u16,
+    },
 }
 
-fn decision_word(d: Decision) -> &'static str {
+fn decision_word(d: &Decision) -> (&'static str, String) {
     match d {
-        Decision::Allow => "allow",
-        Decision::AllowAlways => "always",
-        Decision::Deny => "deny",
+        Decision::Allow => ("allow", String::new()),
+        Decision::AllowAlways => ("always", String::new()),
+        Decision::Deny => ("deny", String::new()),
+        Decision::DenyInstead(note) => ("instead", note.clone()),
     }
 }
 
-fn decision_of(w: &str) -> Decision {
+fn decision_of(w: &str, note: String) -> Decision {
     match w {
         "allow" => Decision::Allow,
         "always" => Decision::AllowAlways,
+        "instead" => Decision::DenyInstead(note),
         _ => Decision::Deny,
     }
 }
@@ -203,6 +258,12 @@ impl Ui for Broadcast {
     fn result(&mut self, text: &str) {
         self.run.broadcast(&Event::Result { text: text.into() });
     }
+    fn reasoning(&mut self, piece: &str) {
+        self.run.broadcast(&Event::Reasoning { text: piece.into() });
+    }
+    fn retrying(&mut self, secs: u64, status: u16) {
+        self.run.broadcast(&Event::Retrying { secs, status });
+    }
     /// Waits for any attached client to answer; with none attached the question stays open
     /// (a client that attaches later is shown it) until the task is stopped.
     fn confirm(&mut self, label: &str, detail: &str, req: &Confirm) -> Decision {
@@ -213,6 +274,7 @@ impl Ui for Broadcast {
             kind: req.kind.into(),
             title: req.title.clone(),
             lines: req.lines.clone(),
+            pattern: req.pattern.clone(),
         });
         loop {
             match self.answers.recv_timeout(Duration::from_millis(200)) {
@@ -390,9 +452,9 @@ fn follow(run: Arc<Run>, join: Option<(String, UnixStream)>, mut reader: BufRead
     let mut line = String::new();
     while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
         match serde_json::from_str::<Request>(&line) {
-            Ok(Request::Decide { decision }) => {
+            Ok(Request::Decide { decision, note }) => {
                 if let Some(tx) = run.decide.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                    let _ = tx.send(decision_of(&decision));
+                    let _ = tx.send(decision_of(&decision, note));
                 }
             }
             Ok(Request::Stop) => run.cancel.store(true, Ordering::Relaxed),
@@ -525,10 +587,13 @@ fn drive(
             Event::Usage { usage } => ui.usage(&usage),
             Event::Plan { steps } => ui.plan(&steps),
             Event::Result { text } => ui.result(&text),
-            Event::Confirm { label, detail, kind, title, lines } => {
+            Event::Reasoning { text } => ui.reasoning(&text),
+            Event::Retrying { secs, status } => ui.retrying(secs, status),
+            Event::Confirm { label, detail, kind, title, lines, pattern } => {
                 let kind = crate::tools::KINDS.iter().find(|k| k.0 == kind).map_or("settings", |k| k.0);
-                let d = ui.confirm(&label, &detail, &Confirm { kind, title, lines });
-                send_line(&mut out, &Request::Decide { decision: decision_word(d).into() });
+                let d = ui.confirm(&label, &detail, &Confirm { kind, title, lines, pattern });
+                let (word, note) = decision_word(&d);
+                send_line(&mut out, &Request::Decide { decision: word.into(), note });
             }
             Event::Done { ok: true, answer, stats, .. } => return Ok(Ok(Done { stats, answer })),
             Event::Done { error, .. } => return Ok(Err(anyhow!("{error}"))),
@@ -599,4 +664,38 @@ pub fn ask(question: &str, on_text: &mut dyn FnMut(&str)) -> Result<Option<Strin
         }
     }
     bail!("tripd went away")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_events_are_additions_old_clients_skip() {
+        let line = serde_json::to_string(&Event::Reasoning { text: "hm".into() }).unwrap();
+        assert_eq!(line, r#"{"ev":"reasoning","text":"hm"}"#);
+        let line = serde_json::to_string(&Event::Retrying { secs: 4, status: 429 }).unwrap();
+        assert_eq!(line, r#"{"ev":"retrying","secs":4,"status":429}"#);
+        // What every client already reads is unchanged.
+        let old: Event = serde_json::from_str(r#"{"ev":"step_done","ok":true}"#).unwrap();
+        assert_eq!(old, Event::StepDone { ok: true });
+    }
+
+    #[test]
+    fn a_decision_with_a_note_round_trips_and_old_ones_still_read() {
+        let (w, note) = decision_word(&Decision::DenyInstead("use flatpak".into()));
+        let line = serde_json::to_string(&Request::Decide { decision: w.into(), note }).unwrap();
+        let Ok(Request::Decide { decision, note }) = serde_json::from_str(&line) else { panic!() };
+        assert_eq!(decision_of(&decision, note), Decision::DenyInstead("use flatpak".into()));
+        let Ok(Request::Decide { decision, note }) = serde_json::from_str(r#"{"op":"decide","decision":"always"}"#)
+        else {
+            panic!()
+        };
+        assert_eq!(decision_of(&decision, note), Decision::AllowAlways);
+        let ev: Event = serde_json::from_str(
+            r#"{"ev":"confirm","label":"exec","detail":"rm x","kind":"deletes","title":"t","lines":[]}"#,
+        )
+        .unwrap();
+        assert!(matches!(ev, Event::Confirm { pattern, .. } if pattern.is_empty()));
+    }
 }

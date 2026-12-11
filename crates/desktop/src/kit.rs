@@ -499,6 +499,18 @@ pub fn win_events() -> Subscription<WinEvent> {
     })
 }
 
+/// How much of an app's top bar the shell's window strip covers: it slides down over the top
+/// right corner, 6 px in from the edge and inside a 40 px bar.
+pub const STRIP_ROOM: f32 = STRIP_W as f32 + 12.0;
+/// The window strip's width (the shell draws it; apps keep room for it).
+pub const STRIP_W: u32 = 244;
+
+/// The end of an app's top bar, kept clear for the window strip so no control sits under it.
+/// It draws nothing: the bar's own background shows through.
+pub fn strip_room<'a, M: 'a>() -> El<'a, M> {
+    iced::widget::Space::new().width(STRIP_ROOM).into()
+}
+
 /// Below this the window shows only its tile (see `tiny`).
 pub const TINY_W: f32 = 360.0;
 pub const TINY_H: f32 = 260.0;

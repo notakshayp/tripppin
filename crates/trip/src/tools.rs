@@ -18,19 +18,24 @@ pub struct Confirm {
     pub kind: &'static str,
     pub title: String,
     pub lines: Vec<(String, String)>,
+    /// What "always allow this kind" remembers, in words a person can read back in Settings:
+    /// the tool and what it acts on (`pkg_add firefox`, `exec apk add`, `service restart sshd`).
+    pub pattern: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
     Allow,
-    /// Allow, and stop asking about this kind.
+    /// Allow, and stop asking about calls that match this one's pattern.
     AllowAlways,
     Deny,
+    /// No, and do this instead: the note goes back to the model.
+    DenyInstead(String),
 }
 
 impl Decision {
-    pub fn allowed(self) -> bool {
-        self != Decision::Deny
+    pub fn allowed(&self) -> bool {
+        matches!(self, Decision::Allow | Decision::AllowAlways)
     }
 }
 
@@ -63,9 +68,59 @@ pub fn set_ask_before(kinds: &[String]) {
     let _ = std::fs::write(f, format!("{}\n", kinds.join(" ")));
 }
 
-pub fn allow_always(kind: &str) {
-    let k: Vec<String> = ask_before().into_iter().filter(|x| x != kind).collect();
-    set_ask_before(&k);
+fn rules_file() -> std::path::PathBuf {
+    paths::config_dir().join("allow-rules")
+}
+
+/// The patterns the person said to always allow, oldest first.
+pub fn allow_rules() -> Vec<String> {
+    std::fs::read_to_string(rules_file())
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn set_allow_rules(rules: &[String]) {
+    let f = rules_file();
+    if let Some(d) = f.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let mut t = rules.join("\n");
+    t.push('\n');
+    let _ = std::fs::write(f, t);
+}
+
+/// Stops asking about calls that match `pattern`.
+pub fn allow_always(pattern: &str) {
+    let mut r = allow_rules();
+    if !pattern.trim().is_empty() && !r.iter().any(|x| x == pattern) {
+        r.push(pattern.trim().to_string());
+        set_allow_rules(&r);
+    }
+}
+
+/// Asks again about calls that match `pattern`.
+pub fn forget_rule(pattern: &str) {
+    let r: Vec<String> = allow_rules().into_iter().filter(|x| x != pattern).collect();
+    set_allow_rules(&r);
+}
+
+/// The pattern of a shell command: the program (past sudo or doas) and, for programs that
+/// take a subcommand, that word too. `apk add -u firefox` is `exec apk add`.
+pub fn exec_pattern(command: &str) -> String {
+    let mut words = command.split_whitespace().skip_while(|w| matches!(*w, "sudo" | "doas" | "env") || w.contains('='));
+    let Some(prog) = words.next() else { return "exec".into() };
+    let prog = prog.rsplit('/').next().unwrap_or(prog);
+    let sub = matches!(prog, "apk" | "rc-service" | "rc-update" | "pip" | "pip3" | "git" | "systemctl" | "nmcli")
+        .then(|| words.find(|w| !w.starts_with('-')))
+        .flatten();
+    match sub {
+        Some(s) => format!("exec {prog} {s}"),
+        None => format!("exec {prog}"),
+    }
 }
 
 /// What `widget_create` tells the model. Strict and complete, for a small model.
@@ -556,6 +611,7 @@ restart these services: {}. For anything else tell the person the exact doas com
 fn confirm_for(name: &str, a: &Value) -> Option<Confirm> {
     let c = match name {
         "pkg_add" => Confirm {
+            pattern: format!("pkg_add {}", sorted_words(s(a, "names"))),
             kind: "installs",
             title: format!("Install {} package{}?", s(a, "names").split_whitespace().count(), plural(s(a, "names"))),
             lines: vec![
@@ -565,16 +621,19 @@ fn confirm_for(name: &str, a: &Value) -> Option<Confirm> {
             ],
         },
         "pkg_remove" => Confirm {
+            pattern: format!("pkg_remove {}", sorted_words(s(a, "names"))),
             kind: "deletes",
             title: format!("Remove {}?", s(a, "names")),
             lines: vec![("packages".into(), s(a, "names").into())],
         },
         "service" if s(a, "action") != "status" => Confirm {
+            pattern: format!("service {} {}", s(a, "action"), s(a, "name")),
             kind: "services",
             title: format!("{} {}?", capital(s(a, "action")), s(a, "name")),
             lines: vec![("service".into(), s(a, "name").into()), ("action".into(), s(a, "action").into())],
         },
         "setting" if s(a, "name") == "wifi" => Confirm {
+            pattern: format!("wifi {}", s(a, "value")),
             kind: "settings",
             title: format!("Connect to {}?", s(a, "value")),
             lines: vec![("network".into(), s(a, "value").into())],
@@ -588,9 +647,17 @@ pub fn needs_ok(name: &str, a: &Value) -> Option<Confirm> {
     confirm_for(name, a).filter(asked)
 }
 
-/// Whether the person wants to be asked about this kind of step.
+/// Whether the person wants to be asked about this step: its kind asks first and no rule they
+/// made allows its pattern.
 fn asked(c: &Confirm) -> bool {
-    ask_before().iter().any(|k| k == c.kind)
+    ask_before().iter().any(|k| k == c.kind) && !allow_rules().contains(&c.pattern)
+}
+
+fn sorted_words(s: &str) -> String {
+    let mut w: Vec<&str> = s.split_whitespace().collect();
+    w.sort_unstable();
+    w.dedup();
+    w.join(" ")
 }
 
 fn plural(names: &str) -> &'static str {
@@ -638,6 +705,7 @@ fn classify_exec(command: &str) -> Option<Confirm> {
         }
         .into(),
         lines: vec![("command".into(), command.lines().next().unwrap_or("").chars().take(100).collect())],
+        pattern: exec_pattern(command),
     };
     Some(c)
 }
@@ -659,6 +727,7 @@ pub fn needs_ok_write(path: &str) -> Option<Confirm> {
             ("file".into(), path.into()),
             ("exists".into(), if p.exists() { "yes, it's replaced".into() } else { "no, new file".into() }),
         ],
+        pattern: format!("write {}/", p.parent().unwrap_or(&p).display()),
     };
     Some(c).filter(asked)
 }
@@ -899,6 +968,18 @@ mod tests {
 
     fn obj(v: Value) -> Map<String, Value> {
         v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn always_allow_patterns_name_the_tool_and_what_it_acts_on() {
+        assert_eq!(exec_pattern("doas apk add -u firefox"), "exec apk add");
+        assert_eq!(exec_pattern("rm -rf ~/x"), "exec rm");
+        assert_eq!(exec_pattern("LANG=C /sbin/rc-service sshd restart"), "exec rc-service sshd");
+        let c = confirm_for("pkg_add", &json!({"names": "vlc firefox vlc"})).unwrap();
+        assert_eq!(c.pattern, "pkg_add firefox vlc");
+        let c = confirm_for("service", &json!({"name": "sshd", "action": "restart"})).unwrap();
+        assert_eq!(c.pattern, "service restart sshd");
+        assert_eq!(classify_exec("rm a").unwrap().pattern, "exec rm");
     }
 
     #[test]
