@@ -73,11 +73,19 @@ struct ToolRow {
     expanded: bool,
 }
 
+/// The model's working between steps: its reasoning, or what it wrote beside a tool call.
+#[derive(Clone, Debug)]
+struct Thought {
+    text: String,
+    open: bool,
+}
+
 #[derive(Clone, Debug)]
 enum Kind {
     You(String),
     Text(String),
     Tool(ToolRow),
+    Thinking(Thought),
     Note(String),
     Error(String),
 }
@@ -100,6 +108,7 @@ impl Kind {
     fn copy_text(&self) -> String {
         match self {
             Kind::You(s) | Kind::Text(s) | Kind::Note(s) | Kind::Error(s) => s.clone(),
+            Kind::Thinking(th) => th.text.trim().to_string(),
             Kind::Tool(t) => {
                 let detail = if t.full.trim().is_empty() { &t.detail } else { &t.full };
                 format!("{} {}\n{}", t.label, detail, t.output).trim().to_string()
@@ -125,6 +134,7 @@ impl Item {
     fn texts(&self) -> (String, String) {
         match &self.kind {
             Kind::You(s) | Kind::Text(s) => (s.clone(), String::new()),
+            Kind::Thinking(th) if th.open => (th.text.trim().to_string(), String::new()),
             Kind::Tool(t) if t.expanded => {
                 let full = if t.full.trim() == t.detail.trim() { String::new() } else { t.full.clone() };
                 let lines: Vec<&str> = t.output.lines().collect();
@@ -157,15 +167,27 @@ fn parse_md(kind: &Kind) -> Vec<markdown::Item> {
 #[derive(Clone, Debug)]
 pub enum Ev {
     Text(String),
-    Step { label: String, detail: String, full: String },
+    Step {
+        label: String,
+        detail: String,
+        full: String,
+    },
     Output(String),
     Note(String),
     StepDone(bool),
     Waiting(String),
     Usage(Usage),
     Plan(Vec<PlanStep>),
-    Confirm { label: String, detail: String, req: Confirm },
+    Confirm {
+        label: String,
+        detail: String,
+        req: Confirm,
+    },
     Result(String),
+    /// A piece of the model's working (the thinking trace).
+    Reasoning(String),
+    /// The model server failed; trying again in this many seconds.
+    Retrying(u64),
 }
 
 struct Tab {
@@ -189,6 +211,10 @@ struct Tab {
     widget: bool,
     /// When the running step started, for the debug view's timings.
     step_at: Option<Instant>,
+    /// The model server failed and is tried again at this time.
+    retry_at: Option<Instant>,
+    /// When the running request started, for the working indicator's beat.
+    since: Instant,
 }
 
 impl Tab {
@@ -213,6 +239,8 @@ impl Tab {
             widget_first: false,
             widget: false,
             step_at: None,
+            retry_at: None,
+            since: Instant::now(),
         }
     }
 
@@ -321,7 +349,29 @@ impl Tab {
                 _ => {}
             }
         }
+        if !matches!(ev, Ev::Retrying(_) | Ev::Waiting(_)) {
+            self.retry_at = None;
+        }
         match ev {
+            Ev::Reasoning(piece) => match self.items.last_mut().map(|i| &mut i.kind) {
+                Some(Kind::Thinking(th)) => th.text.push_str(&piece),
+                _ => {
+                    if !piece.trim().is_empty() {
+                        let text = piece.trim_start().to_string();
+                        self.items.push(Item::new(Kind::Thinking(Thought { text, open: false })));
+                    }
+                }
+            },
+            Ev::Retrying(secs) => self.retry_at = Some(Instant::now() + Duration::from_secs(secs)),
+            // A model that answers without a tool streams its answer as working first: the
+            // answer replaces that trace rather than repeating it.
+            Ev::Text(piece)
+                if matches!(self.items.last().map(|i| &i.kind),
+                    Some(Kind::Thinking(th)) if !piece.trim().is_empty() && th.text.trim() == piece.trim()) =>
+            {
+                self.items.pop();
+                self.items.push(Item::new(Kind::Text(piece.trim_start().to_string())));
+            }
             Ev::Text(piece) => match self.items.last_mut().map(|i| &mut i.kind) {
                 Some(Kind::Text(t)) => t.push_str(&piece),
                 _ => {
@@ -395,6 +445,7 @@ impl Tab {
         self.pending = None;
         self.reply = None;
         self.waiting.clear();
+        self.retry_at = None;
         self.session = Some(session);
         for i in self.items.iter_mut() {
             if let Kind::Tool(t) = &mut i.kind
@@ -494,6 +545,7 @@ fn spawn_agent(
 ) {
     t.running = true;
     t.done = false;
+    t.since = Instant::now();
     t.waiting = "thinking".into();
     t.cancel = Arc::new(AtomicBool::new(false));
     let (reply_tx, reply_rx) = channel();
@@ -571,6 +623,12 @@ impl Ui for AgentUi {
     }
     fn result(&mut self, text: &str) {
         self.send(Ev::Result(text.to_string()));
+    }
+    fn reasoning(&mut self, piece: &str) {
+        self.send(Ev::Reasoning(piece.to_string()));
+    }
+    fn retrying(&mut self, secs: u64, _status: u16) {
+        self.send(Ev::Retrying(secs));
     }
 }
 
@@ -695,6 +753,8 @@ pub struct Ask {
     focused: Arc<AtomicBool>,
     /// Whether this window is the focused one, for the strip colour.
     win_focus: bool,
+    /// The last frame's time, for the working indicator.
+    now: Instant,
     /// `None` hides when the active tab has no plan and reveals on wide screens once a plan starts.
     side_open: Option<bool>,
     hist: Option<Hist>,
@@ -809,6 +869,7 @@ impl Ask {
             has_model: trip::models::has_model(),
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
+            now: Instant::now(),
             side_open: None,
             hist: None,
             remember: std::env::var_os("TRIPPPIN_ASK_DEMO").is_none() && crate::shot::target().is_none(),
@@ -1142,11 +1203,11 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
                 let _ = tx.send(d);
             }
         }
-        Msg::Toggle(i) => {
-            if let Some(Kind::Tool(t)) = a.tabs[a.active].items.get_mut(i).map(|x| &mut x.kind) {
-                t.expanded = !t.expanded;
-            }
-        }
+        Msg::Toggle(i) => match a.tabs[a.active].items.get_mut(i).map(|x| &mut x.kind) {
+            Some(Kind::Tool(t)) => t.expanded = !t.expanded,
+            Some(Kind::Thinking(th)) => th.open = !th.open,
+            _ => {}
+        },
         Msg::Agent(id, ev) => {
             if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id) {
                 t.apply(ev);
@@ -1166,7 +1227,10 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
             a.model = trip::models::model_label();
             a.has_model = trip::models::has_model();
         }
-        Msg::Frame(now) => a.tabs.iter_mut().for_each(|t| t.tick(now)),
+        Msg::Frame(now) => {
+            a.now = now;
+            a.tabs.iter_mut().for_each(|t| t.tick(now));
+        }
         Msg::Dictate => {
             // Starts or finishes the recording (the shell shows the pill); the words come back
             // over this app's own socket.
@@ -1404,6 +1468,12 @@ fn subscription(a: &Ask) -> Subscription<Msg> {
     if a.animating() {
         subs.push(window::frames().map(Msg::Frame));
     }
+    // The working indicator: about 30 frames a second while the open chat works, none when
+    // it is idle or waiting on the person.
+    let t = &a.tabs[a.active];
+    if t.running && t.pending.is_none() {
+        subs.push(iced::time::every(Duration::from_millis(33)).map(Msg::Frame));
+    }
     Subscription::batch(subs)
 }
 
@@ -1436,8 +1506,10 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
         };
         let show_side = a.show_side(narrow, t);
         let main_w = if show_side && !narrow { size.width - 300.0 } else { size.width };
-        let main =
-            column![conversation(t, p), notice_and_composer(a, main_w, p)].spacing(16).padding(pad).width(Length::Fill);
+        let main = column![conversation(t, a.now, !show_side, p), notice_and_composer(a, main_w, p)]
+            .spacing(16)
+            .padding(pad)
+            .width(Length::Fill);
         let inner: El<'_, Msg> = if narrow {
             if show_side { sidebar(t, Length::Fill, p) } else { main.into() }
         } else if show_side {
@@ -1804,6 +1876,231 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
         .into()
 }
 
+/// The beat of the working indicator: one lap of the border, and one breath of the mark.
+const LAP: f32 = 2.4;
+const BREATH: f32 = 1.6;
+
+/// The working indicator's border: a hairline box with a short bright segment running round it.
+struct Runner {
+    phase: f32,
+    line: Color,
+    lit: Color,
+}
+
+impl<M> iced::widget::canvas::Program<M> for Runner {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        _cursor: iced::mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        use iced::widget::canvas::{Frame, Path, Stroke};
+        let mut f = Frame::new(renderer, bounds.size());
+        let (w, h) = (bounds.width - 1.0, bounds.height - 1.0);
+        f.stroke(
+            &Path::rectangle(iced::Point::new(0.5, 0.5), iced::Size::new(w, h)),
+            Stroke::default().with_color(self.line).with_width(1.0),
+        );
+        let lap = 2.0 * (w + h);
+        let seg = runner_points(self.phase * lap, lap * 0.12, w, h);
+        let path = Path::new(|b| {
+            for (k, pt) in seg.iter().enumerate() {
+                if k == 0 { b.move_to(*pt) } else { b.line_to(*pt) }
+            }
+        });
+        f.stroke(&path, Stroke::default().with_color(self.lit).with_width(2.0));
+        vec![f.into_geometry()]
+    }
+}
+
+/// The points of a stretch `len` long that starts `from` along a `w` x `h` box's edge
+/// (clockwise from the top left), with a point at each corner it turns.
+fn runner_points(from: f32, len: f32, w: f32, h: f32) -> Vec<iced::Point> {
+    let lap = 2.0 * (w + h);
+    let at = |d: f32| {
+        let d = d.rem_euclid(lap);
+        let (x, y) = if d < w {
+            (d, 0.0)
+        } else if d < w + h {
+            (w, d - w)
+        } else if d < 2.0 * w + h {
+            (w - (d - w - h), h)
+        } else {
+            (0.0, h - (d - 2.0 * w - h))
+        };
+        iced::Point::new(x + 0.5, y + 0.5)
+    };
+    let start = from.rem_euclid(lap);
+    let mut pts = vec![at(start)];
+    for c in [w, w + h, 2.0 * w + h, lap, lap + w, lap + w + h, lap + 2.0 * w + h] {
+        if c > start && c < start + len {
+            pts.push(at(c));
+        }
+    }
+    pts.push(at(start + len));
+    pts
+}
+
+/// What the chat is doing now, in a hairline box with a segment running round it and the spark
+/// mark breathing; a retry shows in the signal colour with its countdown.
+fn working<'a>(t: &'a Tab, now: Instant, p: &'static Palette) -> El<'a, Msg> {
+    let secs = now.saturating_duration_since(t.since).as_secs_f32();
+    let phase = (secs / LAP).fract();
+    let breath = 0.55 + 0.45 * (secs / BREATH * std::f32::consts::TAU).cos();
+    let retry = t.retry_at.and_then(|r| r.checked_duration_since(now));
+    let (words, c) = match retry {
+        Some(left) => (format!("model busy · retrying in {}s", left.as_secs() + 1), p.signal),
+        None => (format!("{}…", t.waiting), p.muted),
+    };
+    let lit = if retry.is_some() { p.signal } else { p.spark };
+    // Long status lines (a prompt being read, a retry) wrap: the box grows to its words and is
+    // never wider than the conversation.
+    let words = text(crate::theme::shown(words.caps()))
+        .font(label_font())
+        .size(crate::theme::T_LABEL)
+        .color(c)
+        .wrapping(text::Wrapping::WordOrGlyph);
+    let inside = container(
+        row![kit::icon(kit::Icon::Spark, 14.0, fade(lit, breath)), words].spacing(10).align_y(Alignment::Center),
+    )
+    .padding(Padding::from([9, 12]))
+    .max_width(806);
+    // The words set the box's size (a stack takes its first layer's); the border is drawn over it.
+    let border =
+        iced::widget::canvas(Runner { phase, line: p.line_strong, lit }).width(Length::Fill).height(Length::Fill);
+    stack![inside, border].into()
+}
+
+/// The plan in the conversation when the side pane is hidden: each step with its box ticked off.
+fn plan_card<'a>(plan: &'a [PlanStep], p: &'static Palette) -> El<'a, Msg> {
+    let settled = plan.iter().filter(|s| s.settled()).count();
+    let mut col = column![
+        container(kit::mono(format!("PLAN · {settled}/{}", plan.len()), crate::theme::T_LABEL, p.muted))
+            .padding(Padding::from([8, 12])),
+        kit::rule(p.line),
+    ];
+    let current = plan.iter().position(|s| !s.settled());
+    for (i, s) in plan.iter().enumerate() {
+        let now = Some(i) == current;
+        col = col.push(
+            row![plan_box(s, now, p), kit::mono(s.text.as_str(), crate::theme::T_LABEL, plan_ink(s, now, p))]
+                .spacing(10)
+                .padding(Padding::from([6, 12])),
+        );
+    }
+    container(col)
+        .max_width(860)
+        .style(move |_| container::Style {
+            border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn plan_ink(s: &PlanStep, current: bool, p: &'static Palette) -> Color {
+    if s.done {
+        p.spark
+    } else if s.blocked.is_some() || current {
+        p.signal
+    } else {
+        p.dim
+    }
+}
+
+/// A plan step's square: filled when done, crossed when blocked, outlined in signal when next.
+fn plan_box<'a>(s: &PlanStep, current: bool, p: &'static Palette) -> El<'a, Msg> {
+    let c = plan_ink(s, current, p);
+    let (fill, mark) = if s.done {
+        (p.spark, "")
+    } else if s.blocked.is_some() {
+        (Color { a: 0.25, ..p.signal }, "×")
+    } else {
+        (Color::TRANSPARENT, "")
+    };
+    let glyph = text(crate::theme::shown(mark)).font(label_bold()).size(9).color(p.signal).align_x(Alignment::Center);
+    container(container(glyph).width(12).height(12).style(move |_| container::Style {
+        background: Some(Background::Color(fill)),
+        border: Border { color: c, width: 1.0, radius: 0.0.into() },
+        ..Default::default()
+    }))
+    .padding(Padding { top: 2.0, ..Padding::ZERO })
+    .into()
+}
+
+/// The thinking trace: one quiet line (the latest of it) that opens to the whole text.
+fn thinking_row<'a>(item: &'a Item, i: usize, th: &'a Thought, live: bool, p: &'static Palette) -> El<'a, Msg> {
+    let v = item.born.value;
+    let words = th.text.split_whitespace().count();
+    let title = if live { "THINKING".to_string() } else { format!("THOUGHT · {words} WORDS") };
+    let head = row![
+        kit::mono(if th.open { "−" } else { "+" }, crate::theme::T_LABEL, fade(p.dim, v)),
+        kit::mono(title, crate::theme::T_LABEL, fade(if live { p.spark } else { p.muted }, v)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let mut col = column![head].spacing(4);
+    if th.open {
+        col = col.push(selectable(item, i, 0, ui(), crate::theme::T_SMALL, fade(p.muted, v), p));
+    } else {
+        let last = th.text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+        col = col.push(
+            text(kit::ellipsize(last, 140))
+                .font(ui())
+                .size(crate::theme::T_SMALL)
+                .color(fade(p.dim, v))
+                .wrapping(text::Wrapping::None),
+        );
+    }
+    let face = button(container(col).padding(Padding { top: 2.0, right: 8.0, bottom: 2.0, left: 12.0 }))
+        .padding(0)
+        .width(Length::Fill)
+        .style(move |_, s| button::Style {
+            background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
+            ..Default::default()
+        })
+        .on_press(Msg::Toggle(i));
+    container(row![kit::vrule(fade(p.line_strong, v)), face]).max_width(860).into()
+}
+
+/// The glyph for a step, by what kind of tool it is.
+fn tool_icon(label: &str) -> kit::Icon {
+    let l = label.to_lowercase();
+    let has = |w: &str| l.contains(w);
+    if has("web") || has("search") || has("research") {
+        kit::Icon::Search
+    } else if has("exec") || has("job") {
+        kit::Icon::Terminal
+    } else if has("pkg") || has("store") || has("install") {
+        kit::Icon::Download
+    } else if has("remove") || has("delete") {
+        kit::Icon::Trash
+    } else if has("list") || has("folder") {
+        kit::Icon::Folder
+    } else if has("read") || has("write") || has("edit") || has("file") {
+        kit::Icon::File
+    } else if has("widget") {
+        kit::Icon::Widgets
+    } else if has("service") || has("setting") || has("model") {
+        kit::Icon::Settings
+    } else if has("open") || has("app") {
+        kit::Icon::Apps
+    } else if has("blocked") {
+        kit::Icon::Warning
+    } else {
+        kit::Icon::Spark
+    }
+}
+
+/// What a finished step returned, in one line, for its closed row.
+fn result_line(output: &str) -> String {
+    let line = output.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    kit::ellipsize(line, 120)
+}
+
 fn state_label(s: Status) -> &'static str {
     match s {
         Status::Waiting => "WAIT",
@@ -1813,7 +2110,7 @@ fn state_label(s: Status) -> &'static str {
     }
 }
 
-fn conversation<'a>(t: &'a Tab, p: &'static Palette) -> El<'a, Msg> {
+fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Palette) -> El<'a, Msg> {
     let mut col = column![].spacing(16).width(Length::Fill);
     if t.items.is_empty() && !t.running {
         col = col.push(kit::label("Say what you want done. Trip shows each step and asks before anything risky.", p));
@@ -1836,6 +2133,12 @@ fn conversation<'a>(t: &'a Tab, p: &'static Palette) -> El<'a, Msg> {
             }
             Kind::Note(s) => {
                 col = col.push(who("", p.spark, kit::mono(s, crate::theme::T_LABEL, fade(p.muted, v)), shift, v));
+            }
+            Kind::Thinking(th) => {
+                let live = t.running && i + 1 == t.items.len();
+                let tag = if after_you { "TRIP" } else { "" };
+                col = col.push(who(tag, p.spark, thinking_row(item, i, th, live, p), shift, v));
+                after_you = false;
             }
             Kind::Error(s) => {
                 let is_latest = i + 1 == t.items.len() && !t.running;
@@ -1877,11 +2180,13 @@ fn conversation<'a>(t: &'a Tab, p: &'static Palette) -> El<'a, Msg> {
         }
         i += 1;
     }
+    if plan_inline && !t.plan.is_empty() && (t.running || t.plan.iter().any(|s| !s.settled())) {
+        col = col.push(who("", p.spark, plan_card(&t.plan, p), 0.0, 1.0));
+    }
     if let Some(req) = &t.pending {
         col = col.push(ok_box(req, p));
     } else if t.running {
-        let w = format!("{}…", t.waiting);
-        col = col.push(who("", p.spark, kit::mono(w.caps(), crate::theme::T_LABEL, p.muted), 0.0, 1.0));
+        col = col.push(who("", p.spark, working(t, now, p), 0.0, 1.0));
     }
     scrollable(col).anchor_bottom().height(Length::Fill).width(Length::Fill).into()
 }
@@ -2083,14 +2388,22 @@ fn who<'a>(name: &'static str, c: Color, body: El<'a, Msg>, shift: f32, v: f32) 
 }
 
 fn step_row<'a>(index: usize, n: usize, item: &'a Item, t: &'a ToolRow, v: f32, p: &'static Palette) -> El<'a, Msg> {
-    let c = fade(if t.status == Status::Ok { p.spark } else { p.signal }, v);
+    let c = fade(
+        match t.status {
+            Status::Ok => p.spark,
+            Status::Running => p.text,
+            _ => p.signal,
+        },
+        v,
+    );
     let detail = t.detail.as_str();
     let head = row![
         text(crate::theme::shown(format!("{n:02}")))
             .font(label_font())
             .size(crate::theme::T_LABEL)
             .color(fade(p.dim, v))
-            .width(34),
+            .width(28),
+        container(kit::icon(tool_icon(&t.label), 13.0, c)).width(22),
         text(t.label.caps()).font(label_font()).size(crate::theme::T_LABEL).color(c).width(if kit::compact() {
             64
         } else {
@@ -2112,7 +2425,22 @@ fn step_row<'a>(index: usize, n: usize, item: &'a Item, t: &'a ToolRow, v: f32, 
             .align_x(Alignment::End),
     ]
     .align_y(Alignment::Center);
-    let line = container(head).padding(Padding { top: 10.0, right: 10.0, bottom: 10.0, left: 10.0 });
+    let mut face_col = column![head].spacing(4);
+    if !t.expanded && matches!(t.status, Status::Ok | Status::Fail) && !t.output.trim().is_empty() {
+        let lead = if kit::compact() { 50.0 } else { 150.0 };
+        face_col = face_col.push(
+            row![
+                Space::new().width(lead),
+                text(crate::theme::shown(format!("→ {}", result_line(&t.output))))
+                    .font(label_font())
+                    .size(crate::theme::T_LABEL)
+                    .color(fade(p.dim, v))
+                    .wrapping(text::Wrapping::None),
+            ]
+            .clip(true),
+        );
+    }
+    let line = container(face_col).padding(Padding { top: 10.0, right: 10.0, bottom: 10.0, left: 10.0 });
     let face = button(line)
         .padding(0)
         .width(Length::Fill)
@@ -2410,6 +2738,37 @@ mod tests {
     }
 
     #[test]
+    fn thinking_streams_into_one_trace_and_an_answer_replaces_its_copy() {
+        let mut t = Tab::new(1);
+        t.apply(Ev::Reasoning("Let me ".into()));
+        t.apply(Ev::Reasoning("check.".into()));
+        t.apply(step("exec"));
+        let Kind::Thinking(th) = &t.items[0].kind else { panic!() };
+        assert_eq!(th.text, "Let me check.");
+        // A reply without a tool streams as working first, then arrives as the answer.
+        t.apply(Ev::Reasoning("It is 4.".into()));
+        t.apply(Ev::Text("It is 4.".into()));
+        assert_eq!(t.items.len(), 3);
+        assert!(matches!(&t.items[2].kind, Kind::Text(s) if s == "It is 4."));
+        t.apply(Ev::Retrying(5));
+        assert!(t.retry_at.is_some());
+        t.apply(Ev::Reasoning("again".into()));
+        assert!(t.retry_at.is_none());
+    }
+
+    #[test]
+    fn the_runner_turns_corners() {
+        // A 100 x 20 box: a stretch from 90 along the top, 30 long, ends 20 down the right side.
+        let pts = runner_points(90.0, 30.0, 100.0, 20.0);
+        assert_eq!(pts.len(), 3);
+        assert_eq!((pts[1].x, pts[1].y), (100.5, 0.5));
+        assert_eq!((pts[2].x, pts[2].y), (100.5, 20.5));
+        // Past the end of the lap it wraps to the start.
+        let pts = runner_points(235.0, 10.0, 100.0, 20.0);
+        assert_eq!((pts[1].x, pts[1].y), (0.5, 0.5));
+    }
+
+    #[test]
     fn a_confirmed_call_reuses_its_waiting_row() {
         let mut t = Tab::new(1);
         let req = Confirm { kind: "installs", title: "x".into(), lines: vec![] };
@@ -2433,6 +2792,7 @@ mod tests {
             has_model: true,
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
+            now: Instant::now(),
             side_open: None,
             hist: None,
             remember: false,
@@ -2464,6 +2824,7 @@ mod tests {
             has_model: true,
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
+            now: Instant::now(),
             side_open: None,
             hist: None,
             remember: false,
@@ -2503,6 +2864,7 @@ mod tests {
             has_model: true,
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
+            now: Instant::now(),
             side_open: None,
             hist: None,
             remember: false,

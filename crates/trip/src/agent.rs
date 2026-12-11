@@ -579,6 +579,12 @@ pub trait Ui {
     fn result(&mut self, _text: &str) {}
     /// The next step's command, query or path in full (`step` gets it cut to one line).
     fn full_detail(&mut self, _full: &str) {}
+    /// A piece of the model's working as it streams: its reasoning, or the text it writes beside
+    /// a tool call. Not the answer (that comes through `text`).
+    fn reasoning(&mut self, _piece: &str) {}
+    /// The model server failed (`status`, 0 for a dropped connection); trying again in `secs`.
+    /// `waiting` hears the same in words.
+    fn retrying(&mut self, _secs: u64, _status: u16) {}
 }
 
 /// How a task ended.
@@ -1316,14 +1322,17 @@ fn ask(
             });
         }
         model::Event::Writing => ui.waiting("writing"),
-        model::Event::Retry { secs, status } => ui.waiting(&match status {
-            0 => format!("connection dropped; retrying in {secs}s"),
-            429 => format!("rate limited (429); retrying in {secs}s"),
-            s => format!("the model server is busy ({s}); retrying in {secs}s"),
-        }),
+        model::Event::Retry { secs, status } => {
+            ui.retrying(secs, status);
+            ui.waiting(&match status {
+                0 => format!("connection dropped; retrying in {secs}s"),
+                429 => format!("rate limited (429); retrying in {secs}s"),
+                s => format!("the model server is busy ({s}); retrying in {secs}s"),
+            })
+        }
         // The person hears from the model only through `reply`; text it writes beside a tool
-        // call is its own working, kept in the conversation but not shown.
-        model::Event::Text(_) => {}
+        // call is its own working, shown as the thinking trace.
+        model::Event::Text(t) | model::Event::Thought(t) => ui.reasoning(t),
     })?;
     if reply.usage.prompt > 0 {
         budget.learn(chars, reply.usage.prompt);

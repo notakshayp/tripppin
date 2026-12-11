@@ -86,20 +86,65 @@ pub enum Request {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "ev", rename_all = "snake_case")]
 pub enum Event {
-    Started { session: String },
-    Text { text: String },
-    Step { label: String, detail: String, full: String },
-    Output { line: String },
-    Note { text: String },
-    StepDone { ok: bool },
+    Started {
+        session: String,
+    },
+    Text {
+        text: String,
+    },
+    Step {
+        label: String,
+        detail: String,
+        full: String,
+    },
+    Output {
+        line: String,
+    },
+    Note {
+        text: String,
+    },
+    StepDone {
+        ok: bool,
+    },
     Thinking,
-    Waiting { what: String },
-    Usage { usage: Usage },
-    Plan { steps: Vec<PlanStep> },
-    Confirm { label: String, detail: String, kind: String, title: String, lines: Vec<(String, String)> },
-    Result { text: String },
-    Done { ok: bool, answer: String, error: String, stats: Option<String> },
-    Status { running: Vec<String> },
+    Waiting {
+        what: String,
+    },
+    Usage {
+        usage: Usage,
+    },
+    Plan {
+        steps: Vec<PlanStep>,
+    },
+    Confirm {
+        label: String,
+        detail: String,
+        kind: String,
+        title: String,
+        lines: Vec<(String, String)>,
+    },
+    Result {
+        text: String,
+    },
+    Done {
+        ok: bool,
+        answer: String,
+        error: String,
+        stats: Option<String>,
+    },
+    Status {
+        running: Vec<String>,
+    },
+    /// The model's working as it streams (newer clients only; older ones skip events they
+    /// don't know).
+    Reasoning {
+        text: String,
+    },
+    /// The model server failed; trying again in `secs` (`status` 0: the connection dropped).
+    Retrying {
+        secs: u64,
+        status: u16,
+    },
 }
 
 fn decision_word(d: Decision) -> &'static str {
@@ -202,6 +247,12 @@ impl Ui for Broadcast {
     }
     fn result(&mut self, text: &str) {
         self.run.broadcast(&Event::Result { text: text.into() });
+    }
+    fn reasoning(&mut self, piece: &str) {
+        self.run.broadcast(&Event::Reasoning { text: piece.into() });
+    }
+    fn retrying(&mut self, secs: u64, status: u16) {
+        self.run.broadcast(&Event::Retrying { secs, status });
     }
     /// Waits for any attached client to answer; with none attached the question stays open
     /// (a client that attaches later is shown it) until the task is stopped.
@@ -525,6 +576,8 @@ fn drive(
             Event::Usage { usage } => ui.usage(&usage),
             Event::Plan { steps } => ui.plan(&steps),
             Event::Result { text } => ui.result(&text),
+            Event::Reasoning { text } => ui.reasoning(&text),
+            Event::Retrying { secs, status } => ui.retrying(secs, status),
             Event::Confirm { label, detail, kind, title, lines } => {
                 let kind = crate::tools::KINDS.iter().find(|k| k.0 == kind).map_or("settings", |k| k.0);
                 let d = ui.confirm(&label, &detail, &Confirm { kind, title, lines });
@@ -599,4 +652,20 @@ pub fn ask(question: &str, on_text: &mut dyn FnMut(&str)) -> Result<Option<Strin
         }
     }
     bail!("tripd went away")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_events_are_additions_old_clients_skip() {
+        let line = serde_json::to_string(&Event::Reasoning { text: "hm".into() }).unwrap();
+        assert_eq!(line, r#"{"ev":"reasoning","text":"hm"}"#);
+        let line = serde_json::to_string(&Event::Retrying { secs: 4, status: 429 }).unwrap();
+        assert_eq!(line, r#"{"ev":"retrying","secs":4,"status":429}"#);
+        // What every client already reads is unchanged.
+        let old: Event = serde_json::from_str(r#"{"ev":"step_done","ok":true}"#).unwrap();
+        assert_eq!(old, Event::StepDone { ok: true });
+    }
 }

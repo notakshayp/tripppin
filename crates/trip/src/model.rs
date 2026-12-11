@@ -729,6 +729,8 @@ pub enum Event<'a> {
     Writing,
     /// A piece of the answer.
     Text(&'a str),
+    /// A piece of the model's reasoning (`reasoning_content`), when the server sends it.
+    Thought(&'a str),
     /// The server is busy (`status`, 0 for a dropped connection): trying again in `secs`.
     Retry { secs: u64, status: u16 },
 }
@@ -1245,6 +1247,9 @@ fn stream_once(
             first = Some(start.elapsed());
             on_event(Event::Writing);
         }
+        if let Some(thought) = delta_reasoning(&chunk) {
+            on_event(Event::Thought(&thought));
+        }
         if let Some(piece) = piece {
             pieces += 1;
             on_event(Event::Text(&piece));
@@ -1362,6 +1367,14 @@ fn delta_text(chunk: &serde_json::Value) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
+/// The reasoning in one streamed chunk, if any: llama.cpp and most OpenAI-style servers call it
+/// `reasoning_content`, OpenRouter `reasoning`.
+fn delta_reasoning(chunk: &serde_json::Value) -> Option<String> {
+    let d = chunk.pointer("/choices/0/delta")?;
+    let s = d.get("reasoning_content").or_else(|| d.get("reasoning"))?.as_str()?;
+    (!s.is_empty()).then(|| s.to_string())
+}
+
 /// Adds the tool-call pieces in one streamed chunk to `calls`. Each call arrives in parts keyed by
 /// `index`: the id and name first, then the arguments a few characters at a time.
 fn merge_tool_calls(chunk: &serde_json::Value, calls: &mut Vec<ToolCall>) -> bool {
@@ -1436,6 +1449,13 @@ mod tests {
         let chunk = serde_json::json!({"choices":[{"delta":{"content":"hel"},"index":0}]});
         assert_eq!(delta_text(&chunk).as_deref(), Some("hel"));
         assert_eq!(delta_text(&serde_json::json!({"choices":[{"delta":{"role":"assistant"}}]})), None);
+        let thought = serde_json::json!({"choices":[{"delta":{"reasoning_content":"hmm"}}]});
+        assert_eq!(delta_reasoning(&thought).as_deref(), Some("hmm"));
+        assert_eq!(
+            delta_reasoning(&serde_json::json!({"choices":[{"delta":{"reasoning":"so"}}]})).as_deref(),
+            Some("so")
+        );
+        assert_eq!(delta_reasoning(&chunk), None);
     }
 
     #[test]
