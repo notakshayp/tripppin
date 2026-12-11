@@ -21,6 +21,7 @@ pub mod paths;
 pub mod permissions;
 pub mod providers;
 pub mod quiet;
+pub mod rootcmd;
 pub mod session;
 pub mod skills;
 pub mod steps;

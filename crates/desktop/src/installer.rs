@@ -802,7 +802,8 @@ impl App {
             Eff::Restart => {
                 if !self.demo {
                     std::thread::spawn(|| {
-                        let _ = trip::quiet::root("/sbin/reboot").stdout(Stdio::null()).stderr(Stdio::null()).status();
+                        let _ =
+                            trip::rootcmd::command(&["reboot"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
                     });
                 }
                 Task::none()

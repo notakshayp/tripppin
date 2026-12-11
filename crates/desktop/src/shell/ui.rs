@@ -2203,9 +2203,9 @@ fn quick(s: &Shell) -> El<'_, Msg> {
     if s.power {
         all = all.push(kit::rule(p.line_strong)).push(
             row![
-                action("RESTART", p.signal, Msg::Power("doas -n /sbin/reboot", "RESTART")),
+                action("RESTART", p.signal, Msg::Power("doas -n /usr/bin/trip-root reboot", "RESTART")),
                 kit::vrule(p.line),
-                action("SHUT DOWN", p.signal, Msg::Power("doas -n /sbin/poweroff", "SHUT DOWN")),
+                action("SHUT DOWN", p.signal, Msg::Power("doas -n /usr/bin/trip-root poweroff", "SHUT DOWN")),
             ]
             .height(40),
         );
@@ -2314,8 +2314,8 @@ fn menu(s: &Shell) -> El<'_, Msg> {
         ("ABOUT", "tripppin-desktop settings about"),
         ("SETTINGS", "tripppin-desktop settings"),
         ("LOCK", "tripppin-desktop lock || loginctl lock-session"),
-        ("RESTART", "doas -n /sbin/reboot"),
-        ("SHUT DOWN", "doas -n /sbin/poweroff"),
+        ("RESTART", "doas -n /usr/bin/trip-root reboot"),
+        ("SHUT DOWN", "doas -n /usr/bin/trip-root poweroff"),
     ];
     let mut col = column![];
     for (i, (name, cmd)) in items.iter().enumerate() {
@@ -2346,7 +2346,10 @@ mod tests {
     fn resolve_spawn_uses_existing_exe_or_falls_back_to_path() {
         let missing = std::path::Path::new("/nonexistent/tripppin-desktop (deleted)");
         assert_eq!(resolve_spawn_cmd("tripppin-desktop settings", Some(missing)), "tripppin-desktop settings");
-        assert_eq!(resolve_spawn_cmd("doas -n /sbin/reboot", Some(missing)), "doas -n /sbin/reboot");
+        assert_eq!(
+            resolve_spawn_cmd("doas -n /usr/bin/trip-root reboot", Some(missing)),
+            "doas -n /usr/bin/trip-root reboot"
+        );
         if let Ok(cur) = std::env::current_exe() {
             let deleted = PathBuf::from(format!("{} (deleted)", cur.display()));
             assert_eq!(resolve_spawn_cmd("tripppin-desktop apps", Some(&deleted)), format!("{} apps", cur.display()));

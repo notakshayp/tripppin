@@ -71,14 +71,67 @@ fn doas_uses() -> Vec<(String, String)> {
 #[test]
 fn every_doas_call_is_allowed_by_the_shipped_doas_conf() {
     let allowed = permitted();
-    assert!(allowed.iter().any(|a| a == "/sbin/reboot"), "doas.conf lost its reboot rule: {allowed:?}");
     let uses = doas_uses();
     assert!(uses.len() >= 4, "found too few doas calls ({uses:?}); did the scan break?");
     let missing: Vec<_> = uses.iter().filter(|(_, p)| !allowed.contains(p)).collect();
     assert!(
         missing.is_empty(),
-        "run through doas -n but not allowed in alpine/packages/tripppin-base/doas.conf (a bare `reboot` is not `/sbin/reboot`): {missing:?}"
+        "run through doas -n but not allowed in alpine/packages/tripppin-base/doas.conf (only {}): {missing:?}",
+        trip::rootcmd::HELPER
     );
+}
+
+/// The only thing wheel may run as root without a password is the root helper (#109): no
+/// apk, rc-service or trip-update rules, and no rule with arguments that could widen it.
+#[test]
+fn doas_conf_allows_only_the_root_helper_without_a_password() {
+    let conf = base_file("doas.conf");
+    let rules: Vec<&str> = conf.lines().map(str::trim).filter(|l| l.starts_with("permit")).collect();
+    let nopass: Vec<&&str> = rules.iter().filter(|l| l.contains("nopass")).collect();
+    assert_eq!(
+        nopass,
+        [&format!("permit nopass :wheel as root cmd {}", trip::rootcmd::HELPER).as_str()],
+        "doas.conf nopass rules"
+    );
+    // The password rule comes first, so the helper rule (later wins) applies to it.
+    assert_eq!(rules.first(), Some(&"permit persist :wheel"));
+    assert!(!rules.iter().any(|r| r.contains("keepenv") || r.contains("setenv")));
+    assert_eq!(permitted(), [trip::rootcmd::HELPER]);
+}
+
+/// The helper is installed where doas.conf and the callers expect it, root-owned.
+#[test]
+fn the_trip_package_installs_the_root_helper() {
+    let apkbuild = std::fs::read_to_string(root().join("alpine/packages/trip/APKBUILD")).unwrap();
+    let line = apkbuild.lines().find(|l| l.contains("release/trip-root")).expect("trip APKBUILD installs trip-root");
+    assert!(line.contains("-o root -g root") && line.contains("-Dm755"), "{line}");
+    assert!(line.trim_end().ends_with(&format!("\"$pkgdir\"{}", trip::rootcmd::HELPER)), "{line}");
+}
+
+/// Every literal `trip-root ...` request in the sources is one the helper accepts.
+#[test]
+fn every_root_helper_request_in_the_sources_parses() {
+    let mut checked = 0;
+    for (path, text) in rust_sources() {
+        for line in text.lines() {
+            let mut rest = line;
+            while let Some(i) = rest.find("doas -n /usr/bin/trip-root ") {
+                rest = &rest[i + 27..];
+                let words: Vec<String> = rest
+                    .split(['"', '\'', ';', '|', '&', ')'])
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect();
+                if let Err(e) = trip::rootcmd::parse(&words) {
+                    panic!("{}: `trip-root {}` is refused by the helper: {e}", path.display(), words.join(" "));
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 5, "only {checked} helper calls found; did the scan break?");
 }
 
 /// Every `tripppin-desktop ...` command string the shell, Settings, Ask and the dock spawn

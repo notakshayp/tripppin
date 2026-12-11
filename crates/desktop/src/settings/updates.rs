@@ -66,8 +66,8 @@ fn count_updates() -> Option<usize> {
     if !trip::install::reachable() {
         return None;
     }
-    let refreshed =
-        quiet::run(quiet::root("apk").arg("update"), Duration::from_secs(120)).is_ok_and(|o| o.status.success());
+    let refreshed = quiet::run(&mut trip::rootcmd::command(&["refresh"]), Duration::from_secs(120))
+        .is_ok_and(|o| o.status.success());
     if !refreshed {
         return None;
     }
@@ -79,11 +79,10 @@ fn count_updates() -> Option<usize> {
     Some(count_lines(&String::from_utf8_lossy(&out.stdout)))
 }
 
-/// `doas -n trip-update`, remembering the last line it prints.
-fn run_update(last: &Arc<Mutex<String>>) -> Result<(), String> {
+/// `trip-root upgrade` (trip-update, without a password), remembering the last line it prints.
+pub fn run_update(last: &Arc<Mutex<String>>) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Read};
-    let mut child = quiet::command("doas")
-        .args(["-n", "trip-update"])
+    let mut child = trip::rootcmd::command(&["upgrade"])
         .spawn()
         .map_err(|_| "the updater isn't available here (trip-update)".to_string())?;
     let err = child.stderr.take().map(|mut e| {
@@ -146,7 +145,7 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             Task::none()
         }
         Msg::Restart => work(|| {
-            let ok = quiet::root("/sbin/reboot").out().is_ok_and(|o| o.status.success());
+            let ok = trip::rootcmd::command(&["reboot"]).out().is_ok_and(|o| o.status.success());
             if ok { String::new() } else { "couldn't restart; restart from the power menu".into() }
         })
         .map(Msg::Restarted),

@@ -1,7 +1,7 @@
 # Maintainer: Tripppin <hello@trippp.in>
 pkgname=tripppin-base
 pkgver=0.1.0
-pkgrel=13
+pkgrel=14
 pkgdesc="Tripppin base system: desktop session with a sway fallback, foot, autologin, fonts, tuning"
 url="https://trippp.in"
 arch="noarch"

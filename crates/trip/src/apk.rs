@@ -231,36 +231,26 @@ pub fn valid_name(n: &str) -> bool {
         && n.chars().all(|c| c.is_ascii_alphanumeric() || "._+-:=<>~".contains(c))
 }
 
-/// The command prefix that gets administrator rights: none for root, else doas or sudo.
-pub fn privilege() -> &'static str {
-    let root = std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines().find_map(|l| l.strip_prefix("Uid:").and_then(|v| v.split_whitespace().next().map(str::to_string)))
-        })
-        .is_some_and(|u| u == "0");
-    if root {
-        ""
-    } else if which("doas") {
-        // -n: never prompt. A password prompt goes straight to the terminal and would draw
-        // over the TUI; the commands we run this way are allowed without one (doas.conf).
-        "doas -n "
-    } else {
-        "sudo -n "
-    }
-}
-
 pub fn which(cmd: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(cmd).is_file()))
 }
 
-pub fn add_command(names: &[String]) -> String {
+/// The shell command that installs `names` through the root helper, or why it can't.
+pub fn add_command(names: &[String]) -> Result<String, String> {
     let names: Vec<String> = names.iter().map(|n| resolve(n)).collect();
-    format!("{}apk add --no-progress {}", privilege(), names.join(" "))
+    helper_command("add", &names)
 }
 
-pub fn del_command(names: &[String]) -> String {
-    format!("{}apk del --no-progress {}", privilege(), names.join(" "))
+/// The shell command that removes `names` through the root helper, or why it can't.
+pub fn del_command(names: &[String]) -> Result<String, String> {
+    helper_command("del", names)
+}
+
+fn helper_command(verb: &str, names: &[String]) -> Result<String, String> {
+    let mut words = vec![verb.to_string()];
+    words.extend(names.iter().cloned());
+    crate::rootcmd::parse(&words)?;
+    Ok(crate::rootcmd::shell(&words.iter().map(String::as_str).collect::<Vec<_>>()))
 }
 
 #[cfg(test)]
@@ -272,7 +262,9 @@ mod tests {
         assert_eq!(resolve("vlc"), "vlc-qt");
         assert_eq!(resolve("VLC"), "vlc-qt");
         assert_eq!(resolve("gimp"), "gimp");
-        assert!(add_command(&["vlc".into(), "curl".into()]).ends_with("apk add --no-progress vlc-qt curl"));
+        assert!(add_command(&["vlc".into(), "curl".into()]).unwrap().ends_with("/usr/bin/trip-root add vlc-qt curl"));
+        assert!(add_command(&["vlc;id".into()]).is_err());
+        assert!(del_command(&["--force-broken-world".into(), "x".into()]).is_err());
     }
 
     #[test]

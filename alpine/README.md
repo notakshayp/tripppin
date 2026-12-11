@@ -25,7 +25,7 @@ Session: autologin on tty1 (busybox `getty -l`) logs in the user `trip`; `/etc/p
 
 Fallback (sway) keys: `Super+Tab` next window, `Super+Q` close, `Super+Enter` another terminal. Local sway overrides go in `/etc/tripppin/sway.d/*.conf`.
 
-Default login on the live ISO: user `trip`, password `tripppin`. On an installed system the primary user is whoever the installer created (`/etc/tripppin/user`); `doas` asks for that user's password.
+Default login on the live ISO: user `trip`, password `tripppin`. On an installed system the primary user is whoever the installer created (`/etc/tripppin/user`); `doas` asks for that user's password. The one exception is `/usr/bin/trip-root` (wheel, no password), which only installs or removes packages by name, updates, starts/stops a fixed list of services, and restarts or powers off; the desktop uses it for Apps, Updates and the AI's package and service tools.
 
 ## Build
 

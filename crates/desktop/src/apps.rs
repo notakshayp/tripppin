@@ -446,14 +446,14 @@ fn run_job(
             if !apk::valid_name(key) {
                 return Err(format!("\"{key}\" isn't a package name"));
             }
-            let mut words: Vec<&str> = apk::privilege().split_whitespace().collect();
-            words.push("apk");
-            match action {
-                Action::Remove => words.extend(["del", "--no-progress", key]),
-                Action::Update => words.extend(["add", "-u", "--no-progress", key]),
-                _ => words.extend(["add", "--no-progress", key]),
-            }
-            command_of(&words)
+            // Through the root helper: no password, and it takes only package names.
+            let verb = match action {
+                Action::Remove => "del",
+                Action::Update => "update",
+                _ => "add",
+            };
+            trip::rootcmd::parse(&[verb.to_string(), key.to_string()])?;
+            trip::rootcmd::command(&[verb, key])
         }
         Source::Flathub => {
             store::check_id(key)?;

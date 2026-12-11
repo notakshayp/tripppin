@@ -1,7 +1,7 @@
 # Maintainer: Tripppin <hello@trippp.in>
 pkgname=trip
 pkgver=0.1.0
-pkgrel=0
+pkgrel=1
 pkgdesc="Tripppin: the AI harness, the desktop shell and its apps"
 url="https://trippp.in"
 arch="x86_64 aarch64"
@@ -20,6 +20,8 @@ build() {
 
 package() {
 	install -Dm755 "$builddir"/target/release/trip "$pkgdir"/usr/bin/trip
+	# Root-owned; doas.conf (tripppin-base) lets wheel run it without a password.
+	install -Dm755 -o root -g root "$builddir"/target/release/trip-root "$pkgdir"/usr/bin/trip-root
 	install -Dm755 "$builddir"/target/release/tripppin-desktop "$pkgdir"/usr/bin/tripppin-desktop
 	install -Dm755 "$builddir"/target/release/tripppin-widgets "$pkgdir"/usr/bin/tripppin-widgets
 	install -Dm644 "$builddir"/crates/desktop/fonts/OFL-InterTight.txt "$pkgdir"/usr/share/licenses/$pkgname/OFL-InterTight.txt
