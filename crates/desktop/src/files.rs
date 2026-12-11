@@ -1834,7 +1834,8 @@ fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         s.list_view,
         1,
     ));
-    let top = top.height(44).align_y(Alignment::Center);
+    // The window strip slides down over the top right corner.
+    let top = top.push(kit::vrule(p.line)).push(kit::strip_room()).height(44).align_y(Alignment::Center);
     match below {
         Some(find) => {
             column![top, kit::rule(p.line), container(find).height(36).width(Length::Fill).center_y(36)].into()

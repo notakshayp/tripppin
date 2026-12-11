@@ -1897,7 +1897,8 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
         })
         .on_press(Msg::HistOpen);
     let hist = kit::tip(hist, "History: past chats (Ctrl H)", p);
-    container(row![tabs, kit::vrule(p.line_strong), hist, end].height(40))
+    // The window strip slides down over the top right corner: keep it clear.
+    container(row![tabs, kit::vrule(p.line_strong), hist, end, kit::vrule(p.line_strong), kit::strip_room()].height(40))
         .height(40)
         .style(move |_| container::Style { background: Some(Background::Color(p.inset)), ..Default::default() })
         .into()
