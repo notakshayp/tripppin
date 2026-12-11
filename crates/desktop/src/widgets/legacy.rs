@@ -21,6 +21,11 @@ fn program() -> std::path::PathBuf {
 }
 
 impl Legacy {
+    /// Whether the host was started and has not been seen to end.
+    pub fn is_running(&self) -> bool {
+        self.child.is_some()
+    }
+
     pub fn running(&mut self) -> bool {
         match self.child.as_mut().map(Child::try_wait) {
             Some(Ok(None)) => true,

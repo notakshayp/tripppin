@@ -46,6 +46,12 @@ pub fn signal_widgets(line: &str) -> bool {
     overview::signal("tripppin-widgets", line)
 }
 
+/// Sends a line to the web widget host (`tripppin-widgets`); false when it is not running.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn signal_widgets_web(line: &str) -> bool {
+    overview::signal("tripppin-widgets-web", line)
+}
+
 /// The pointer position in a `j/cursorpos` answer.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn cursor_pos(s: &str) -> Option<(f32, f32)> {

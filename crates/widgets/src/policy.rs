@@ -113,6 +113,14 @@ pub fn inject(html: &str, head: &str) -> String {
     format!("{head}{html}")
 }
 
+/// Whether labels are in capitals (Letter case is not Normal).
+pub fn upper_of(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v["case"].as_str().map(|c| c != "normal"))
+        .unwrap_or(true)
+}
+
 /// The `--wt`, `--wt-bold` and `--case` style declarations for the saved font weight and case.
 pub fn type_vars(json: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();

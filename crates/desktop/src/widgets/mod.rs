@@ -15,6 +15,11 @@ mod legacy;
 mod render;
 mod sched;
 
+/// Wheel movement in pixels (the shell scrolls the widgets from the bare desktop with it).
+pub fn scroll_px(d: iced::mouse::ScrollDelta) -> i32 {
+    arrange::scroll_px(d)
+}
+
 /// Runs the host; with `arrange`, asks the running one to toggle arrange mode instead.
 pub fn run(arrange: bool) -> anyhow::Result<()> {
     if arrange {
