@@ -124,7 +124,7 @@ pub fn exec_pattern(command: &str) -> String {
 }
 
 /// What `widget_create` tells the model. Strict and complete, for a small model.
-pub const WIDGET_HELP: &str = "Put a widget on the desktop with ONE call; nothing needs installing. Widgets are native and tiny. \
+pub const WIDGET_HELP: &str = "Put a widget on the desktop with ONE call; nothing needs installing. \
 Prefer kind \"declarative\" (the default): you give JSON, no code. Fields: title, w, h (40 px cells), \"sources\" (where data \
 comes from), \"ui\" (a tree of nodes), optional \"state\" (named values the person can change) and \"permissions\" ({net: \
 [bare hosts]}, commands: [{name, cmd}]}). A source is {\"name\", \"cmd\" (ONE busybox shell line that prints a value and exits; \
@@ -143,8 +143,7 @@ ui node tree, or {canvas: {w, h, cmds: [{op: rect|circle|line|path|text, ...colo
 and optionally update(state, event) returning the new state (event {type: click|hover, id, x, y}); a script is stopped if it \
 runs over 50 ms or 8 MB. Test commands with exec first. Example: {\"title\":\"disk\",\"w\":6,\"h\":4,\"sources\":[{\"name\":\"d\",\"cmd\":\"df / | \
 awk 'NR==2{print $5}'\",\"every_secs\":60}],\"ui\":{\"type\":\"col\",\"children\":[{\"type\":\"metric\",\"label\":\"DISK\",\"value\":\"$d\"},\
-{\"type\":\"bar\",\"value\":\"$d\"}]}}. If a call fails, read the error: it names the property to fix. When it succeeds just say \
-so in one sentence.";
+{\"type\":\"bar\",\"value\":\"$d\"}]}}. If a call fails, read the error: it names the property to fix.";
 
 /// The tools' JSON schemas, added to the agent's own.
 pub fn schemas() -> Vec<Value> {
