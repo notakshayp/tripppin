@@ -155,8 +155,9 @@ fn frame(
             // Distance from the spark in cell widths, and the shows' light on this cell.
             let d = ((c as f64 - scx).powi(2) + ((r as f64 - scy) * asp).powi(2)).sqrt();
             let wave = |front: f64, width: f64| (1.0 - ((d - front).abs() / width)).clamp(0.0, 1.0);
-            let scramble = on && show == Show::Scramble && wave(u * far, 4.0) > 0.0;
-            let ripple = if on && show == Show::Ripple { wave(ease(u) * far * 0.9, 1.6) * (1.0 - u) } else { 0.0 };
+            let mr = rows as f64 * asp * 0.5; // about the mark's reach from the spark
+            let scramble = on && show == Show::Scramble && wave(u * mr * 1.5, 5.0) > 0.0;
+            let ripple = if on && show == Show::Ripple { wave(u * far * 0.55, 2.5) * (1.0 - u * 0.7) } else { 0.0 };
             if s > 0.05 {
                 let noisy = (grow < 1.0 && hash(c as u32, r as u32, tick).is_multiple_of(3)) || scramble;
                 let glyph = if noisy {
@@ -195,7 +196,9 @@ fn frame(
             // Empty space: the opening field, then whatever the idle show draws there.
             if on {
                 match show {
-                    Show::Ripple if ripple > 0.3 => return ('·', mix(DIM, GREEN, ripple)),
+                    Show::Ripple if ripple > 0.25 => {
+                        return (if ripple > 0.7 { 'o' } else { '·' }, mix(DIM, GREEN, ripple));
+                    }
                     Show::Flare => {
                         let reach = (1.0 - (u * 2.0 - 1.0).abs()) * cols as f64 * 0.22;
                         let (dx, dy) = ((c as f64 - scx).abs(), (r as f64 - scy).abs() * asp);
