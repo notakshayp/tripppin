@@ -1852,7 +1852,8 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     ]
     .height(Length::Fixed(BAR_H as f32 - 1.0))
     .align_y(Alignment::Center);
-    column![content, kit::rule(p.line)].into()
+    // Opaque, so widgets scrolled up behind the bar do not show through it.
+    container(column![content, kit::rule(p.line)]).style(move |_| fill(p.ground)).into()
 }
 
 fn dock_view(s: &Shell) -> El<'_, Msg> {
