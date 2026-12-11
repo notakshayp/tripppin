@@ -31,6 +31,8 @@ const MEMORY_CELLS: usize = 20;
 /// Output lines shown under an opened row.
 const OUTPUT_LINES: usize = 14;
 const COMPOSER: &str = "composer";
+/// The note box of "deny, do this instead".
+const INSTEAD: &str = "instead";
 /// The tab title for a widget chat.
 const WIDGET_TITLE: &str = "NEW WIDGET";
 /// Ends the hidden brief of a widget chat; what follows is the person's own words.
@@ -205,6 +207,8 @@ struct Tab {
     cancel: Arc<AtomicBool>,
     reply: Option<Sender<Decision>>,
     pending: Option<Confirm>,
+    /// The note for "deny, do this instead", while it is being written.
+    instead: Option<String>,
     born: Spring,
     /// A widget chat that has not sent its first message (which carries the hidden brief).
     widget_first: bool,
@@ -235,6 +239,7 @@ impl Tab {
             cancel: Arc::new(AtomicBool::new(false)),
             reply: None,
             pending: None,
+            instead: None,
             born,
             widget_first: false,
             widget: false,
@@ -651,6 +656,10 @@ pub enum Msg {
     },
     Stop,
     Decide(Decision),
+    /// "Deny, do this instead": opens the note, edits it, sends it.
+    InsteadOpen,
+    InsteadDraft(String),
+    InsteadSend,
     Toggle(usize),
     Agent(u64, Ev),
     Done(u64, Box<Session>, Result<String, String>),
@@ -1133,6 +1142,7 @@ impl Ask {
                 "Sign in to Bitwarden as ann@trippp.in. Your master password is typed by you, never seen by the model."
                     .into(),
             lines: Vec::new(),
+            pattern: "bitwarden sign-in".into(),
         });
         let plan = ["Install both", "Open both and check", "Pin to the dock", "Sign in to Bitwarden"];
         t.plan = plan
@@ -1195,8 +1205,25 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
                 t.waiting = "stopping".into();
             }
         }
+        Msg::InsteadOpen => {
+            a.tabs[a.active].instead = Some(String::new());
+            return iced::widget::operation::focus(INSTEAD);
+        }
+        Msg::InsteadDraft(s) => {
+            if let Some(n) = &mut a.tabs[a.active].instead {
+                *n = s;
+            }
+        }
+        Msg::InsteadSend => {
+            let note = a.tabs[a.active].instead.clone().unwrap_or_default();
+            if note.trim().is_empty() {
+                return Task::none();
+            }
+            return step(a, Msg::Decide(Decision::DenyInstead(note)));
+        }
         Msg::Decide(d) => {
             let t = &mut a.tabs[a.active];
+            t.instead = None;
             if t.pending.take().is_some()
                 && let Some(tx) = &t.reply
             {
@@ -2184,7 +2211,7 @@ fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Pal
         col = col.push(who("", p.spark, plan_card(&t.plan, p), 0.0, 1.0));
     }
     if let Some(req) = &t.pending {
-        col = col.push(ok_box(req, p));
+        col = col.push(ok_box(req, t.instead.as_deref(), p));
     } else if t.running {
         col = col.push(who("", p.spark, working(t, now, p), 0.0, 1.0));
     }
@@ -2467,7 +2494,7 @@ fn step_row<'a>(index: usize, n: usize, item: &'a Item, t: &'a ToolRow, v: f32, 
     column![col, kit::rule(p.line)].into()
 }
 
-fn ok_box<'a>(req: &'a Confirm, p: &'static Palette) -> El<'a, Msg> {
+fn ok_box<'a>(req: &'a Confirm, instead: Option<&'a str>, p: &'static Palette) -> El<'a, Msg> {
     let mut words = column![
         kit::label_c("Needs your ok", p.signal),
         text(req.title.as_str()).font(ui()).size(crate::theme::T_BODY).line_height(1.5).color(p.text),
@@ -2480,17 +2507,57 @@ fn ok_box<'a>(req: &'a Confirm, p: &'static Palette) -> El<'a, Msg> {
                 .spacing(10),
         );
     }
+    let always = if req.pattern.is_empty() { None } else { Some(Msg::Decide(Decision::AllowAlways)) };
     let keys = row![
         kit::ikey(kit::Icon::Check, "Allow", Key::Solid, Some(Msg::Decide(Decision::Allow)), p),
-        kit::ikey(kit::Icon::Check, "Allow always", Key::Ghost, Some(Msg::Decide(Decision::AllowAlways)), p),
-        kit::ikey(kit::Icon::Close, "Skip", Key::Ghost, Some(Msg::Decide(Decision::Deny)), p),
+        kit::ikey(kit::Icon::Close, "Deny", Key::Ghost, Some(Msg::Decide(Decision::Deny)), p),
+        Space::new().width(Length::Fill),
+        kit::tip(
+            kit::key("Always allow this kind", Key::Ghost, always, p),
+            format!("Don't ask again for: {}. Review in Settings → Privacy", req.pattern),
+            p
+        ),
+        kit::tip(
+            kit::key("Deny, do this instead", Key::Ghost, Some(Msg::InsteadOpen), p),
+            "Say no and tell Trip what to do instead",
+            p
+        ),
     ]
-    .spacing(8);
-    let inside: El<'a, Msg> = if kit::compact() {
-        column![words, keys].spacing(12).into()
-    } else {
-        row![words, keys].spacing(16).align_y(Alignment::Center).into()
-    };
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if !req.pattern.is_empty() {
+        words = words.push(
+            row![
+                kit::mono("RULE", crate::theme::T_LABEL, p.muted),
+                kit::mono(req.pattern.as_str(), crate::theme::T_LABEL, p.dim)
+            ]
+            .spacing(10),
+        );
+    }
+    let mut inside = column![words, keys].spacing(14);
+    if let Some(note) = instead {
+        let input = text_input("What should Trip do instead?", note)
+            .id(INSTEAD)
+            .on_input(Msg::InsteadDraft)
+            .on_submit(Msg::InsteadSend)
+            .size(15)
+            .padding(Padding::from([10, 12]))
+            .width(Length::Fill)
+            .style(move |_, _| text_input::Style {
+                background: Background::Color(p.inset),
+                border: Border { color: p.text, width: 1.0, radius: 0.0.into() },
+                icon: p.muted,
+                placeholder: p.dim,
+                value: p.text,
+                selection: Color { a: 0.35, ..p.signal },
+            });
+        let send = (!note.trim().is_empty()).then_some(Msg::InsteadSend);
+        inside = inside.push(
+            row![input, kit::ikey(kit::Icon::Send, "Deny and send", Key::Signal, send, p)]
+                .spacing(8)
+                .align_y(Alignment::Center),
+        );
+    }
     let boxed = container(inside).padding(Padding::from([16, 18])).max_width(806).style(move |_| container::Style {
         background: Some(Background::Color(mix(p.panel, p.signal, 0.06))),
         border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
@@ -2771,7 +2838,7 @@ mod tests {
     #[test]
     fn a_confirmed_call_reuses_its_waiting_row() {
         let mut t = Tab::new(1);
-        let req = Confirm { kind: "installs", title: "x".into(), lines: vec![] };
+        let req = Confirm { kind: "installs", title: "x".into(), lines: vec![], pattern: "pkg_add x".into() };
         t.apply(Ev::Confirm { label: "pkg.add".into(), detail: "vlc".into(), req });
         assert!(t.pending.is_some());
         t.apply(step("pkg.add"));

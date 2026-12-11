@@ -17,6 +17,8 @@ pub struct Data {
 #[derive(Default)]
 pub struct State {
     ask: Vec<String>,
+    /// The patterns the AI may run without asking ("always allow this kind" in Ask).
+    rules: Vec<String>,
     data: Data,
     loaded: bool,
     msg: String,
@@ -26,6 +28,8 @@ pub struct State {
 pub enum Msg {
     Loaded(Data),
     Ask(usize),
+    /// Asks again about calls that match this rule.
+    Forget(String),
     ClearLog,
     ClearHistory,
     Cleared(String),
@@ -59,6 +63,7 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
     match m {
         Msg::Loaded(d) => {
             s.ask = tools::ask_before();
+            s.rules = tools::allow_rules();
             s.data = d;
             s.loaded = true;
             Task::none()
@@ -66,6 +71,12 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
         Msg::Ask(i) => {
             s.ask = toggled(tools::ask_before(), tools::KINDS[i].0);
             tools::set_ask_before(&s.ask);
+            Task::none()
+        }
+        Msg::Forget(rule) => {
+            tools::forget_rule(&rule);
+            s.rules = tools::allow_rules();
+            s.msg = format!("asks again before {rule}");
             Task::none()
         }
         Msg::ClearLog => work(|| match std::fs::remove_file(log_file()) {
@@ -104,6 +115,19 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             .into()
         })
         .collect();
+    let rules: Vec<El<'a, Msg>> = if s.rules.is_empty() {
+        vec![ui::line(vec![ui::muted("None yet. In Ask, \"Always allow this kind\" on a request adds one.", p)])]
+    } else {
+        s.rules
+            .iter()
+            .map(|r| {
+                ui::line(vec![
+                    ui::cell(kit::mono(r, crate::theme::T_LABEL, p.text), Length::Fill),
+                    kit::key("Remove", Key::Ghost, Some(Msg::Forget(r.clone())), p),
+                ])
+            })
+            .collect()
+    };
     let keep = |what: &str, size: String, key: &str, m: Msg| {
         ui::line(vec![ui::cell(ui::name(what, &size, p), Length::Fill), kit::key(key, Key::Ghost, Some(m), p)])
     };
@@ -118,6 +142,7 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         &s.msg,
         vec![
             ui::spec("The AI asks before", ui::table(lines, p), p),
+            ui::spec("Always allowed", ui::table(rules, p), p),
             ui::spec("System access", ui::value(if s.loaded { s.data.access.as_str() } else { "reading..." }, p), p),
             ui::spec("What it keeps", kept, p),
         ],

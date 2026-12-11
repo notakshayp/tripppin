@@ -1581,6 +1581,19 @@ fn describe_action(action: &Action) -> (String, String) {
     }
 }
 
+/// What the model is told when the person says no.
+const DENIED: &str = "Error: not run. The person said no. Don't try it again, and don't reach the same goal another way \
+(no other command, tool or workaround). Tell them what you wanted to do and ask what they'd like instead.";
+
+/// What the model is told when the person says no and what to do instead.
+fn denied_instead(note: &str) -> String {
+    format!(
+        "Error: not run. The person said no, and said what to do instead: \"{}\". Do that. Don't try what you \
+were going to do again, and don't reach the same goal another way (no other command, tool or workaround).",
+        note.trim()
+    )
+}
+
 /// Asks the person first when the call is risky. `Some` is the result to give the model when
 /// they said no; `None` means go ahead.
 fn approval(action: &Action, label: &str, detail: &str, ui: &mut dyn Ui) -> Option<String> {
@@ -1592,13 +1605,11 @@ fn approval(action: &Action, label: &str, detail: &str, ui: &mut dyn Ui) -> Opti
     }?;
     use crate::tools::Decision;
     match ui.confirm(label, detail, &req) {
-        Decision::Deny => Some(
-            "Error: not run. The person said no. Don't try the same thing again; tell them what you wanted to do \
-and ask what they'd like instead."
-                .to_string(),
-        ),
+        Decision::Deny => Some(DENIED.to_string()),
+        Decision::DenyInstead(note) if !note.trim().is_empty() => Some(denied_instead(&note)),
+        Decision::DenyInstead(_) => Some(DENIED.to_string()),
         Decision::AllowAlways => {
-            crate::tools::allow_always(req.kind);
+            crate::tools::allow_always(&req.pattern);
             None
         }
         Decision::Allow => None,
