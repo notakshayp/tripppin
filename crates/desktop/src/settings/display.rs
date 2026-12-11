@@ -10,6 +10,8 @@ use iced::{Alignment, Task};
 use trip::quiet::{self, Limited};
 use trip::sysx;
 
+const SAVER_LABELS: [&str; 5] = ["Off", "2 min", "5 min", "10 min", "15 min"];
+const LOCK_LABELS: [&str; 5] = ["Off", "5 min", "10 min", "15 min", "30 min"];
 const SCALES: [(&str, f32); 4] = [("100%", 1.0), ("125%", 1.25), ("150%", 1.5), ("200%", 2.0)];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +37,7 @@ pub struct State {
     scale: f32,
     modes: Vec<String>,
     msg: String,
+    idle: Option<trip::idle::Idle>,
 }
 
 #[derive(Clone, Debug)]
@@ -44,6 +47,8 @@ pub enum Msg {
     Scale(usize),
     Mode(usize),
     AppliedMode(Data, String),
+    Saver(usize),
+    LockAfter(usize),
     Done(String),
 }
 
@@ -214,6 +219,28 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             s.msg = t;
             Task::none()
         }
+        Msg::Saver(i) => {
+            let mut v = s.idle.unwrap_or_else(trip::idle::load);
+            v.screensaver = trip::idle::SAVER_CHOICES[i];
+            s.idle = Some(v);
+            work(move || {
+                trip::idle::save(v);
+                trip::idle::restart();
+                String::new()
+            })
+            .map(Msg::Done)
+        }
+        Msg::LockAfter(i) => {
+            let mut v = s.idle.unwrap_or_else(trip::idle::load);
+            v.lock = trip::idle::LOCK_CHOICES[i];
+            s.idle = Some(v);
+            work(move || {
+                trip::idle::save(v);
+                trip::idle::restart();
+                String::new()
+            })
+            .map(Msg::Done)
+        }
         Msg::Done(t) => {
             s.msg = t;
             Task::none()
@@ -267,6 +294,22 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         ui::table(lines, p)
     };
     rows.push(ui::spec("Screens", screens, p));
+    let idle = s.idle.unwrap_or_else(trip::idle::load);
+    let pos = |c: &[u32], v: u32| c.iter().position(|x| *x == v).unwrap_or(0);
+    let saver = row![
+        kit::segmented(&SAVER_LABELS, pos(&trip::idle::SAVER_CHOICES, idle.screensaver), Msg::Saver, p),
+        ui::muted("the logo plays when you stop using the computer", p),
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center);
+    let lock = row![
+        kit::segmented(&LOCK_LABELS, pos(&trip::idle::LOCK_CHOICES, idle.lock), Msg::LockAfter, p),
+        ui::muted("asks for your password; also before sleep", p),
+    ]
+    .spacing(16)
+    .align_y(Alignment::Center);
+    rows.push(ui::spec("Screensaver after", saver, p));
+    rows.push(ui::spec("Lock after", lock, p));
     ui::page(&s.msg, rows, p)
 }
 

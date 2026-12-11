@@ -78,6 +78,12 @@ enum Command {
         /// Only the logo, without the system summary (used for the login banner).
         #[arg(long)]
         bare: bool,
+        /// The full-screen character-art animation (any key ends it).
+        #[arg(long)]
+        art: bool,
+        /// With --art: stop after this many seconds.
+        #[arg(long, requires = "art")]
+        secs: Option<f64>,
     },
 }
 
@@ -195,7 +201,8 @@ fn main() -> Result<()> {
         Command::Store(StoreCommand::Remove { words }) => storecmd::remove(&words),
         Command::Store(StoreCommand::Updates { apply }) => storecmd::updates(apply),
         Command::Dictate { cancel, from_ask } => trip::dictate::run(cancel, from_ask),
-        Command::Logo { still, bare } => {
+        Command::Logo { art: true, secs, .. } => Ok(trip::logo_art::run(secs)?),
+        Command::Logo { still, bare, .. } => {
             let info = if bare { Vec::new() } else { summary() };
             Ok(logo::show(&info, !still)?)
         }

@@ -16,6 +16,7 @@ depends="
 	foot
 	hyprland
 	kitty
+	swayidle
 	papirus-icon-theme
 	flatpak
 	wl-clipboard
@@ -86,6 +87,7 @@ source="
 	session
 	live-installer
 	audio
+	idle
 	autologin
 	setup-user
 	install.sh
@@ -112,6 +114,7 @@ package() {
 	install -Dm755 "$srcdir"/session "$pkgdir"/usr/libexec/tripppin/session
 	install -Dm755 "$srcdir"/live-installer "$pkgdir"/usr/libexec/tripppin/live-installer
 	install -Dm755 "$srcdir"/audio "$pkgdir"/usr/libexec/tripppin/audio
+	install -Dm755 "$srcdir"/idle "$pkgdir"/usr/libexec/tripppin/idle
 	install -Dm755 "$srcdir"/autologin "$pkgdir"/usr/libexec/tripppin/autologin
 	install -Dm755 "$srcdir"/setup-user "$pkgdir"/usr/libexec/tripppin/setup-user
 	install -Dm755 "$srcdir"/install.sh "$pkgdir"/usr/bin/trip-install

@@ -175,13 +175,7 @@ pub const T_H1: f32 = 28.0;
 /// Line height for body copy.
 pub const LINE: f32 = 1.45;
 
-pub const SIGNALS: [(&str, u32); 5] = [
-    ("Signal orange", 0xff5a1f),
-    ("Spark green", 0x3ddc84),
-    ("Cobalt", 0x3b5bdb),
-    ("Sodium", 0xfcc419),
-    ("Bone", 0xe8e4dc),
-];
+pub const SIGNALS: [(&str, u32); 5] = trip::idle::SIGNALS;
 
 // --- spacing scale (px) ---
 pub const GAP_S: f32 = 10.0;
