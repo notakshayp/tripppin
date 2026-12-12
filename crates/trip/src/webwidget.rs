@@ -511,6 +511,11 @@ pub fn parse_permissions(v: Option<&Value>) -> Result<Permissions, String> {
             Value::Null => None,
             v => Some(v.as_u64().ok_or("\"every_secs\" is a whole number of seconds.")?.max(MIN_EVERY_SECS)),
         };
+        if every_secs.is_some() && is_action_command(&cmd) {
+            return Err(format!(
+                "command \"{name}\" changes state and must not run on a timer; omit \"every_secs\" so it only runs when clicked via tripppin.run('{name}')"
+            ));
+        }
         if p.commands.iter().any(|o| o.name == name) {
             return Err(format!("two commands are named \"{name}\"."));
         }
@@ -520,6 +525,29 @@ pub fn parse_permissions(v: Option<&Value>) -> Result<Permissions, String> {
         return Err(format!("at most {MAX_COMMANDS} commands in permissions.commands."));
     }
     Ok(p)
+}
+
+/// True if `cmd` mutates playback/device/system state rather than reading status, so it must
+/// never be scheduled to repeat in an `every_secs` polling timer.
+pub fn is_action_command(cmd: &str) -> bool {
+    let low = cmd.to_lowercase();
+    let normalized = low.split_whitespace().collect::<Vec<_>>().join(" ");
+    const PATTERNS: &[&str] = &[
+        "playerctl play",
+        "playerctl pause",
+        "playerctl play-pause",
+        "playerctl next",
+        "playerctl previous",
+        "playerctl stop",
+        "wpctl set-",
+        "pactl set-",
+        "amixer set",
+        "brightnessctl set",
+        "systemctl start",
+        "systemctl stop",
+        "systemctl restart",
+    ];
+    PATTERNS.iter().any(|p| normalized.contains(p))
 }
 
 /// A widget command only reads and prints: no installs, no privilege, no endless loops.
@@ -1015,5 +1043,28 @@ mod native_tests {
         let h: WebWidget = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
         assert!(h.hidden && (h.x, h.y) == (3, 3));
         assert!(!serde_json::from_str::<WebWidget>(&plain).unwrap().hidden);
+    }
+
+    #[test]
+    fn action_commands_cannot_have_periodic_timers() {
+        assert!(is_action_command("playerctl play-pause 2>/dev/null"));
+        assert!(is_action_command("playerctl   next"));
+        assert!(is_action_command("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"));
+        assert!(!is_action_command("playerctl status 2>/dev/null || echo stopped"));
+
+        let bad = serde_json::json!({
+            "commands": [{"name": "playpause", "cmd": "playerctl play-pause", "every_secs": 5}]
+        });
+        assert!(parse_permissions(Some(&bad)).is_err());
+
+        let ok = serde_json::json!({
+            "commands": [
+                {"name": "status", "cmd": "playerctl status", "every_secs": 5},
+                {"name": "playpause", "cmd": "playerctl play-pause"}
+            ]
+        });
+        let p = parse_permissions(Some(&ok)).unwrap();
+        assert_eq!(p.commands[0].every_secs, Some(5));
+        assert_eq!(p.commands[1].every_secs, None);
     }
 }

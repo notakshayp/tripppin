@@ -64,7 +64,7 @@ pub fn start_sources(
     for t in timers.borrow_mut().drain(..) {
         t.remove();
     }
-    for c in perms.commands.iter().filter(|c| c.every_secs.is_some()) {
+    for c in perms.commands.iter().filter(|c| c.every_secs.is_some() && !trip::webwidget::is_action_command(&c.cmd)) {
         let every = c.every_secs.unwrap_or(60).max(trip::webwidget::MIN_EVERY_SECS) as u32;
         let busy = Rc::new(Cell::new(false));
         let go = {
