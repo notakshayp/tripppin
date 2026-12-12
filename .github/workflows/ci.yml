@@ -42,7 +42,7 @@ jobs:
             libgtk-4-dev libwebkitgtk-6.0-dev
       - name: gtk4-layer-shell cache
         id: gls
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: /tmp/gls-root
           key: gtk4-layer-shell-1.3.0-${{ runner.os }}-${{ runner.arch }}-${{ matrix.os }}
@@ -89,7 +89,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: alpine/out/shot-cache
           key: musl-${{ hashFiles('Cargo.lock') }}
