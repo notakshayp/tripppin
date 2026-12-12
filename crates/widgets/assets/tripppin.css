@@ -1,6 +1,6 @@
 /* Tripppin widget design: the Industrial look. Injected into every widget page.
    Colours follow the desktop theme (data-theme on <html>, switched live). */
-@font-face { font-family: "Inter Tight"; src: url("/_/fonts/InterTight.ttf"); font-weight: 100 900; }
+@font-face { font-family: "Inter"; src: url("/_/fonts/Inter.ttf"); font-weight: 100 900; }
 @font-face { font-family: "JetBrains Mono"; src: url("/_/fonts/JetBrainsMono.ttf"); font-weight: 100 800; }
 
 :root, :root[data-theme="dark"] {
@@ -8,8 +8,8 @@
   --line: #3d3d3d; --line-strong: #6b6b6b; --text: #e8e4dc; --muted: #a8a49c; --dim: #8f8c85;
   --signal: #ff5a1f; --spark: #3ddc84; --on-signal: #0c0c0c;
   --ok: #3ddc84; --warn: #ffb020; --bad: #ff4d3d;
-  --wt: 500; --wt-bold: 700; --case: uppercase;
-  --ui: "Inter Tight", system-ui, sans-serif; --mono: "JetBrains Mono", ui-monospace, monospace;
+  --wt: 400; --wt-bold: 600; --case: uppercase;
+  --ui: "Inter", system-ui, sans-serif; --mono: "JetBrains Mono", ui-monospace, monospace;
 }
 :root[data-theme="light"] {
   --ground: #e6e3dc; --grid: #dcd8d0; --panel: #f4f2ed; --inset: #ebe8e1; --raised: #fbfaf7;

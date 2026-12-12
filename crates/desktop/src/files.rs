@@ -638,8 +638,14 @@ pub fn run(path: Option<&str>) -> anyhow::Result<()> {
     )
     .title("Files")
     .theme(|s: &Files| theme::iced_theme(s.mode))
-    .font(theme::INTER)
-    .font(theme::MONO)
+    .font(theme::INTER_REGULAR)
+    .font(theme::INTER_MEDIUM)
+    .font(theme::INTER_SEMIBOLD)
+    .font(theme::INTER_BOLD)
+    .font(theme::MONO_REGULAR)
+    .font(theme::MONO_MEDIUM)
+    .font(theme::MONO_BOLD)
+    .font(theme::MONO_EXTRABOLD)
     .default_font(theme::ui())
     .subscription(|_| {
         Subscription::batch([

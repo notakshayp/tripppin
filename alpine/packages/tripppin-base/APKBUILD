@@ -25,6 +25,11 @@ depends="
 	wayland-libs-client
 	font-jetbrains-mono
 	font-dejavu
+	font-noto
+	font-noto-devanagari
+	font-noto-emoji
+	font-noto-symbols
+	font-droid-nonlatin
 	fontconfig
 	mesa-egl
 	mesa-gles

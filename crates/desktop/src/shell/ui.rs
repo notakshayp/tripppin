@@ -81,8 +81,14 @@ pub fn run() -> anyhow::Result<()> {
             default_font: theme::ui(),
             ..Default::default()
         })
-        .font(theme::INTER)
-        .font(theme::MONO)
+        .font(theme::INTER_REGULAR)
+        .font(theme::INTER_MEDIUM)
+        .font(theme::INTER_SEMIBOLD)
+        .font(theme::INTER_BOLD)
+        .font(theme::MONO_REGULAR)
+        .font(theme::MONO_MEDIUM)
+        .font(theme::MONO_BOLD)
+        .font(theme::MONO_EXTRABOLD)
         .run()?;
     Ok(())
 }
@@ -891,7 +897,8 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             }
             s.rebuild_keys();
             s.snap_busy = false;
-            s.desk_cache.clear();
+            // The dot lattice depends only on the palette, size and scroll, which clear the cache
+            // themselves; clearing it on every Hyprland event re-drew ~12k dots on the CPU (#126).
             if std::mem::take(&mut s.snap_again) {
                 s.snap_busy = true;
                 return Task::perform(async { hypr::snapshot() }, Msg::Hypr);
@@ -915,6 +922,9 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             };
             if r.as_ref().is_ok_and(|c| c.is_empty()) {
                 return Task::none();
+            }
+            if r.as_ref().is_ok_and(|c| trip::autoupdate::changes_need_restart(c)) {
+                notify::append(&notify::restart_note(s.unix));
             }
             notify::append(&Note {
                 t: s.unix,
@@ -1337,9 +1347,7 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
     }
     subs.push(Subscription::run(dictate_events));
     if s.wm.polling() {
-        let fast = s.wm.drag.is_some() || s.wm.hold.is_some();
-        let every = std::time::Duration::from_millis(if fast { 33 } else { 100 });
-        subs.push(iced::time::every(every).map(|_| Msg::Wm(WmEv::Poll)));
+        subs.push(iced::time::every(s.wm.poll_every()).map(|_| Msg::Wm(WmEv::Poll)));
     }
     if s.wm.drag.is_some() {
         subs.push(event::listen_with(|e, _, _| match e {
@@ -1564,7 +1572,8 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
                 return Task::none();
             }
             s.wm.poll_busy = true;
-            Task::perform(async { wm::poll() }, |p| Msg::Wm(WmEv::Pointer(p)))
+            let (last, full) = (s.wm.cursor, s.wm.poll_full());
+            Task::perform(async move { wm::poll(last, full) }, |p| Msg::Wm(WmEv::Pointer(p)))
         }
         WmEv::Pointer(p) => {
             s.wm.poll_busy = false;

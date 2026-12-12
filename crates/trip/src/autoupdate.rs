@@ -82,7 +82,7 @@ pub fn should_run(now: i64) -> bool {
 }
 
 /// Installed packages and versions (`apk info -v`: "name-1.2-r0").
-fn installed() -> BTreeMap<String, String> {
+pub fn installed() -> BTreeMap<String, String> {
     let out = quiet::command("apk").args(["info", "-v"]).out_for(60).map(|o| o.stdout).unwrap_or_default();
     parse_installed(&String::from_utf8_lossy(&out))
 }
@@ -110,6 +110,19 @@ pub fn changes(before: &BTreeMap<String, String>, after: &BTreeMap<String, Strin
     out
 }
 
+/// Whether an update to this package only takes full effect after a restart: the kernel and its
+/// modules, the C library, the init system, the graphics stack, the compositor and Tripppin itself.
+pub fn needs_restart_pkg(name: &str) -> bool {
+    name.starts_with("linux-")
+        || name.starts_with("mesa")
+        || matches!(name, "musl" | "openrc" | "hyprland" | "trip" | "tripppin-base")
+}
+
+/// Whether any package that changed between two snapshots of `installed()` wants a restart.
+pub fn restart_needed(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) -> bool {
+    after.iter().any(|(n, v)| needs_restart_pkg(n) && before.get(n) != Some(v))
+}
+
 /// Runs the update and returns what changed. Records the run when it succeeds, so a failure
 /// is tried again at the next check.
 pub fn run(now: i64) -> Result<Vec<String>, String> {
@@ -124,6 +137,15 @@ pub fn run(now: i64) -> Result<Vec<String>, String> {
     let _ = std::fs::write(stamp_path(), now.to_string());
     Ok(changes(&before, &installed()))
 }
+
+/// Whether a list from `changes` includes a package that wants a restart.
+pub fn changes_need_restart(changed: &[String]) -> bool {
+    changed.iter().any(|c| c.split_whitespace().next().is_some_and(needs_restart_pkg))
+}
+
+/// What the "Restart to finish updating" notification says.
+pub const RESTART_NOTE: &str =
+    "Restart to finish updating: the update changed the system core (kernel, graphics, desktop or startup files).";
 
 /// The notification text for a finished update.
 pub fn summary(changed: &[String]) -> String {
@@ -179,6 +201,19 @@ mod tests {
         supply("AC", "Mains\n", "1\n");
         assert!(on_ac_in(&d));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn restart_for_core_packages_only() {
+        let before = parse_installed("musl-1.2.5-r9\nfirefox-128.0-r0\nlinux-lts-6.18.1-r0\n");
+        assert!(!restart_needed(&before, &parse_installed("musl-1.2.5-r9\nfirefox-129.0-r0\nlinux-lts-6.18.1-r0\n")));
+        assert!(restart_needed(&before, &parse_installed("musl-1.2.5-r10\nfirefox-128.0-r0\nlinux-lts-6.18.1-r0\n")));
+        assert!(restart_needed(&before, &parse_installed("musl-1.2.5-r9\nfirefox-128.0-r0\nlinux-lts-6.18.2-r0\n")));
+        for n in ["linux-firmware", "mesa-gl", "openrc", "hyprland", "trip", "tripppin-base"] {
+            assert!(needs_restart_pkg(n), "{n}");
+        }
+        assert!(changes_need_restart(&changes(&before, &parse_installed("musl-1.2.5-r10\n"))));
+        assert!(!needs_restart_pkg("tripppin-firmware") && !needs_restart_pkg("tripwire"));
     }
 
     #[test]

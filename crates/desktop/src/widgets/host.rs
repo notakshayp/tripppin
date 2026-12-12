@@ -47,8 +47,14 @@ pub fn run() -> anyhow::Result<()> {
             default_font: theme::ui(),
             ..Default::default()
         })
-        .font(theme::INTER)
-        .font(theme::MONO)
+        .font(theme::INTER_REGULAR)
+        .font(theme::INTER_MEDIUM)
+        .font(theme::INTER_SEMIBOLD)
+        .font(theme::INTER_BOLD)
+        .font(theme::MONO_REGULAR)
+        .font(theme::MONO_MEDIUM)
+        .font(theme::MONO_BOLD)
+        .font(theme::MONO_EXTRABOLD)
         .run()?;
     Ok(())
 }

@@ -3,7 +3,7 @@ name: iso
 # Builds the Alpine-based Tripppin ISO for x86_64 and aarch64 from alpine/ and the Rust crates.
 #
 # Release channels (what a computer's /etc/tripppin/channel selects; see trip-update):
-#   nightly  every push to main  -> "nightly" pre-release; R2 repo/v3.24/tripppin, latest/, latest.json
+#   nightly  every push to main, and a weekly rebuild (Mon 03:17 UTC)  -> "nightly" pre-release; R2 repo/v3.24/tripppin, latest/, latest.json
 #   beta     tags vX.Y.Z-beta.N / -rc.N -> R2 beta/ prefix: repo/beta/v3.24/tripppin, beta/latest/, beta/latest.json
 #   stable   tags vX.Y.Z        -> R2 stable/ prefix, same layout; only tagged releases ever reach it
 # Manual runs pick the channel (and whether to build the extra variants) in the form.
@@ -15,6 +15,10 @@ on:
     branches: [main]
     tags: ["v*"]
     paths: [alpine/**, crates/**, models/**, Cargo.toml, Cargo.lock, .github/workflows/iso.yml]
+  schedule:
+    # Mondays 03:17 UTC: a nightly-channel rebuild of main (same gates as a push), so new
+    # downloads carry the latest Alpine fixes even when nothing in this repo changed.
+    - cron: "17 3 * * 1"
   workflow_dispatch:
     inputs:
       channel:
