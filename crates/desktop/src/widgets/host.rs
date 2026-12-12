@@ -125,6 +125,10 @@ struct Host {
     drag: Option<Drag>,
     /// How far the canvas is scrolled up, in pixels.
     scroll: i32,
+    /// How far the wheel went past an end, and the rubber band that shows it springing home.
+    over: f32,
+    band: crate::spring::Spring,
+    over_at: Option<std::time::Instant>,
     /// The lowest row a web widget (drawn by `tripppin-widgets`) reaches.
     web_low: i32,
     /// Windows cover the focused desktop: the widgets are closed until it is empty again.
@@ -144,6 +148,8 @@ enum Msg {
     Hit(String, chart::Hit),
     Hover(String, bool),
     Scroll(i32),
+    /// A frame while the rubber band springs home.
+    Band(std::time::Instant),
     Covered(bool),
     DragStart(String, Zone),
     DragPoll,
@@ -180,6 +186,9 @@ impl Host {
             arranging: None,
             drag: None,
             scroll: 0,
+            over: 0.0,
+            band: crate::spring::Spring::with(0.0, 0.4, 1.0),
+            over_at: None,
             web_low: 0,
             covered: webwidget::desktop_covered(),
         };
@@ -228,11 +237,44 @@ impl Host {
         if self.covered {
             return Task::none();
         }
-        let to = (self.scroll + dy).clamp(0, self.max_scroll());
+        let max = self.max_scroll();
+        if dy != 0
+            && let Some(over) = crate::elastic::take(self.over, dy as f32, self.scroll <= 0, self.scroll >= max)
+        {
+            // Past an end: the canvas gives a little, less the further it goes, then springs back.
+            let was = self.shown();
+            self.over = over;
+            let screen = (self.bounds.bottom_cell.max(4) * webwidget::CELL as i32) as f32;
+            self.band.set(crate::spring::rubber(over, screen));
+            self.over_at = Some(std::time::Instant::now());
+            return if self.shown() == was { Task::none() } else { self.replace() };
+        }
+        let to = (self.scroll + dy).clamp(0, max);
         if to == self.scroll {
             return Task::none();
         }
         self.scroll = to;
+        self.replace()
+    }
+
+    /// A frame of the band springing home.
+    fn band_frame(&mut self, now: std::time::Instant) -> Task<Msg> {
+        let was = self.shown();
+        if self.over != 0.0 && self.over_at.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(110)) {
+            self.over = 0.0;
+            self.band.to(0.0);
+        }
+        self.band.tick(now);
+        if self.shown() == was { Task::none() } else { self.replace() }
+    }
+
+    /// Where the canvas shows: its scroll plus whatever the rubber band adds.
+    fn shown(&self) -> i32 {
+        self.scroll + self.band.value.round() as i32
+    }
+
+    /// Puts every widget where the canvas now shows it.
+    fn replace(&self) -> Task<Msg> {
         self.tell_web();
         Task::batch(self.live.values().map(|l| self.place(l.win, cells(&l.meta))))
     }
@@ -240,11 +282,11 @@ impl Host {
     /// Hands the scroll offset to the web widget host, which draws its own surfaces.
     fn tell_web(&self) {
         if let Some(p) = trip_web_scroll_file() {
-            let _ = std::fs::write(p, self.scroll.to_string());
+            let _ = std::fs::write(p, self.shown().to_string());
         }
         // Web widgets first, then the shell's background: both just re-place, so they land together.
         crate::shell::signal_widgets_web("scroll");
-        crate::shell::signal_shell(&format!("desk-scroll {}", self.scroll));
+        crate::shell::signal_shell(&format!("desk-scroll {}", self.shown()));
     }
 
     fn layer(&self) -> Layer {
@@ -301,7 +343,7 @@ impl Host {
     fn place(&self, win: Id, c: Cells) -> Task<Msg> {
         let (x, y, w, h) = c.px();
         Task::batch([
-            Task::done(Msg::MarginChange { id: win, margin: (y - self.scroll, 0, 0, x) }),
+            Task::done(Msg::MarginChange { id: win, margin: (y - self.shown(), 0, 0, x) }),
             Task::done(Msg::SizeChange { id: win, size: (w as u32, h as u32) }),
         ])
     }
@@ -333,7 +375,7 @@ impl Host {
                 layer: self.layer(),
                 anchor: Anchor::Top | Anchor::Left,
                 exclusive_zone: Some(-1),
-                margin: Some((y - self.scroll, 0, 0, x)),
+                margin: Some((y - self.shown(), 0, 0, x)),
                 keyboard_interactivity: KeyboardInteractivity::OnDemand,
                 namespace: Some("tripppin-widget".into()),
                 ..Default::default()
@@ -564,6 +606,7 @@ fn update(h: &mut Host, m: Msg) -> Task<Msg> {
             }
         }
         Msg::Scroll(dy) => return h.scroll_by(dy),
+        Msg::Band(now) => return h.band_frame(now),
         Msg::Hover(id, on) => {
             if let Some(l) = h.live.get_mut(&id) {
                 l.hover = on;
@@ -932,6 +975,9 @@ fn subscription(h: &Host) -> Subscription<Msg> {
         }),
         Subscription::run(hypr_events),
     ];
+    if h.over != 0.0 || h.band.moving() {
+        subs.push(iced::time::every(Duration::from_millis(16)).map(Msg::Band));
+    }
     if h.drag.is_some() {
         subs.push(iced::time::every(Duration::from_millis(16)).map(|_| Msg::DragPoll));
         subs.push(event::listen_with(|e, _, _| match e {

@@ -8,6 +8,7 @@ mod installer;
 // The toolkit is shared by every screen; each uses part of it.
 #[cfg(test)]
 mod contract_tests;
+mod elastic;
 #[allow(dead_code)]
 mod kit;
 mod lock;

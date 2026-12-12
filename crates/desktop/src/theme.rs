@@ -186,7 +186,7 @@ fn fold(s: &str) -> String {
 /// Mono labels (uppercase; no letter-spacing in iced, so the size does the work).
 pub const T_LABEL: f32 = 12.0;
 /// Secondary text.
-pub const T_SMALL: f32 = 13.5;
+pub const T_SMALL: f32 = 13.0;
 /// Body text (line height 1.45).
 pub const T_BODY: f32 = 15.0;
 pub const T_H3: f32 = 18.0;
@@ -197,14 +197,14 @@ pub const LINE: f32 = 1.45;
 
 pub const SIGNALS: [(&str, u32); 5] = trip::idle::SIGNALS;
 
-// --- spacing scale (px) ---
-pub const GAP_S: f32 = 10.0;
-pub const GAP_M: f32 = 14.0;
-pub const GAP_L: f32 = 20.0;
+// --- spacing scale (px): an 8-pt grid, with 4 for fine steps ---
+pub const GAP_S: f32 = 8.0;
+pub const GAP_M: f32 = 16.0;
+pub const GAP_L: f32 = 24.0;
 /// Vertical padding of a list row.
-pub const ROW_V: f32 = 15.0;
+pub const ROW_V: f32 = 16.0;
 /// Padding inside a panel.
-pub const PANEL: f32 = 22.0;
+pub const PANEL: f32 = 24.0;
 /// Smallest hit target.
 pub const HIT: f32 = 36.0;
 

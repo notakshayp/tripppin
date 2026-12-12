@@ -166,6 +166,8 @@ struct Shell {
     icons: HashMap<String, Option<PathBuf>>,
     hover: Option<usize>,
     scales: Vec<Spring>,
+    /// 0 to 1 as a panel slides out from the bar or the dock.
+    panel_in: Spring,
 
     st: status::Status,
     updates: usize,
@@ -259,6 +261,7 @@ impl Shell {
             icons: HashMap::new(),
             hover: None,
             scales: vec![Spring::new(1.0); dock::MAX + 1],
+            panel_in: Spring::with(1.0, 0.3, 0.88),
             st: status::Status::default(),
             updates: 0,
             notified: 0,
@@ -362,6 +365,8 @@ impl Shell {
         let pre = if self.has_panel() { self.close_panel() } else { Task::none() };
         let panel = Id::unique();
         self.surfaces.insert(panel, Kind::Panel);
+        self.panel_in.set(0.0);
+        self.panel_in.to(1.0);
         self.open = Some(Open { panel, kind });
         diag::log("shell", "PANEL", "open", &format!("id={panel:?} kind={kind:?}"));
         let settings = NewLayerShellSettings {
@@ -877,6 +882,7 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             }
             s.dict.spring.tick(now);
             s.wm.reveal.tick(now);
+            s.panel_in.tick(now);
             return Task::batch([dict_sync(s), wm_sync(s)]);
         }
         Msg::Hypr(snap) => {
@@ -1326,7 +1332,7 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
     if let Some((_, l)) = &s.apps {
         subs.push(launcher::subscription(l, true).map(Msg::Apps));
     }
-    if s.scales.iter().any(Spring::moving) || s.dict.spring.moving() || s.wm.reveal.moving() {
+    if s.scales.iter().any(Spring::moving) || s.dict.spring.moving() || s.wm.reveal.moving() || s.panel_in.moving() {
         subs.push(window::frames().map(Msg::Frame));
     }
     subs.push(Subscription::run(dictate_events));
@@ -1797,6 +1803,8 @@ fn panel_view<'a>(s: &'a Shell) -> El<'a, Msg> {
         .on_right_press(Msg::ClosePanel);
     let absorb = |w: El<'a, Msg>| -> El<'a, Msg> { mouse_area(w).on_press(Msg::Noop).on_right_press(Msg::Noop).into() };
     let Some(o) = &s.open else { return catcher.into() };
+    // Panels slide out a little from the bar (or up from the dock) on a soft spring.
+    let slide = (12.0 * (1.0 - s.panel_in.value)).max(0.0);
     let overlay: El<'_, Msg> = match o.kind {
         PanelKind::QuickLog => responsive(move |size| {
             let max_log_h =
@@ -1806,7 +1814,7 @@ fn panel_view<'a>(s: &'a Shell) -> El<'a, Msg> {
                 .height(Length::Fill)
                 .align_x(Alignment::End)
                 .align_y(Alignment::Start)
-                .padding(Padding { top: PANEL_TOP as f32, ..Padding::ZERO })
+                .padding(Padding { top: (PANEL_TOP as f32 - slide).max(0.0), ..Padding::ZERO })
                 .into()
         })
         .into(),
@@ -1815,21 +1823,25 @@ fn panel_view<'a>(s: &'a Shell) -> El<'a, Msg> {
             .height(Length::Fill)
             .align_x(Alignment::Start)
             .align_y(Alignment::Start)
-            .padding(Padding { top: BAR_H as f32, ..Padding::ZERO })
+            .padding(Padding { top: (BAR_H as f32 - slide).max(0.0), ..Padding::ZERO })
             .into(),
         PanelKind::Dock { left } => container(absorb(dock_menu(s)))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Start)
             .align_y(Alignment::End)
-            .padding(Padding { bottom: (DOCK_SURFACE.1 + 4) as f32, left: left as f32, ..Padding::ZERO })
+            .padding(Padding {
+                bottom: ((DOCK_SURFACE.1 + 4) as f32 - slide).max(0.0),
+                left: left as f32,
+                ..Padding::ZERO
+            })
             .into(),
         PanelKind::Ws { left } => container(absorb(ws_menu(s)))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Start)
             .align_y(Alignment::Start)
-            .padding(Padding { top: BAR_H as f32, left: left as f32, ..Padding::ZERO })
+            .padding(Padding { top: (BAR_H as f32 - slide).max(0.0), left: left as f32, ..Padding::ZERO })
             .into(),
     };
     stack![catcher, overlay].width(Length::Fill).height(Length::Fill).into()
