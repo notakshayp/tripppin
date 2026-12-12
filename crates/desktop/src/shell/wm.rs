@@ -125,9 +125,13 @@ pub fn fetch() -> Option<Fetch> {
 }
 
 /// The pointer, and the focused window's current geometry (it changes without an event when
-/// someone resizes it by its border).
-pub fn poll() -> Option<((f32, f32), Option<Win>)> {
+/// someone resizes it by its border). The geometry is only asked for when `full` (a drag or the
+/// controls are up) or the pointer moved since `last`: while it rests, one request is enough.
+pub fn poll(last: Option<(f32, f32)>, full: bool) -> Option<((f32, f32), Option<Win>)> {
     let c = parse_cursor(&hypr::request("j/cursorpos").ok()?)?;
+    if !full && last == Some(c) {
+        return Some((c, None));
+    }
     let w = win_of(&json(&hypr::request("j/activewindow").unwrap_or_default()));
     Some((c, w))
 }
@@ -662,6 +666,24 @@ impl Wm {
     /// Whether the shelf shows: focus mode is on for the desktop in view.
     pub fn shelf_visible(&self) -> bool {
         self.focus.as_ref().is_some_and(|f| f.ws == self.f.ws)
+    }
+
+    /// How often to look at the pointer: fast while something moves, slowly while a focused
+    /// window just waits for the pointer to come near (#126).
+    pub fn poll_every(&self) -> std::time::Duration {
+        let ms = if self.drag.is_some() {
+            33
+        } else if self.reveal.value > 0.01 || self.want {
+            100
+        } else {
+            200
+        };
+        std::time::Duration::from_millis(ms)
+    }
+
+    /// Whether the poll should also read the window geometry.
+    pub fn poll_full(&self) -> bool {
+        self.drag.is_some() || self.reveal.value > 0.01 || self.want
     }
 
     pub fn polling(&self) -> bool {
