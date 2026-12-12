@@ -61,9 +61,22 @@ pub fn defaults() -> Vec<Pin> {
 }
 
 /// The pinned apps: `dock.json` if it holds a list, the defaults otherwise.
+/// A saved list from before Trippers existed gets its key once, after Ask; removing it later sticks.
 pub fn load_pins() -> Vec<Pin> {
-    let path = trip::paths::config_dir().join("dock.json");
-    std::fs::read_to_string(path).ok().and_then(|s| parse_pins(&s)).unwrap_or_else(defaults)
+    let dir = trip::paths::config_dir();
+    let Some(mut pins) = std::fs::read_to_string(dir.join("dock.json")).ok().and_then(|s| parse_pins(&s)) else {
+        return defaults();
+    };
+    let marker = dir.join(".dock-trippers");
+    if !marker.exists() {
+        if !pins.iter().any(|q| q.class == "tripppin-trippers") {
+            let at = pins.iter().position(|q| q.class == "tripppin-ask").map_or(0, |i| i + 1);
+            pins.insert(at, defaults().swap_remove(1));
+            save_pins(&pins);
+        }
+        let _ = std::fs::write(marker, "");
+    }
+    pins
 }
 
 /// `pins` with `p` added, or removed when a pin of that name (or window class) is already there.
