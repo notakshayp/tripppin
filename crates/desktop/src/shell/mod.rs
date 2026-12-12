@@ -11,7 +11,7 @@ mod dock;
 pub(crate) mod hypr;
 mod launcher;
 mod layouts;
-mod notify;
+pub(crate) mod notify;
 mod overlay;
 pub(crate) mod overview;
 #[cfg(test)]
@@ -20,6 +20,7 @@ mod status;
 mod systheme;
 #[cfg(target_os = "linux")]
 mod ui;
+pub(crate) use ui::restart_note;
 mod wm;
 mod wmui;
 

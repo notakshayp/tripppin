@@ -81,8 +81,14 @@ pub fn run() -> anyhow::Result<()> {
             default_font: theme::ui(),
             ..Default::default()
         })
-        .font(theme::INTER)
-        .font(theme::MONO)
+        .font(theme::INTER_REGULAR)
+        .font(theme::INTER_MEDIUM)
+        .font(theme::INTER_SEMIBOLD)
+        .font(theme::INTER_BOLD)
+        .font(theme::MONO_REGULAR)
+        .font(theme::MONO_MEDIUM)
+        .font(theme::MONO_BOLD)
+        .font(theme::MONO_EXTRABOLD)
         .run()?;
     Ok(())
 }
@@ -908,6 +914,9 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             if r.as_ref().is_ok_and(|c| c.is_empty()) {
                 return Task::none();
             }
+            if r.as_ref().is_ok_and(|c| trip::autoupdate::changes_need_restart(c)) {
+                notify::append(&restart_note(s.unix));
+            }
             notify::append(&Note {
                 t: s.unix,
                 src: "SYSTEM · UPDATES".into(),
@@ -1211,6 +1220,19 @@ fn tick(s: &mut Shell) -> Task<Msg> {
         );
     }
     Task::batch(tasks)
+}
+
+/// "Restart to finish updating", after an update touched the kernel, libc, init, graphics, the
+/// compositor or Tripppin itself (the Updates page has the restart key).
+pub(crate) fn restart_note(t: i64) -> Note {
+    Note {
+        t,
+        src: "SYSTEM · RESTART".into(),
+        body: trip::autoupdate::RESTART_NOTE.into(),
+        action: Some("RESTART".into()),
+        cmd: Some("tripppin-desktop settings updates".into()),
+        tone: Some("signal".into()),
+    }
 }
 
 fn toggle(s: &mut Shell, sw: Switch) -> Task<Msg> {

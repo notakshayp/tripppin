@@ -92,6 +92,7 @@ fn count_updates() -> Option<usize> {
 /// `trip-root upgrade` (trip-update, without a password), remembering the last line it prints.
 pub fn run_update(last: &Arc<Mutex<String>>) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Read};
+    let before = trip::autoupdate::installed();
     let mut child = trip::rootcmd::command(&["upgrade"])
         .spawn()
         .map_err(|_| "the updater isn't available here (trip-update)".to_string())?;
@@ -114,7 +115,17 @@ pub fn run_update(last: &Arc<Mutex<String>>) -> Result<(), String> {
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     let err = err.and_then(|h| h.join().ok()).unwrap_or_default();
-    if status.success() { Ok(()) } else { Err(ui::one_line(err.lines().last().unwrap_or("it failed"))) }
+    if status.success() {
+        let after = trip::autoupdate::installed();
+        if trip::autoupdate::changes_need_restart(&trip::autoupdate::changes(&before, &after)) {
+            let now =
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            crate::shell::notify::append_unique(&crate::shell::restart_note(now));
+        }
+        Ok(())
+    } else {
+        Err(ui::one_line(err.lines().last().unwrap_or("it failed")))
+    }
 }
 
 pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
