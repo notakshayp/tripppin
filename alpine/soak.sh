@@ -35,7 +35,7 @@ echo "ts,label,pid,rss_kb,threads,fds,cpu_ticks" > "$OUT"
 
 sample() {
 	now=$(date +%s)
-	printf '%s\n' "$WATCH" | while IFS== read -r label re; do
+	printf '%s\n' "$WATCH" | while IFS='=' read -r label re; do
 		[ -n "$label" ] || continue
 		for d in /proc/[0-9]*; do
 			pid=${d#/proc/}
