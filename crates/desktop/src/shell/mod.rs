@@ -85,6 +85,11 @@ pub fn assist_signal(state: &str) {
     overview::signal("tripppin-shell", &format!("assist-{state}"));
 }
 
+/// Tells the running shell that a Super+drag went `down` or `up`.
+pub fn mdrag_signal(state: &str) {
+    overview::signal("tripppin-shell", &format!("mdrag-{state}"));
+}
+
 /// What `tripppin-desktop shell` was asked: the shell itself, or one of its overlays.
 pub fn run_with(overview: bool, layouts: bool, apps: bool, focus: bool) -> anyhow::Result<()> {
     if focus {

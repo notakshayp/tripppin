@@ -1297,6 +1297,8 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
                 "look" => Msg::RefreshLook,
                 l if l.starts_with("desk-scroll ") => Msg::DeskScroll(l[12..].trim().parse().unwrap_or(0)),
                 "assist-down" => Msg::AssistDown,
+                "mdrag-down" => Msg::Wm(WmEv::HoldStart),
+                "mdrag-up" => Msg::Wm(WmEv::HoldEnd),
                 "assist-up" => Msg::AssistUp,
                 _ => Msg::OvToggle,
             })
@@ -1329,7 +1331,8 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
     }
     subs.push(Subscription::run(dictate_events));
     if s.wm.polling() {
-        let every = std::time::Duration::from_millis(if s.wm.drag.is_some() { 33 } else { 100 });
+        let fast = s.wm.drag.is_some() || s.wm.hold.is_some();
+        let every = std::time::Duration::from_millis(if fast { 33 } else { 100 });
         subs.push(iced::time::every(every).map(|_| Msg::Wm(WmEv::Poll)));
     }
     if s.wm.drag.is_some() {
@@ -1527,7 +1530,30 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
             let again = std::mem::take(&mut s.wm.fetch_again);
             Task::batch([wm_sync(s), if again { wm_fetch(s) } else { Task::none() }])
         }
+        WmEv::HoldStart => {
+            s.wm.hold = Some(wm::Hold { started: Some(now), ..Default::default() });
+            // Hyprland's own bind catches a release with Super still down; this one, only
+            // while the drag lasts, catches it after Super is let go.
+            let up = std::env::current_exe().map_or("tripppin-desktop".into(), |p| p.display().to_string());
+            let bind = format!("keyword bindrn , mouse:272, exec, {up} shell --mdrag up");
+            Task::perform(async move { hypr::request(&bind).ok() }, |_| Msg::Wm(WmEv::Poll))
+        }
+        WmEv::HoldEnd => {
+            if s.wm.hold.take().is_none() {
+                return Task::none();
+            }
+            Task::perform(async { hypr::request("keyword unbind , mouse:272").ok() }, |_| Msg::Wm(WmEv::Noop))
+        }
         WmEv::Poll => {
+            if s.wm
+                .hold
+                .as_ref()
+                .and_then(|h| h.started)
+                .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(60))
+            {
+                // A release we never heard of: stop watching.
+                return wm_update(s, WmEv::HoldEnd);
+            }
             if s.wm.poll_busy {
                 return Task::none();
             }
@@ -1590,7 +1616,10 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
             let Some(d) = s.wm.drag.take() else { return Task::none() };
             let close = s.drop_id.take().map_or_else(Task::none, window::close);
             let end = matches!(ev, WmEv::DragEnd);
-            let cmds = if end && d.edge != 0 {
+            let cmds = if end && d.edge != 0 && d.switched {
+                // It already went there while held: drop it where it is.
+                vec![format!("focuswindow address:{}", d.src)]
+            } else if end && d.edge != 0 {
                 wm::edge_ws(&s.wm.f.wins, s.wm.f.ws, d.edge).map(|ws| wm::edge_cmds(&d.src, ws)).unwrap_or_default()
             } else if end {
                 match d.cand.clone().filter(|c| Some(c) != d.live.as_ref()) {

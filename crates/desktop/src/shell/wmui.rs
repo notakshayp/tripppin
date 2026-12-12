@@ -116,11 +116,14 @@ pub fn drop_view<'a>(wm: &'a Wm, p: &'static Palette) -> El<'a, Ev> {
     if d.edge != 0 {
         let ws = super::wm::edge_ws(&wm.f.wins, wm.f.ws, d.edge);
         let word = match ws {
-            Some(n) if wm.f.wins.iter().any(|w| w.ws == n) => format!("TO DESKTOP {n}"),
-            Some(n) => format!("TO NEW DESKTOP {n}"),
+            _ if d.switched => format!("DESKTOP {}", wm.f.ws),
+            Some(n) if wm.f.wins.iter().any(|w| w.ws == n) => format!("HOLD · DESKTOP {n}"),
+            Some(n) => format!("HOLD · NEW DESKTOP {n}"),
             None => "NO DESKTOP THERE".to_string(),
         };
-        let bar = container(Space::new()).width(6.0).height(Length::Fill).style(move |_| fill(sig));
+        // The bar fills out as the dwell runs, then the desktop slides over.
+        let grow = if d.switched { 0.0 } else { d.dwell(std::time::Instant::now()) };
+        let bar = container(Space::new()).width(4.0 + 12.0 * grow).height(Length::Fill).style(move |_| fill(sig));
         let label =
             container(kit::mono(word, 11.0, p.on_signal)).padding(Padding::from([5.0, 10.0])).style(move |_| fill(sig));
         let label = container(label)
