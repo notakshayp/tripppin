@@ -4,19 +4,28 @@
 use iced::{Color, Font, font};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-/// The interface face (Inter Tight) and the label face (JetBrains Mono), bundled.
-pub const INTER: &[u8] = include_bytes!("../fonts/InterTight.ttf");
-pub const MONO: &[u8] = include_bytes!("../fonts/JetBrainsMono.ttf");
+/// The interface face (Inter) and the label face (JetBrains Mono), bundled as real static cuts:
+/// cosmic-text only applies the width axis of a variable font, so a variable file would draw
+/// every weight as Regular. Other scripts, emoji and symbols come from the system fonts
+/// (fontconfig's database, which cosmic-text loads next to these).
+pub const INTER_REGULAR: &[u8] = include_bytes!("../fonts/Inter-Regular.ttf");
+pub const INTER_MEDIUM: &[u8] = include_bytes!("../fonts/Inter-Medium.ttf");
+pub const INTER_SEMIBOLD: &[u8] = include_bytes!("../fonts/Inter-SemiBold.ttf");
+pub const INTER_BOLD: &[u8] = include_bytes!("../fonts/Inter-Bold.ttf");
+pub const MONO_REGULAR: &[u8] = include_bytes!("../fonts/JetBrainsMono-Regular.ttf");
+pub const MONO_MEDIUM: &[u8] = include_bytes!("../fonts/JetBrainsMono-Medium.ttf");
+pub const MONO_BOLD: &[u8] = include_bytes!("../fonts/JetBrainsMono-Bold.ttf");
+pub const MONO_EXTRABOLD: &[u8] = include_bytes!("../fonts/JetBrainsMono-ExtraBold.ttf");
 
-const UI_FACE: Font = Font::with_name("Inter Tight");
+const UI_FACE: Font = Font::with_name("Inter");
 const LABEL_FACE: Font = Font::with_name("JetBrains Mono");
 
 /// Settings → Appearance: how heavy the text is, and whether labels are capitals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Weight {
-    Regular,
     #[default]
+    Regular,
     Medium,
     Bold,
 }
@@ -60,7 +69,7 @@ pub fn load_desk() -> Desk {
 }
 
 static FAMILY: AtomicU8 = AtomicU8::new(0);
-static WEIGHT: AtomicU8 = AtomicU8::new(1);
+static WEIGHT: AtomicU8 = AtomicU8::new(0);
 static UPPER: AtomicBool = AtomicBool::new(true);
 
 pub fn set_type(w: Weight, c: Case, f: Family) {

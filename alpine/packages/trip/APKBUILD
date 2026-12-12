@@ -24,7 +24,7 @@ package() {
 	install -Dm755 -o root -g root "$builddir"/target/release/trip-root "$pkgdir"/usr/bin/trip-root
 	install -Dm755 "$builddir"/target/release/tripppin-desktop "$pkgdir"/usr/bin/tripppin-desktop
 	install -Dm755 "$builddir"/target/release/tripppin-widgets "$pkgdir"/usr/bin/tripppin-widgets
-	install -Dm644 "$builddir"/crates/desktop/fonts/OFL-InterTight.txt "$pkgdir"/usr/share/licenses/$pkgname/OFL-InterTight.txt
+	install -Dm644 "$builddir"/crates/desktop/fonts/OFL-Inter.txt "$pkgdir"/usr/share/licenses/$pkgname/OFL-Inter.txt
 	install -Dm644 "$builddir"/crates/desktop/fonts/OFL-JetBrainsMono.txt "$pkgdir"/usr/share/licenses/$pkgname/OFL-JetBrainsMono.txt
 }
 

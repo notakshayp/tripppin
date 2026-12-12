@@ -63,8 +63,14 @@ pub fn run(file: &std::path::Path) -> anyhow::Result<()> {
     let pv = std::cell::RefCell::new(Some(Preview { title: w.title.clone(), card: size, data, state, content, p }));
     iced::application(move || (pv.borrow_mut().take().expect("booted once"), shot::take(Msg::Shot)), update, view)
         .theme(move |_: &Preview| theme::iced_theme_for(mode, theme::load_signal()))
-        .font(theme::INTER)
-        .font(theme::MONO)
+        .font(theme::INTER_REGULAR)
+        .font(theme::INTER_MEDIUM)
+        .font(theme::INTER_SEMIBOLD)
+        .font(theme::INTER_BOLD)
+        .font(theme::MONO_REGULAR)
+        .font(theme::MONO_MEDIUM)
+        .font(theme::MONO_BOLD)
+        .font(theme::MONO_EXTRABOLD)
         .default_font(theme::ui())
         .window_size(size)
         .run()?;
