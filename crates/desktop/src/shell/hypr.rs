@@ -125,6 +125,7 @@ pub fn canon_class(class: &str, title: &str) -> String {
     match first.as_str() {
         "ask" => "tripppin-ask",
         "files" => "tripppin-files",
+        "trippers" => "tripppin-trippers",
         "apps" => "tripppin-apps",
         "settings" => "tripppin-settings",
         "install" => "tripppin-installer",

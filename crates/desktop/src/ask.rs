@@ -542,6 +542,8 @@ struct AgentUi {
     answers: Receiver<Decision>,
     cancel: Arc<AtomicBool>,
     full: String,
+    /// Collects the events instead of sending them (a run file read back).
+    log: Option<std::cell::RefCell<Vec<Ev>>>,
 }
 
 /// Marks the tab busy and runs `job` (a request or an attach to tripd) on a thread; its
@@ -558,7 +560,7 @@ fn spawn_agent(
     let (reply_tx, reply_rx) = channel();
     t.reply = Some(reply_tx);
     let (id, cancel) = (t.id, t.cancel.clone());
-    let mut ui = AgentUi { tab: id, answers: reply_rx, cancel: cancel.clone(), full: String::new() };
+    let mut ui = AgentUi { tab: id, answers: reply_rx, cancel: cancel.clone(), full: String::new(), log: None };
     std::thread::spawn(move || {
         let (sid, r) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(&cancel, &mut ui, id)))
             .unwrap_or_else(|_| {
@@ -575,9 +577,106 @@ fn spawn_agent(
     });
 }
 
+/// A run's trace drawn the way Ask draws a chat (the Trippers app's run history): the same
+/// rows, nested sub-agents, thinking and outputs, read back from tripd's events.
+pub struct Trace {
+    tab: Tab,
+}
+
+impl Trace {
+    /// From a run file's JSON lines; `running` while tripd still works on it.
+    pub fn from_lines(lines: &[String], running: bool) -> Self {
+        let (_tx, rx) = channel();
+        let mut ui = AgentUi {
+            tab: 0,
+            answers: rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            full: String::new(),
+            log: Some(Default::default()),
+        };
+        let mut end = None;
+        for line in lines {
+            match serde_json::from_str::<trip::daemon::Event>(line) {
+                Ok(trip::daemon::Event::Done { ok, error, .. }) => end = Some((ok, error)),
+                Ok(ev) => trip::daemon::replay(ev, &mut ui),
+                Err(_) => {}
+            }
+        }
+        let mut tab = Tab::new(0);
+        tab.born = Spring::new(1.0);
+        for ev in ui.log.take().map(|l| l.into_inner()).unwrap_or_default() {
+            tab.apply(ev);
+        }
+        for it in tab.items.iter_mut() {
+            it.born = Spring::new(1.0);
+        }
+        tab.running = running && end.is_none();
+        if !tab.running {
+            tab.pending = None;
+            for it in tab.items.iter_mut() {
+                if let Kind::Tool(t) = &mut it.kind
+                    && t.status == Status::Running
+                {
+                    t.status = Status::Fail;
+                }
+            }
+        }
+        if let Some((false, error)) = end
+            && !error.is_empty()
+        {
+            tab.items.push(Item::old(Kind::Error(error)));
+        }
+        tab.waiting.clear();
+        tab.sync();
+        Trace { tab }
+    }
+
+    /// Opens rows, selects and copies; the rest of Ask's messages mean nothing here.
+    pub fn update(&mut self, m: Msg) -> Task<Msg> {
+        match m {
+            Msg::Toggle(i) => match self.tab.items.get_mut(i).map(|x| &mut x.kind) {
+                Some(Kind::Tool(t)) => t.expanded = !t.expanded,
+                Some(Kind::Thinking(th)) => th.open = !th.open,
+                _ => {}
+            },
+            Msg::Sel(i, slot, action) => {
+                if !action.is_edit()
+                    && let Some(it) = self.tab.items.get_mut(i)
+                {
+                    it.sel[slot].perform(action);
+                }
+            }
+            Msg::CopyItem(i) => {
+                if let Some(it) = self.tab.items.get(i) {
+                    return iced::clipboard::write(it.kind.copy_text());
+                }
+            }
+            Msg::Raw(i) => {
+                if let Some(it) = self.tab.items.get_mut(i) {
+                    it.raw = !it.raw;
+                }
+            }
+            Msg::CopyCode(code) => return iced::clipboard::write(code),
+            Msg::OpenUrl(url) => open_url(&url),
+            _ => {}
+        }
+        self.tab.sync();
+        Task::none()
+    }
+
+    pub fn view(&self, p: &'static Palette) -> El<'_, Msg> {
+        conversation(&self.tab, Instant::now(), true, p)
+    }
+}
+
 impl AgentUi {
     fn send(&self, ev: Ev) {
-        let _ = bus().tx.unbounded_send(Msg::Agent(self.tab, ev));
+        match &self.log {
+            Some(log) => log.borrow_mut().push(ev),
+            None => {
+                let _ = bus().tx.unbounded_send(Msg::Agent(self.tab, ev));
+            }
+        }
     }
 }
 
@@ -615,6 +714,9 @@ impl Ui for AgentUi {
     }
     fn confirm(&mut self, label: &str, detail: &str, req: &Confirm) -> Decision {
         self.send(Ev::Confirm { label: label.to_string(), detail: detail.to_string(), req: req.clone() });
+        if self.log.is_some() {
+            return Decision::Deny;
+        }
         // Blocks until the person answers; closing the tab cancels, which denies.
         loop {
             match self.answers.recv_timeout(Duration::from_millis(200)) {
@@ -655,6 +757,8 @@ pub enum Msg {
     Launch {
         widget: bool,
         prompt: Option<String>,
+        /// A saved chat to open (a Tripper's run, say).
+        chat: Option<String>,
     },
     Stop,
     Decide(Decision),
@@ -788,6 +892,8 @@ pub struct Ask {
 struct LaunchReq {
     widget: bool,
     prompt: Option<String>,
+    #[serde(default)]
+    chat: Option<String>,
 }
 
 fn ask_sock_path() -> std::path::PathBuf {
@@ -798,12 +904,12 @@ fn ask_sock_path() -> std::path::PathBuf {
 }
 
 /// Hands off a launch request to an already-running Ask window, if one is listening.
-fn signal_existing(prompt: Option<&str>, widget: bool) -> bool {
+fn signal_existing(prompt: Option<&str>, widget: bool, chat: Option<&str>) -> bool {
     let path = ask_sock_path();
     let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&path) else {
         return false;
     };
-    let req = LaunchReq { widget, prompt: prompt.map(str::to_string) };
+    let req = LaunchReq { widget, prompt: prompt.map(str::to_string), chat: chat.map(str::to_string) };
     let Ok(mut line) = serde_json::to_string(&req) else {
         return false;
     };
@@ -828,15 +934,15 @@ fn listen_launch() {
             if BufReader::new(stream).read_line(&mut line).is_ok()
                 && let Ok(req) = serde_json::from_str::<LaunchReq>(&line)
             {
-                let _ = bus().tx.unbounded_send(Msg::Launch { widget: req.widget, prompt: req.prompt });
+                let _ = bus().tx.unbounded_send(Msg::Launch { widget: req.widget, prompt: req.prompt, chat: req.chat });
             }
         }
     });
 }
 
-pub fn run(prompt: Option<String>, widget: bool) -> anyhow::Result<()> {
+pub fn run(prompt: Option<String>, widget: bool, chat: Option<String>) -> anyhow::Result<()> {
     let singleton = std::env::var_os("TRIPPPIN_ASK_DEMO").is_none() && crate::shot::target().is_none();
-    if singleton && signal_existing(prompt.as_deref(), widget) {
+    if singleton && signal_existing(prompt.as_deref(), widget, chat.as_deref()) {
         #[cfg(target_os = "linux")]
         crate::shell::focus_window("^(Ask)$");
         return Ok(());
@@ -859,6 +965,9 @@ pub fn run(prompt: Option<String>, widget: bool) -> anyhow::Result<()> {
             if let Some(text) = text {
                 a.tabs[a.active].draft = text;
                 tasks.push(a.send());
+            }
+            if let Some(sid) = &chat {
+                a.open_chat(sid);
             }
             a.sync();
             (a, Task::batch(tasks))
@@ -971,6 +1080,10 @@ impl Ask {
         let id = self.id();
         self.tabs.push(Tab::resume(id, s));
         self.active = self.tabs.len() - 1;
+        // Still working in tripd (a Tripper waiting for an ok, say): follow it live.
+        if trip::daemon::running().iter().any(|r| r == sid) {
+            self.attach(self.active);
+        }
     }
 
     fn new_tab(&mut self) {
@@ -1202,7 +1315,11 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
         Msg::Draft(s) => a.tabs[a.active].draft = s,
         Msg::Send => return a.send(),
         Msg::Retry => return a.retry(),
-        Msg::Launch { widget, prompt } => {
+        Msg::Launch { widget, prompt, chat } => {
+            if let Some(sid) = chat {
+                a.open_chat(&sid);
+                return window::oldest().and_then(window::gain_focus);
+            }
             let task = a.apply_launch(widget, prompt);
             return Task::batch([
                 task,
@@ -2325,11 +2442,10 @@ fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Pal
                     i += 1;
                 }
                 let mut table = column![];
-                let mut n = 0;
-                for (j, it) in t.items.iter().enumerate().take(i + 1).skip(start) {
+                for (n, (j, nested, status)) in nest_order(&t.items, start, i, t.running).into_iter().enumerate() {
+                    let it = &t.items[j];
                     if let Kind::Tool(tool) = &it.kind {
-                        n += 1;
-                        table = table.push(step_row(j, n, it, tool, it.born.value, p));
+                        table = table.push(step_row(j, n + 1, it, tool, (status, nested), it.born.value, p));
                     }
                 }
                 let table = container(table).max_width(860).style(move |_| container::Style {
@@ -2665,15 +2781,73 @@ fn who<'a>(name: &'static str, c: Color, body: El<'a, Msg>, shift: f32, v: f32) 
     row![tag, body].spacing(14).padding(Padding { left: shift, ..Padding::ZERO }).into()
 }
 
-fn step_row<'a>(index: usize, n: usize, item: &'a Item, t: &'a ToolRow, v: f32, p: &'static Palette) -> El<'a, Msg> {
+/// Which agent a step belongs to: `Some((n, true))` for agent n's own row ("agent 2"),
+/// `Some((n, false))` for a step it took ("agent 2 · exec").
+fn agent_of(label: &str) -> Option<(usize, bool)> {
+    let rest = label.strip_prefix("agent ")?;
+    match rest.split_once(" · ") {
+        Some((n, _)) => Some((n.parse().ok()?, false)),
+        None => Some((rest.parse().ok()?, true)),
+    }
+}
+
+/// The order a run of steps is drawn in: each sub-agent's steps right under its own row,
+/// indented, however they interleaved while the agents worked in parallel. An agent's row
+/// takes the state of its result. Returns (item index, nested, state).
+fn nest_order(items: &[Item], start: usize, end: usize, running: bool) -> Vec<(usize, bool, Status)> {
+    let tool = |j: usize| match &items[j].kind {
+        Kind::Tool(t) => Some(t),
+        _ => None,
+    };
+    let mut placed = vec![false; end + 1];
+    let mut out = Vec::new();
+    for j in start..=end {
+        let Some(t) = tool(j) else { continue };
+        if placed[j] {
+            continue;
+        }
+        placed[j] = true;
+        match agent_of(&t.label) {
+            Some((n, true)) => {
+                let kids: Vec<usize> = (j + 1..=end)
+                    .filter(|&k| !placed[k] && tool(k).is_some_and(|c| agent_of(&c.label) == Some((n, false))))
+                    .collect();
+                let result = kids
+                    .iter()
+                    .rev()
+                    .find_map(|&k| tool(k).filter(|c| c.label.ends_with(" · result")).map(|c| c.status));
+                let status = result.unwrap_or(if running { Status::Running } else { Status::Fail });
+                out.push((j, false, status));
+                for k in kids {
+                    placed[k] = true;
+                    out.push((k, true, tool(k).map_or(Status::Ok, |c| c.status)));
+                }
+            }
+            Some((_, false)) => out.push((j, true, t.status)),
+            None => out.push((j, false, t.status)),
+        }
+    }
+    out
+}
+
+fn step_row<'a>(
+    index: usize,
+    n: usize,
+    item: &'a Item,
+    t: &'a ToolRow,
+    (status, nested): (Status, bool),
+    v: f32,
+    p: &'static Palette,
+) -> El<'a, Msg> {
     let c = fade(
-        match t.status {
+        match status {
             Status::Ok => p.spark,
             Status::Running => p.text,
             _ => p.signal,
         },
         v,
     );
+    let label = if nested { t.label.split_once(" · ").map_or(t.label.as_str(), |x| x.1) } else { t.label.as_str() };
     let detail = t.detail.as_str();
     let head = row![
         text(crate::theme::shown(format!("{n:02}")))
@@ -2681,8 +2855,8 @@ fn step_row<'a>(index: usize, n: usize, item: &'a Item, t: &'a ToolRow, v: f32, 
             .size(crate::theme::T_LABEL)
             .color(fade(p.dim, v))
             .width(28),
-        container(kit::icon(tool_icon(&t.label), 13.0, c)).width(22),
-        text(t.label.caps()).font(label_font()).size(crate::theme::T_LABEL).color(c).width(if kit::compact() {
+        container(kit::icon(tool_icon(label), 13.0, c)).width(22),
+        text(label.caps()).font(label_font()).size(crate::theme::T_LABEL).color(c).width(if kit::compact() {
             64
         } else {
             100
@@ -2695,7 +2869,7 @@ fn step_row<'a>(index: usize, n: usize, item: &'a Item, t: &'a ToolRow, v: f32, 
                 .wrapping(text::Wrapping::WordOrGlyph)
         )
         .width(Length::Fill),
-        text(crate::theme::shown(state_label(t.status)))
+        text(crate::theme::shown(state_label(status)))
             .font(label_font())
             .size(crate::theme::T_LABEL)
             .color(c)
@@ -2704,7 +2878,7 @@ fn step_row<'a>(index: usize, n: usize, item: &'a Item, t: &'a ToolRow, v: f32, 
     ]
     .align_y(Alignment::Center);
     let mut face_col = column![head].spacing(4);
-    if !t.expanded && matches!(t.status, Status::Ok | Status::Fail) && !t.output.trim().is_empty() {
+    if !t.expanded && matches!(status, Status::Ok | Status::Fail) && !t.output.trim().is_empty() {
         let lead = if kit::compact() { 50.0 } else { 150.0 };
         face_col = face_col.push(
             row![
@@ -2741,6 +2915,11 @@ fn step_row<'a>(index: usize, n: usize, item: &'a Item, t: &'a ToolRow, v: f32, 
     if t.expanded && item.stamp.1 > 0 {
         col = col
             .push(container(selectable(item, index, 1, label_font(), crate::theme::T_LABEL, p.muted, p)).padding(pad));
+    }
+    if nested {
+        // A sub-agent's step: indented under its agent, behind a green hairline.
+        let body = column![col, kit::rule(p.line)].width(Length::Fill);
+        return row![Space::new().width(26), kit::vrule(fade(p.spark, v)), body].height(Length::Shrink).into();
     }
     column![col, kit::rule(p.line)].into()
 }
@@ -3197,7 +3376,7 @@ mod tests {
             remember: false,
             remembered: String::new(),
         };
-        let req = LaunchReq { widget: true, prompt: Some("clock".into()) };
+        let req = LaunchReq { widget: true, prompt: Some("clock".into()), chat: None };
         let round: LaunchReq = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
         assert_eq!(round, req);
 

@@ -61,6 +61,9 @@ enum Command {
     /// Manage local models.
     #[command(subcommand)]
     Model(ModelCommand),
+    /// Trippers: your own agents, run by hand or on a schedule.
+    #[command(subcommand)]
+    Tripper(TripperCommand),
     /// Background alerts and schedules that post to the notification log.
     #[command(subcommand)]
     Automation(AutomationCommand),
@@ -145,6 +148,43 @@ enum ModelCommand {
 }
 
 #[derive(Subcommand)]
+enum TripperCommand {
+    /// List them, with their schedule and last run.
+    List,
+    /// Make one.
+    New {
+        /// What it's called.
+        name: String,
+        /// Its instructions (its system prompt).
+        #[arg(long)]
+        prompt: String,
+        /// One line about what it's for.
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Empty (by hand), "every 2m", "daily 09:00", "weekdays 09:00", "cron 0 9 * * 1-5" or "when battery<20".
+        #[arg(long, default_value = "")]
+        schedule: String,
+        /// Only these tools (comma separated); every tool when left out.
+        #[arg(long, value_delimiter = ',')]
+        tools: Vec<String>,
+    },
+    /// Run one now, in tripd; --wait prints its answer when it ends.
+    Run {
+        tripper: String,
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Its runs, newest first; --show N prints run N's steps and answer.
+    Runs {
+        tripper: String,
+        #[arg(long)]
+        show: Option<usize>,
+    },
+    /// Delete one and its runs.
+    Rm { tripper: String },
+}
+
+#[derive(Subcommand)]
 enum AutomationCommand {
     /// Check automations in the background (started with the desktop).
     Run,
@@ -223,6 +263,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Automation(AutomationCommand::Remove { name }) => trip::automations::remove(&name),
+        Command::Tripper(c) => tripper(c),
         Command::Store(StoreCommand::Search { words }) => storecmd::search(&words),
         Command::Store(StoreCommand::Info { words }) => storecmd::info(&words),
         Command::Store(StoreCommand::Install { words }) => storecmd::install(&words),
@@ -234,6 +275,97 @@ fn main() -> Result<()> {
             let info = if bare { Vec::new() } else { summary() };
             Ok(logo::show(&info, !still)?)
         }
+    }
+}
+
+/// `trip tripper …`.
+fn tripper(c: TripperCommand) -> Result<()> {
+    use trip::trippers;
+    let find = |key: &str| trippers::find(key).ok_or_else(|| anyhow::anyhow!("no tripper called \"{key}\""));
+    match c {
+        TripperCommand::List => {
+            let all = trippers::list();
+            if all.is_empty() {
+                println!("No trippers yet. Make one with: trip tripper new NAME --prompt \"...\"");
+            }
+            let running = trip::daemon::running();
+            for t in all {
+                let last = trippers::runs(&t).into_iter().next();
+                let last = last.map_or("never run".into(), |r| {
+                    let when = trip::session::when(r.started as u64, trip::session::now_secs());
+                    format!("{} {when}", r.status(running.contains(&r.session)))
+                });
+                println!("{:<28} {:<22} {last}\n  {}", t.id, trippers::describe_schedule(&t.schedule), t.name);
+            }
+            Ok(())
+        }
+        TripperCommand::New { name, prompt, description, schedule, tools } => {
+            let mut t = trippers::Tripper { name, prompt, description, schedule, tools, ..Default::default() };
+            println!("{}", trippers::save(&mut t)?);
+            Ok(())
+        }
+        TripperCommand::Run { tripper, wait } => {
+            let t = find(&tripper)?;
+            let sid = trip::daemon::run_tripper(&t.id)?;
+            println!("started {} (session {sid})", t.name);
+            if !wait {
+                return Ok(());
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let Some(r) = trippers::runs(&t).into_iter().find(|r| r.session == sid) else { continue };
+                if r.ok.is_some() {
+                    println!("{}", if r.ok == Some(true) { r.answer } else { format!("failed: {}", r.error) });
+                    break;
+                }
+            }
+            Ok(())
+        }
+        TripperCommand::Runs { tripper, show } => {
+            let t = find(&tripper)?;
+            let runs = trippers::runs(&t);
+            let running = trip::daemon::running();
+            match show {
+                Some(n) => {
+                    let r = runs.get(n.saturating_sub(1)).ok_or_else(|| anyhow::anyhow!("there's no run {n}"))?;
+                    for line in trippers::run_events(&r.file) {
+                        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                        match v["ev"].as_str() {
+                            Some("step") => println!(
+                                "- {} {}",
+                                v["label"].as_str().unwrap_or(""),
+                                v["detail"].as_str().unwrap_or("")
+                            ),
+                            Some("step_done") => println!("  {}", if v["ok"] == true { "ok" } else { "failed" }),
+                            Some("confirm") => {
+                                println!("  waiting for your ok: {}", v["detail"].as_str().unwrap_or(""))
+                            }
+                            Some("done") => println!(
+                                "\n{}{}",
+                                v["answer"].as_str().unwrap_or(""),
+                                v["error"].as_str().unwrap_or("")
+                            ),
+                            _ => {}
+                        }
+                    }
+                }
+                None => {
+                    for (i, r) in runs.iter().enumerate() {
+                        let when = trip::session::when(r.started as u64, trip::session::now_secs());
+                        let first = if r.ok == Some(false) { &r.error } else { &r.answer };
+                        let first = first.lines().next().unwrap_or("");
+                        println!(
+                            "{:>3}  {:<10} {when:<12} {:<20} {first}",
+                            i + 1,
+                            r.status(running.contains(&r.session)),
+                            r.trigger
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        TripperCommand::Rm { tripper } => trippers::remove(&find(&tripper)?.id),
     }
 }
 

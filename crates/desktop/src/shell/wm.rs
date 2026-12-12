@@ -229,7 +229,7 @@ pub fn drop_target<'a>(wins: &'a [Win], ws: i64, src: &str, p: (f32, f32)) -> Op
 
 // ---- names under keys -------------------------------------------------------------------------
 
-const NAMES: [(&str, &str); 19] = [
+const NAMES: [(&str, &str); 20] = [
     ("bitwarden", "BITWRD"),
     ("chromium", "CHROME"),
     ("google-chrome", "CHROME"),
@@ -246,6 +246,7 @@ const NAMES: [(&str, &str); 19] = [
     ("tripppin-desktop", "TRIP"),
     ("tripppin-ask", "ASK"),
     ("tripppin-files", "FILES"),
+    ("tripppin-trippers", "TRIPRS"),
     ("tripppin-apps", "STORE"),
     ("tripppin-settings", "SET"),
     ("tripppin-installer", "SETUP"),

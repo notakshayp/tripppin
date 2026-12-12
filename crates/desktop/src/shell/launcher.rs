@@ -26,8 +26,9 @@ const GRID_W: f32 = COLS as f32 * TILE_W + (COLS as f32 - 1.0) * GAP;
 const OURS_LABEL: &str = "TRIPPPIN";
 
 /// Our own apps, always first: name, command, window class, dock label, glyph.
-const OURS: [(&str, &str, &str, &str, &str); 5] = [
+const OURS: [(&str, &str, &str, &str, &str); 6] = [
     ("Ask", "tripppin-desktop ask", "tripppin-ask", "ASK", "AI"),
+    ("Trippers", "tripppin-desktop trippers", "tripppin-trippers", "TRIPRS", "[:]"),
     ("Files", "tripppin-desktop files", "tripppin-files", "FILES", "[=]"),
     ("Apps", "tripppin-desktop apps", "tripppin-apps", "STORE", "[+]"),
     ("Settings", "tripppin-desktop settings", "tripppin-settings", "SET", "(*)"),

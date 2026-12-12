@@ -20,6 +20,7 @@ mod shot;
 mod spring;
 #[allow(dead_code)]
 mod theme;
+mod trippers;
 mod widgets;
 
 use clap::{Parser, Subcommand};
@@ -44,6 +45,14 @@ enum What {
         /// Open a "NEW WIDGET" chat that builds a desktop widget from a description.
         #[arg(long)]
         widget: bool,
+        /// Open this saved chat (a session id), following it live if it is still working.
+        #[arg(long, value_name = "SESSION")]
+        chat: Option<String>,
+    },
+    /// Trippers: your own agents, run by hand or on a schedule.
+    Trippers {
+        /// Open this one's page (an id or a name).
+        id: Option<String>,
     },
     /// Files.
     Files {
@@ -109,7 +118,8 @@ fn main() -> anyhow::Result<()> {
         shot::set(path);
     }
     match cli.what {
-        What::Ask { prompt, widget } => ask::run(prompt, widget),
+        What::Ask { prompt, widget, chat } => ask::run(prompt, widget, chat),
+        What::Trippers { id } => trippers::run(id),
         What::Files { path } => files::run(path.as_deref()),
         What::Apps { query } => apps::run(query),
         What::Shell { assist: Some(a), .. } => {

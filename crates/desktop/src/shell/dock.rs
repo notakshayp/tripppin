@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// Eight app keys (F1 to F8) and the all-apps key after them.
-pub const MAX: usize = 8;
+/// Nine app keys (F1 to F9) and the all-apps key after them.
+pub const MAX: usize = 9;
 
 /// One pinned app, as written in `dock.json`.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -50,6 +50,7 @@ fn pin(name: &str, exec: &str, class: &str, label: &str, glyph: Option<&str>) ->
 pub fn defaults() -> Vec<Pin> {
     vec![
         pin("Ask", "tripppin-desktop ask", "tripppin-ask", "ASK", Some("AI")),
+        pin("Trippers", "tripppin-desktop trippers", "tripppin-trippers", "TRIPRS", Some("[:]")),
         pin("Files", "tripppin-desktop files", "tripppin-files", "FILES", Some("[=]")),
         pin("Terminal", "kitty", "kitty", "TERM", Some(">_")),
         pin("Chromium", "chromium", "chromium", "CHROME", None),
@@ -173,6 +174,7 @@ fn exec_name(text: &str) -> Option<String> {
 pub fn own_glyph(class: &str) -> Option<&'static str> {
     match class {
         "tripppin-ask" => Some("AI"),
+        "tripppin-trippers" => Some("[:]"),
         "tripppin-files" => Some("[=]"),
         "tripppin-apps" => Some("[+]"),
         "tripppin-settings" => Some("(*)"),
@@ -319,9 +321,9 @@ mod tests {
     #[test]
     fn pinning_toggles_by_name_or_class() {
         let pins = toggled(defaults(), pin("VLC", "vlc", "vlc", "VLC", None));
-        assert_eq!(pins.len(), 8);
+        assert_eq!(pins.len(), 9);
         let pins = toggled(pins, pin("vlc", "vlc", "", "", None));
-        assert_eq!(pins.len(), 7);
+        assert_eq!(pins.len(), 8);
         let pins = toggled(pins, pin("Other", "x", "firefox", "", None));
         assert!(pins.iter().all(|p| p.name != "Firefox"));
     }
@@ -339,7 +341,7 @@ mod tests {
         let only_kitty = Installed::of(["kitty", "foot"]);
         let keys = merge(&defaults(), &[], "", &only_kitty);
         let names: Vec<_> = keys.iter().map(|k| k.name.as_str()).collect();
-        assert_eq!(names, ["Ask", "Files", "Terminal", "Settings"]);
+        assert_eq!(names, ["Ask", "Trippers", "Files", "Terminal", "Settings"]);
         // A window of an app with no launcher still shows, unpinned.
         let keys = merge(&defaults(), &[client("Chromium")], "", &only_kitty);
         assert!(keys.iter().any(|k| k.name == "Chromium" && !k.pinned && k.running));
@@ -356,7 +358,7 @@ mod tests {
     #[test]
     fn pinned_keep_their_order_and_light_up_when_open() {
         let keys = merge(&defaults(), &[client("Chromium"), client("firefox")], "firefox", &everything());
-        assert_eq!(keys.len(), 7);
+        assert_eq!(keys.len(), 8);
         let chrome = keys.iter().find(|k| k.name == "Chromium").unwrap();
         assert!(chrome.running && !chrome.focused);
         let fox = keys.iter().find(|k| k.name == "Firefox").unwrap();
@@ -370,16 +372,16 @@ mod tests {
         let clients: Vec<Client> = (0..6).map(|i| client(&format!("app{i}"))).collect();
         let keys = merge(&defaults(), &clients, "app0", &everything());
         assert_eq!(keys.len(), MAX);
-        assert_eq!(keys[7].class, "app0");
-        assert!(keys[7].exec.is_empty() && keys[7].running && !keys[7].pinned);
+        assert_eq!(keys[8].class, "app0");
+        assert!(keys[8].exec.is_empty() && keys[8].running && !keys[8].pinned);
         assert!(keys[0].pinned);
     }
 
     #[test]
     fn a_window_of_a_pinned_app_is_not_added_twice() {
         let keys = merge(&defaults(), &[client("kitty"), client("kitty")], "", &everything());
-        assert_eq!(keys.len(), 7);
-        assert!(keys[2].running);
+        assert_eq!(keys.len(), 8);
+        assert!(keys[3].running);
     }
 
     #[test]
