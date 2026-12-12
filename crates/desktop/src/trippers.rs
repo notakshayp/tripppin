@@ -583,9 +583,8 @@ fn header<'a>(title: &str, count: String, back: bool, a: &App, p: &'static Palet
     if !back {
         r = r.push(kit::ikey(kit::Icon::Plus, "New", Key::Solid, Some(Msg::New), p));
     }
-    if !kit::stacked() {
-        r = r.push(kit::strip_room());
-    }
+    // The window strip slides down over the top right corner: keep it clear.
+    r = r.push(kit::strip_room());
     column![container(r).padding(Padding::from([14, 22])), kit::rule(p.line_strong)].into()
 }
 
