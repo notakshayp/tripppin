@@ -67,6 +67,16 @@ first.",
         "Prefer these typed tools over raw commands when one fits.",
     ),
     (
+        "agents",
+        "hand parts of a big task to sub-agents that work in parallel",
+        &["spawn_agent"],
+        "spawn_agent starts a sub-agent with its own memory on one self-contained part of the task. Put several \
+spawn_agent calls in one reply to run them in parallel (up to 4 at once; a local model takes them in turn). Each prompt \
+must say everything the agent needs, because it sees nothing else. Give tools (space separated names) to keep it \
+focused, and budget (tokens) for a bigger job. You get back each agent's short summary; check it, then combine them. \
+Use sub-agents for independent pieces (research several things, check several folders), not for one quick step.",
+    ),
+    (
         "tasks",
         "check or stop background jobs, mark a plan step blocked, schedule automations",
         &["job_output", "job_stop", "blocked", "automation"],

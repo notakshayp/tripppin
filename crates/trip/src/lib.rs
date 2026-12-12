@@ -35,6 +35,7 @@ pub mod sysx;
 pub mod term;
 pub mod timex;
 pub mod tools;
+pub mod trippers;
 pub mod tui;
 pub mod voice;
 pub mod web;

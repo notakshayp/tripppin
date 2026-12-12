@@ -77,6 +77,12 @@ pub enum Request {
     Ask { text: String },
     /// The ids of the sessions running now.
     Status,
+    /// Run a Tripper now. tripd answers `started` and the run carries on without the client.
+    Tripper {
+        id: String,
+        #[serde(default)]
+        env: Vec<(String, String)>,
+    },
     /// On a run or attach connection: the answer to the pending `confirm`. `note` goes with
     /// `instead` (newer clients only; it defaults to empty).
     Decide {
@@ -190,10 +196,18 @@ struct Run {
     /// What a client that attaches now needs to draw the task: the plan, the memory, what it's
     /// waiting on, and a question that is still open.
     catch_up: Mutex<Vec<Event>>,
+    /// A Tripper's run (its id, name and session) and its run file, where every event is kept.
+    tripper: Option<(String, String, String)>,
+    log: Mutex<Option<std::fs::File>>,
 }
 
 impl Run {
     fn broadcast(&self, ev: &Event) {
+        if let Some(f) = self.log.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+            && let Ok(line) = serde_json::to_string(ev)
+        {
+            let _ = writeln!(f, "{line}");
+        }
         {
             let mut c = self.catch_up.lock().unwrap_or_else(|e| e.into_inner());
             let same = |e: &Event| std::mem::discriminant(e) == std::mem::discriminant(ev);
@@ -276,6 +290,22 @@ impl Ui for Broadcast {
             lines: req.lines.clone(),
             pattern: req.pattern.clone(),
         });
+        // A Tripper runs unattended: only what an "always allow" rule covers goes ahead
+        // without asking, so anything else waits here for the person, who is told.
+        if let Some((_, name, sid)) = &self.run.tripper {
+            let note = crate::automations::Automation {
+                action: Some("REVIEW".into()),
+                cmd: Some(format!("tripppin-desktop ask --chat {sid}")),
+                tone: Some("signal".into()),
+                ..Default::default()
+            };
+            let what = format!("{label} {}", detail.lines().next().unwrap_or(""));
+            crate::automations::post(
+                &format!("TRIPPER · {}", name.to_uppercase()),
+                &format!("Needs your ok: {}", what.trim()),
+                &note,
+            );
+        }
         loop {
             match self.answers.recv_timeout(Duration::from_millis(200)) {
                 Ok(d) => return d,
@@ -330,6 +360,7 @@ pub fn serve() -> Result<()> {
     }
     crate::diag::log("tripd", "INFO", "listening", &path.to_string_lossy());
     retire_when_upgraded(path);
+    std::thread::spawn(schedule_trippers);
     for stream in listener.incoming().flatten() {
         std::thread::spawn(move || {
             if let Err(e) = client(stream) {
@@ -347,6 +378,21 @@ fn client(stream: UnixStream) -> Result<()> {
     let req: Request = serde_json::from_str(&line)?;
     let mut out = stream.try_clone()?;
     match req {
+        Request::Tripper { id, env } => {
+            if !env.is_empty()
+                && let Ok(mut e) = ENV.write()
+            {
+                *e = env;
+            }
+            match start_tripper(&id, "by hand") {
+                Ok(sid) => send_line(&mut out, &Event::Started { session: sid }),
+                Err(e) => send_line(
+                    &mut out,
+                    &Event::Done { ok: false, answer: String::new(), error: format!("{e:#}"), stats: None },
+                ),
+            };
+            Ok(())
+        }
         Request::Status => {
             let running = runs().lock().map(|r| r.keys().cloned().collect()).unwrap_or_default();
             send_line(&mut out, &Event::Status { running });
@@ -419,12 +465,20 @@ fn start(id: Option<&str>, source: &str, text: &str, mut client: UnixStream) -> 
     let run = Arc::new(Run { decide: Mutex::new(Some(tx)), subs: Mutex::new(vec![client]), ..Default::default() });
     map.insert(s.id.clone(), run.clone());
     drop(map);
-    let r = run.clone();
     crate::diag::log("tripd", "RUN", &s.id, &format!("source={source}"));
+    work(run.clone(), s, rx, Vec::new());
+    Ok(run)
+}
+
+/// The agent's thread for a run: works, tells whoever follows it how it went, and for a
+/// Tripper posts a notification.
+fn work(r: Arc<Run>, mut s: Session, rx: Receiver<Decision>, only: Vec<String>) {
     std::thread::spawn(move || {
         let mut ui = Broadcast { run: r.clone(), answers: rx, full: String::new() };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| agent::run(&mut s, &r.cancel, &mut ui)))
-            .unwrap_or_else(|_| Err(anyhow!("something went wrong inside; see the log (trip debug on)")));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            agent::run_with(&mut s, &r.cancel, &mut ui, &only)
+        }))
+        .unwrap_or_else(|_| Err(anyhow!("something went wrong inside; see the log (trip debug on)")));
         let done = match result {
             Ok(d) => Event::Done { ok: true, answer: d.answer, error: String::new(), stats: d.stats },
             Err(e) => Event::Done { ok: false, answer: String::new(), error: format!("{e:#}"), stats: None },
@@ -434,8 +488,92 @@ fn start(id: Option<&str>, source: &str, text: &str, mut client: UnixStream) -> 
         }
         crate::diag::log("tripd", "DONE", &s.id, "");
         r.broadcast(&done);
+        if let (Some((id, name, _)), Event::Done { ok, answer, error, .. }) = (&r.tripper, &done) {
+            let first = |t: &str| t.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+            let body = if *ok { first(answer) } else { format!("Didn't finish: {}", first(error)) };
+            let note = crate::automations::Automation {
+                action: Some("OPEN".into()),
+                cmd: Some(format!("tripppin-desktop trippers {id}")),
+                tone: Some(if *ok { "spark" } else { "signal" }.into()),
+                ..Default::default()
+            };
+            let body: String = body.chars().take(240).collect();
+            crate::automations::post(&format!("TRIPPER · {}", name.to_uppercase()), &body, &note);
+            if let Some(t) = crate::trippers::load(id) {
+                crate::trippers::prune(&t);
+            }
+        }
     });
-    Ok(run)
+}
+
+/// Starts a Tripper's run in tripd: a new session whose system prompt starts with the
+/// Tripper's own, its events kept in the run file. Returns the session id.
+fn start_tripper(id: &str, trigger: &str) -> Result<String> {
+    let Some(t) = crate::trippers::load(id) else { bail!("no tripper called \"{id}\"") };
+    let mut map = runs().lock().map_err(|_| anyhow!("poisoned"))?;
+    if map.values().any(|r| r.tripper.as_ref().is_some_and(|x| x.0 == t.id)) {
+        bail!("{} is already running", t.name);
+    }
+    let mut s = Session::new("tripper");
+    if let Some(sys) = s.history.first_mut() {
+        let base = sys.0["content"].as_str().unwrap_or("").to_string();
+        sys.0["content"] = serde_json::Value::String(format!("{}\n\n---\n\n{base}", t.preamble()));
+    }
+    s.ask(&t.request(trigger));
+    s.save();
+    let started = crate::timex::unix_now();
+    let file = crate::trippers::run_file(&t, &s.id, started);
+    if let Some(d) = file.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut log = std::fs::File::create(&file)?;
+    writeln!(log, "{}", crate::trippers::header(&s.id, trigger, started))?;
+    let (tx, rx) = channel();
+    let run = Arc::new(Run {
+        decide: Mutex::new(Some(tx)),
+        tripper: Some((t.id.clone(), t.name.clone(), s.id.clone())),
+        log: Mutex::new(Some(log)),
+        ..Default::default()
+    });
+    map.insert(s.id.clone(), run.clone());
+    drop(map);
+    crate::diag::log("tripd", "TRIPPER", &t.id, &format!("session={} trigger={trigger}", s.id));
+    let sid = s.id.clone();
+    work(run, s, rx, t.tools.clone());
+    Ok(sid)
+}
+
+/// tripd's scheduler: every 20 seconds, starts the Trippers whose schedule is due. An
+/// interval counts from the newest run, so restarting tripd doesn't run them all at once.
+fn schedule_trippers() {
+    let mut due = crate::automations::Due::default();
+    let mut clock = crate::timex::Clock::new();
+    loop {
+        let now = crate::timex::unix_now();
+        let local = clock.now();
+        for t in crate::trippers::list() {
+            use crate::trippers::Schedule;
+            let (every, cron, when) = match t.schedule() {
+                Schedule::Manual => continue,
+                Schedule::Every(d) => (Some(d), None, None),
+                Schedule::Cron(c) => (None, Some(c), None),
+                Schedule::When(w) => (Some(Duration::from_secs(60)), None, Some(w)),
+            };
+            if let Some(last) = crate::trippers::runs(&t).first() {
+                due.seen(&t.id, last.started);
+            }
+            if due.check(&t.id, (every, cron.as_deref(), when.as_deref()), now, &local) {
+                let trigger = match t.schedule() {
+                    Schedule::When(w) => format!("because {w}"),
+                    _ => format!("on schedule: {}", t.schedule.trim()),
+                };
+                if let Err(e) = start_tripper(&t.id, &trigger) {
+                    crate::diag::log("tripd", "TRIPPER", &t.id, &format!("not started: {e:#}"));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(20));
+    }
 }
 
 /// Passes on a client's answers and stop until the run ends or the client goes. A client that
@@ -532,6 +670,52 @@ pub fn running() -> Vec<String> {
     match serde_json::from_str(&line) {
         Ok(Event::Status { running }) => running,
         _ => Vec::new(),
+    }
+}
+
+/// Runs a Tripper now in tripd (started if need be); returns its session id. The run goes on
+/// without this caller.
+pub fn run_tripper(id: &str) -> Result<String> {
+    let Some(mut s) = connect() else { bail!("couldn't reach tripd") };
+    if !send_line(&mut s, &Request::Tripper { id: id.into(), env: own_env() }) {
+        bail!("couldn't reach tripd");
+    }
+    let mut line = String::new();
+    let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+    BufReader::new(s).read_line(&mut line)?;
+    match serde_json::from_str(&line) {
+        Ok(Event::Started { session }) => Ok(session),
+        Ok(Event::Done { error, .. }) => bail!("{error}"),
+        _ => bail!("tripd didn't answer"),
+    }
+}
+
+/// Plays one event on `ui` (a run's file read back, say). `Started`, `Done` and `Status` carry
+/// nothing to draw; a `Confirm` is shown as a step waiting for the person.
+pub fn replay(ev: Event, ui: &mut dyn Ui) {
+    match ev {
+        Event::Text { text } => ui.text(&text),
+        Event::Step { label, detail, full } => {
+            if !full.is_empty() {
+                ui.full_detail(&full);
+            }
+            ui.step(&label, &detail);
+        }
+        Event::Output { line } => ui.output(&line),
+        Event::Note { text } => ui.note(&text),
+        Event::StepDone { ok } => ui.step_done(ok),
+        Event::Thinking => ui.thinking(),
+        Event::Waiting { what } => ui.waiting(&what),
+        Event::Usage { usage } => ui.usage(&usage),
+        Event::Plan { steps } => ui.plan(&steps),
+        Event::Result { text } => ui.result(&text),
+        Event::Reasoning { text } => ui.reasoning(&text),
+        Event::Retrying { secs, status } => ui.retrying(secs, status),
+        Event::Confirm { label, detail, kind, title, lines, pattern } => {
+            let kind = crate::tools::KINDS.iter().find(|k| k.0 == kind).map_or("settings", |k| k.0);
+            ui.confirm(&label, &detail, &Confirm { kind, title, lines, pattern });
+        }
+        Event::Started { .. } | Event::Done { .. } | Event::Status { .. } => {}
     }
 }
 
