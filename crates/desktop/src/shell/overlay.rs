@@ -145,7 +145,7 @@ fn ov_update(a: &mut OvApp, m: OvMsg) -> Task<OvMsg> {
                 return iced::exit();
             }
         }
-        OvMsg::Sock => return iced::exit(),
+        OvMsg::Sock => a.0.toggle(),
         OvMsg::Hypr => return Task::perform(async { overview::fetch() }, |d| OvMsg::Ev(overview::Ev::Data(d))),
         OvMsg::Shot(s) => return crate::shot::save(s),
         #[cfg(target_os = "linux")]
@@ -241,7 +241,7 @@ fn sample_overview() -> Option<overview::Data> {
         current: 1,
         monitor: (1440.0, 856.0),
         focused: "0x1".into(),
-        icons: Default::default(),
+        ..Default::default()
     })
 }
 

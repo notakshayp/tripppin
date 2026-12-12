@@ -15,9 +15,7 @@ use crate::theme::Caps;
 use crate::theme::{Mode, Palette, label_bold, label_font, ui_bold};
 use iced::futures::{SinkExt, StreamExt};
 use iced::widget::{Space, button, column, container, image, mouse_area, pin, responsive, row, stack, svg, text};
-use iced::{
-    Alignment, Background, Border, Color, Element, Length, Padding, Point, Size, Subscription, event, keyboard, mouse,
-};
+use iced::{Alignment, Background, Border, Color, Length, Padding, Point, Size, Subscription, event, keyboard, mouse};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -26,7 +24,6 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const DEFAULT_NAMES: [&str; 9] = ["WORK", "RESEARCH", "MUSIC", "MAIL", "CHAT", "NOTES", "PLAY", "READ", "SPARE"];
-const CARD_H: f32 = 200.0;
 /// Two clicks on a label within this long rename the desktop.
 const DOUBLE: Duration = Duration::from_millis(450);
 /// Cursor distance before a press on a window tile becomes a drag-to-desktop.
@@ -58,6 +55,8 @@ pub struct Data {
     pub current: i64,
     /// The focused monitor's size in logical pixels.
     pub monitor: (f32, f32),
+    /// Where that monitor starts in global coordinates.
+    pub origin: (f32, f32),
     /// The address of the window with focus.
     pub focused: String,
     pub icons: HashMap<String, Option<PathBuf>>,
@@ -144,13 +143,22 @@ pub fn parse_monitor(s: &str) -> (f32, f32) {
     })
 }
 
+/// Where the focused monitor starts, in global logical pixels.
+pub fn parse_origin(s: &str) -> (f32, f32) {
+    let v: Value = serde_json::from_str(s).unwrap_or(Value::Null);
+    let all = v.as_array().cloned().unwrap_or_default();
+    let m = all.iter().find(|m| m["focused"].as_bool().unwrap_or(false)).or_else(|| all.first());
+    m.map_or((0.0, 0.0), |m| (m["x"].as_f64().unwrap_or(0.0) as f32, m["y"].as_f64().unwrap_or(0.0) as f32))
+}
+
 /// Asks Hyprland; `None` when it isn't running.
 pub fn fetch() -> Option<Data> {
     let mut wins = parse_wins(&hypr::request("j/clients").ok()?);
     capture(&mut wins);
     let workspaces = hypr::parse_workspaces(&hypr::request("j/workspaces").ok()?);
     let current = hypr::parse_active_workspace(&hypr::request("j/activeworkspace").ok()?);
-    let monitor = parse_monitor(&hypr::request("j/monitors").ok()?);
+    let mons = hypr::request("j/monitors").ok()?;
+    let (monitor, origin) = (parse_monitor(&mons), parse_origin(&mons));
     let focused = serde_json::from_str::<Value>(&hypr::request("j/activewindow").ok()?)
         .ok()
         .and_then(|v| v["address"].as_str().map(String::from))
@@ -162,19 +170,24 @@ pub fn fetch() -> Option<Data> {
             super::dock::find_icon(&name)
         });
     }
-    Some(Data { wins, workspaces, current, monitor, focused, icons })
+    Some(Data { wins, workspaces, current, monitor, origin, focused, icons })
 }
 
 /// Where each of `n` windows goes inside a `w` by `h` area: their real places on the monitor
 /// when known, otherwise equal columns.
-pub fn place(wins: &[&Win], monitor: (f32, f32), w: f32, h: f32) -> Vec<(f32, f32, f32, f32)> {
+pub fn place(wins: &[&Win], monitor: (f32, f32), origin: (f32, f32), w: f32, h: f32) -> Vec<(f32, f32, f32, f32)> {
     let n = wins.len().max(1) as f32;
     let known = monitor.0 > 0.0 && monitor.1 > 0.0 && wins.iter().all(|c| c.w > 0.0 && c.h > 0.0);
     wins.iter()
         .enumerate()
         .map(|(i, c)| {
             if known {
-                (c.x / monitor.0 * w, c.y / monitor.1 * h, c.w / monitor.0 * w, c.h / monitor.1 * h)
+                (
+                    (c.x - origin.0) / monitor.0 * w,
+                    (c.y - origin.1) / monitor.1 * h,
+                    c.w / monitor.0 * w,
+                    c.h / monitor.1 * h,
+                )
             } else {
                 (i as f32 * w / n, 0.0, w / n, h)
             }
@@ -317,8 +330,12 @@ pub struct Overview {
     pub mode: Mode,
     data: Data,
     names: Vec<String>,
-    /// 0 to 1 as the cards come in.
+    /// 0 to 1 as windows fly from their real places into the overview; back to 0 on the way out.
     enter: Spring,
+    /// Leaving, for this desktop: its windows fly home and then the overview closes.
+    closing: Option<i64>,
+    /// The first data has come (until then nothing is drawn, so nothing can jump).
+    ready: bool,
     /// The desktop being renamed, and what is typed so far.
     rename: Option<(i64, String)>,
     last_label_click: Option<(i64, Instant)>,
@@ -342,6 +359,8 @@ pub enum Ev {
     HoverWs(Option<i64>),
     HoverWin(Option<(String, Zone)>),
     Drop,
+    /// A click on the empty backdrop.
+    Dismiss,
     /// A card's label was clicked (twice renames).
     Label(i64),
     Key(keyboard::Event),
@@ -356,13 +375,13 @@ pub enum Act {
 
 impl Overview {
     pub fn new(mode: Mode) -> Self {
-        let mut enter = Spring::new(0.0);
-        enter.to(1.0);
         Overview {
             mode,
             data: Data::default(),
             names: load_names(),
-            enter,
+            enter: Spring::with(0.0, 0.42, 0.86),
+            closing: None,
+            ready: false,
             rename: None,
             last_label_click: None,
             cursor: Point::ORIGIN,
@@ -374,17 +393,57 @@ impl Overview {
         self.enter.moving()
     }
 
+    /// Starts leaving for desktop `ws` (the windows fly home first).
+    fn leave(&mut self, ws: i64) {
+        self.closing = Some(ws);
+        self.drag = None;
+        self.rename = None;
+        self.enter.to(0.0);
+    }
+
+    /// Super+Tab again: leaves, or comes back if it was already leaving (mid-flight is fine).
+    pub fn toggle(&mut self) {
+        if self.closing.take().is_some() {
+            self.enter.to(1.0);
+        } else {
+            self.leave(self.data.current);
+        }
+    }
+
     pub fn update(&mut self, ev: Ev) -> Act {
         match ev {
-            Ev::Frame(now) => self.enter.tick(now),
-            Ev::Data(Some(d)) => self.data = d,
-            Ev::Data(None) => {}
+            Ev::Frame(now) => {
+                self.enter.tick(now);
+                if self.closing.is_some() && self.enter.value <= 0.004 {
+                    return Act::Close;
+                }
+            }
+            Ev::Data(d) => {
+                if let Some(d) = d {
+                    // While leaving, keep the picture still: the windows are on their way home.
+                    if self.closing.is_none() || !self.ready {
+                        self.data = d;
+                    }
+                } else if !self.ready {
+                    // No Hyprland: there is nothing to fly, so just close.
+                    return Act::Close;
+                }
+                if !self.ready {
+                    self.ready = true;
+                    self.enter.to(1.0);
+                }
+            }
             Ev::Go(n) => {
-                if self.drag.as_ref().is_some_and(|d| d.active) {
+                if self.drag.as_ref().is_some_and(|d| d.active) || self.closing.is_some() {
                     return Act::None;
                 }
                 std::thread::spawn(move || hypr::dispatch(&format!("workspace {n}")));
-                return Act::Close;
+                self.leave(n);
+            }
+            Ev::Dismiss => {
+                if self.closing.is_none() && !self.drag.as_ref().is_some_and(|d| d.active) {
+                    self.leave(self.data.current);
+                }
             }
             Ev::PressWin { addr, label, from_ws } => {
                 self.drag = Some(Drag {
@@ -422,7 +481,8 @@ impl Overview {
                 if !d.active {
                     let addr = d.addr;
                     std::thread::spawn(move || hypr::dispatch(&format!("focuswindow address:{addr}")));
-                    return Act::Close;
+                    self.leave(d.from_ws);
+                    return Act::None;
                 }
                 if let Some(target) = self.edge_ws(&d) {
                     self.move_to(&d.addr, target);
@@ -451,7 +511,7 @@ impl Overview {
             Ev::Key(keyboard::Event::KeyPressed { key, text, .. }) => {
                 use keyboard::key::Named;
                 match (&mut self.rename, key.as_ref()) {
-                    (None, keyboard::Key::Named(Named::Escape)) => return Act::Close,
+                    (None, keyboard::Key::Named(Named::Escape)) => self.leave(self.data.current),
                     (Some(_), keyboard::Key::Named(Named::Escape)) => self.rename = None,
                     (Some((id, buf)), keyboard::Key::Named(Named::Enter)) => {
                         let (id, name) = (*id, buf.trim().caps());
@@ -520,36 +580,124 @@ fn icon<'a, M: 'a>(path: Option<&PathBuf>, size: f32, a: f32) -> El<'a, M> {
     }
 }
 
-/// A window's picture, scaled to fit its tile with its own proportions (letterboxed).
+/// A window's picture, filling its tile (which already has the window's proportions).
 fn live<'a, M: 'a>(path: &PathBuf, a: f32) -> El<'a, M> {
     image(image::Handle::from_path(path))
         .width(Length::Fill)
         .height(Length::Fill)
-        .content_fit(iced::ContentFit::Contain)
+        .content_fit(iced::ContentFit::Fill)
         .opacity(a)
         .into()
 }
 
-pub fn view(o: &Overview) -> El<'_, Ev> {
-    let p = o.mode.palette();
-    let d = &o.data;
+/// A rectangle in surface pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct R {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
 
-    // The cards: every desktop that exists, the current one if it is empty, then a new one.
+impl R {
+    fn lerp(a: R, b: R, t: f32) -> R {
+        let l = |a: f32, b: f32| a + (b - a) * t;
+        R { x: l(a.x, b.x), y: l(a.y, b.y), w: l(a.w, b.w).max(1.0), h: l(a.h, b.h).max(1.0) }
+    }
+}
+
+/// Where the overview puts things on a `screen`: a card per desktop along the top, each the
+/// monitor's shape, centred as a row; and the current desktop large below, the same shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layout {
+    pub cards: Vec<R>,
+    pub big: R,
+}
+
+/// The 8-pt grid: outer margin, the gap between cards, the label above a card.
+const SIDE: f32 = 40.0;
+const TOP: f32 = 32.0;
+const HEAD: f32 = 48.0;
+const GAP: f32 = 24.0;
+const LABEL: f32 = 24.0;
+
+pub fn layout(screen: Size, n: usize, mon: (f32, f32)) -> Layout {
+    let aspect = if mon.0 > 0.0 && mon.1 > 0.0 { mon.0 / mon.1 } else { 1.6 };
+    let n = n.max(1);
+    let avail = (screen.width - 2.0 * SIDE).max(64.0);
+    let mut ch = (screen.height * 0.16).clamp(80.0, 184.0);
+    let mut cw = ch * aspect;
+    let gaps = (n - 1) as f32 * GAP;
+    if n as f32 * cw + gaps > avail {
+        cw = ((avail - gaps) / n as f32).max(24.0);
+        ch = cw / aspect;
+    }
+    let row = n as f32 * cw + gaps;
+    let x0 = ((screen.width - row) / 2.0).max(0.0);
+    let cy = TOP + HEAD + 16.0 + LABEL;
+    let cards = (0..n).map(|i| R { x: x0 + i as f32 * (cw + GAP), y: cy, w: cw, h: ch }).collect();
+    let by = cy + ch + 32.0;
+    let (aw, ah) = (avail, (screen.height - by - SIDE).max(32.0));
+    let bw = aw.min(ah * aspect);
+    let bh = bw / aspect;
+    Layout { cards, big: R { x: (screen.width - bw) / 2.0, y: by + (ah - bh) / 2.0, w: bw, h: bh } }
+}
+
+/// Windows at their real places on the monitor, scaled into `r`.
+fn spots(wins: &[&Win], d: &Data, r: R) -> Vec<R> {
+    place(wins, d.monitor, d.origin, r.w, r.h)
+        .into_iter()
+        .map(|(x, y, w, h)| R { x: r.x + x, y: r.y + y, w: w.max(2.0), h: h.max(2.0) })
+        .collect()
+}
+
+/// Where a window really is, on the overview's surface.
+fn real(c: &Win, d: &Data) -> R {
+    R { x: c.x - d.origin.0, y: c.y - d.origin.1, w: c.w.max(1.0), h: c.h.max(1.0) }
+}
+
+/// The desktops shown as cards: every one that exists and the current one, then a new one.
+fn card_ids(d: &Data) -> Vec<i64> {
     let mut ids = d.workspaces.clone();
     if !ids.contains(&d.current) {
         ids.push(d.current);
     }
     ids.sort_unstable();
     ids.dedup();
-    let new_id = ids.last().copied().unwrap_or(0) + 1;
-    let n = ids.len() + 1;
-    let cards = ids.iter().map(|&id| (id, false)).chain(std::iter::once((new_id, true)));
-    let mut strip = row![].spacing(24);
-    for (i, (id, new)) in cards.enumerate() {
-        // Each card starts a little after the one before it.
-        let t = (o.enter.value * (1.0 + 0.12 * n as f32) - 0.12 * i as f32).clamp(0.0, 1.0);
-        strip = strip.push(card(o, p, id, new, t));
-    }
+    ids.push(ids.last().copied().unwrap_or(0) + 1);
+    ids
+}
+
+fn at<'a>(e: impl Into<El<'a, Ev>>, r: R) -> El<'a, Ev> {
+    pin(e).x(r.x).y(r.y).width(Length::Fill).height(Length::Fill).into()
+}
+
+/// A desktop's windows, the focused one last so it draws on top.
+fn wins_on(d: &Data, ws: i64) -> Vec<&Win> {
+    let mut v: Vec<&Win> = d.wins.iter().filter(|w| w.workspace == ws).collect();
+    v.sort_by_key(|w| w.address == d.focused);
+    v
+}
+
+pub fn view(o: &Overview) -> El<'_, Ev> {
+    responsive(move |size| scene(o, size)).into()
+}
+
+fn scene(o: &Overview, size: Size) -> El<'_, Ev> {
+    let p = o.mode.palette();
+    let d = &o.data;
+    let e = o.enter.value;
+    // The backdrop comes in quickly and leaves late, so real windows never show through it.
+    let a = (e * 1.6).clamp(0.0, 1.0);
+    let ids = card_ids(d);
+    let lay = layout(size, ids.len(), d.monitor);
+    let fly = o.closing.unwrap_or(d.current);
+
+    let back = mouse_area(
+        container(Space::new()).width(Length::Fill).height(Length::Fill).style(move |_| fill(fade(p.inset, a))),
+    )
+    .on_press(Ev::Dismiss);
+    let mut layers = stack![back];
 
     let active_drag = o.drag.as_ref().filter(|d| d.active);
     let hint = match active_drag {
@@ -557,267 +705,261 @@ pub fn view(o: &Overview) -> El<'_, Ev> {
             Some(ws) => format!("DROP TO MOVE {} → DESKTOP {ws:02}", d.label),
             None => format!("DRAGGING {} · DROP ON A DESKTOP CARD", d.label),
         },
-        None => "SUPER TAB · DRAG TILE TO A DESKTOP · DOUBLE-CLICK NAME TO RENAME · ESC".into(),
+        None => "SUPER TAB · DRAG A WINDOW TO A DESKTOP · DOUBLE-CLICK A NAME TO RENAME · ESC".into(),
     };
     let hint_c = if active_drag.is_some() { p.signal } else { p.dim };
-    let head = row![
-        text("Desktops").font(ui_bold()).size(34).color(fade(p.text, o.enter.value)),
-        Space::new().width(Length::Fill),
-        text(crate::theme::shown(hint)).font(label_font()).size(11).color(fade(hint_c, o.enter.value)),
-    ]
-    .align_y(Alignment::End);
-
-    let big = responsive(move |size| big_view(o, p, size));
-    let page = container(
-        column![
-            head,
-            kit::rule(fade(p.line, o.enter.value)),
-            Space::new().height(8),
-            strip,
-            Space::new().height(8),
-            container(big)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(move |_| container::Style { border: outline(p.line), ..Default::default() })
+    let head = column![
+        row![
+            text("Desktops").font(ui_bold()).size(32).color(fade(p.text, a)),
+            Space::new().width(Length::Fill),
+            text(crate::theme::shown(hint)).font(label_font()).size(11).color(fade(hint_c, a)),
         ]
-        .spacing(14),
-    )
-    .padding(Padding { top: 36.0, right: 40.0, bottom: 40.0, left: 40.0 })
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| fill(p.inset));
+        .align_y(Alignment::End),
+        kit::rule(fade(p.line, a)),
+    ]
+    .spacing(8)
+    .width((size.width - 2.0 * SIDE).max(1.0));
+    // The heading drops in from just above.
+    layers = layers.push(at(head, R { x: SIDE, y: TOP - 16.0 * (1.0 - e), w: 0.0, h: 0.0 }));
 
-    let mut layers = stack![page];
+    // The current desktop, large: a frame the monitor's shape.
+    let frame = container(Space::new()).width(lay.big.w).height(lay.big.h).style(move |_| container::Style {
+        border: outline(fade(p.line, a)),
+        background: Some(Background::Color(fade(p.ground, a))),
+        ..Default::default()
+    });
+    layers = layers.push(at(frame, lay.big));
+    if !d.wins.iter().any(|w| w.workspace == d.current) {
+        let empty = container(
+            text(crate::theme::shown("EMPTY DESKTOP — OPEN SOMETHING, OR PICK ANOTHER"))
+                .font(label_font())
+                .size(11)
+                .color(fade(p.dim, a)),
+        )
+        .center_x(lay.big.w)
+        .center_y(lay.big.h);
+        layers = layers.push(at(empty, lay.big));
+    }
+
+    let n = ids.len();
+    for (i, (&id, &r)) in ids.iter().zip(&lay.cards).enumerate() {
+        // Each card starts a little after the one before it, and rises into place.
+        let t = (e * (1.0 + 0.08 * n as f32) - 0.08 * i as f32).clamp(0.0, 1.0);
+        let new = i + 1 == n;
+        let r = R { y: r.y + 16.0 * (1.0 - t), ..r };
+        layers = layers.push(at(card_label(o, p, id, new, t, r.w), R { y: r.y - LABEL, ..r }));
+        layers = layers.push(at(card(o, p, id, new, t, r), r));
+        // The desktops' windows sit in their cards (the one flying home is drawn below).
+        if id != fly || id == d.current {
+            let wins = wins_on(d, id);
+            for (c, s) in wins.iter().zip(spots(&wins, d, r)) {
+                layers = layers.push(at(mini(o, p, c, s, t), s));
+            }
+        }
+    }
+
+    // The windows of the desktop in view, large and draggable.
+    let here = wins_on(d, d.current);
+    for (i, (c, s)) in here.iter().zip(spots(&here, d, lay.big)).enumerate() {
+        if c.workspace == fly {
+            // Flies between its real place and here.
+            let r = R::lerp(real(c, d), s, e);
+            layers = layers.push(at(tile(o, p, c, i, r, e), r));
+        } else {
+            layers = layers.push(at(tile(o, p, c, i, s, a), s));
+        }
+    }
+    if fly != d.current {
+        // Going to another desktop: its windows leave their card for their real places.
+        let idx = ids.iter().position(|&w| w == fly).unwrap_or(0);
+        let card_r = lay.cards.get(idx).copied().unwrap_or(lay.big);
+        let there = wins_on(d, fly);
+        for (c, s) in there.iter().zip(spots(&there, d, card_r)) {
+            let r = R::lerp(real(c, d), s, e);
+            layers = layers.push(at(mini(o, p, c, r, 1.0), r));
+        }
+    }
+
     if let Some(d) = active_drag {
-        if let Some(t) = o.edge_ws(d) {
+        if o.edge_ws(d).is_some() {
             let left = d.cursor.x <= 3.0;
-            let bar = container(Space::new()).width(6.0).height(Length::Fill).style(move |_| container::Style {
-                background: Some(Background::Color(p.signal)),
-                ..Default::default()
-            });
-            let bar = container(bar).width(Length::Fill).align_x(if left { Alignment::Start } else { Alignment::End });
-            layers = layers.push(bar);
-            let _ = t;
+            let bar = container(Space::new()).width(6.0).height(Length::Fill).style(move |_| fill(p.signal));
+            layers = layers.push(container(bar).width(Length::Fill).align_x(if left {
+                Alignment::Start
+            } else {
+                Alignment::End
+            }));
         }
         let pill_txt = match d.hover_ws.filter(|&w| w != d.from_ws) {
             Some(ws) => format!("MOVE {} → {ws:02}", d.label),
             None => format!("MOVE {}", d.label),
         };
         let badge = container(text(crate::theme::shown(pill_txt)).font(label_bold()).size(11).color(p.on_signal))
-            .padding(Padding::from([6.0, 10.0]))
+            .padding(Padding::from([8.0, 12.0]))
             .style(move |_| container::Style {
                 background: Some(Background::Color(p.signal)),
                 border: outline(p.text),
                 ..Default::default()
             });
-        layers = layers.push(
-            pin(badge)
-                .x((d.cursor.x + 14.0).max(0.0))
-                .y((d.cursor.y + 14.0).max(0.0))
-                .width(Length::Fill)
-                .height(Length::Fill),
-        );
+        let r = R { x: (d.cursor.x + 16.0).max(0.0), y: (d.cursor.y + 16.0).max(0.0), w: 0.0, h: 0.0 };
+        layers = layers.push(at(badge, r));
     }
-    layers.into()
+    layers.width(Length::Fill).height(Length::Fill).into()
 }
 
-fn card<'a>(o: &'a Overview, p: &'static Palette, id: i64, new: bool, t: f32) -> El<'a, Ev> {
+fn card_label<'a>(o: &'a Overview, p: &'static Palette, id: i64, new: bool, t: f32, w: f32) -> El<'a, Ev> {
     let d = &o.data;
     let here = id == d.current;
-    let wins: Vec<&Win> = d.wins.iter().filter(|w| w.workspace == id).collect();
-    let tone = if here { p.signal } else { p.text };
+    let count = d.wins.iter().filter(|w| w.workspace == id).count();
     let name = match &o.rename {
         Some((r, buf)) if *r == id => format!("{buf}_"),
         _ if new => "NEW".into(),
         _ => name_of(&o.names, id),
     };
-    let label_c = if matches!(&o.rename, Some((r, _)) if *r == id) { p.signal } else { tone };
+    let renaming = matches!(&o.rename, Some((r, _)) if *r == id);
+    let label_c = if renaming || here { p.signal } else { p.text };
     let dropping = o.drag.as_ref().is_some_and(|dr| dr.active && dr.from_ws != id && dr.hover_ws == Some(id));
     let count = if dropping {
         format!("DROP → {id:02}")
-    } else if wins.is_empty() {
+    } else if count == 0 {
         "+ NEW".to_string()
     } else {
-        format!("{} WIN", wins.len())
+        format!("{count} WIN")
     };
     let count_c = if dropping { p.signal } else { p.dim };
-    let label = mouse_area(
+    mouse_area(
         row![
             text(crate::theme::shown(format!("{id:02} / {name}"))).font(label_font()).size(11).color(fade(label_c, t)),
             Space::new().width(Length::Fill),
             text(crate::theme::shown(count)).font(label_font()).size(11).color(fade(count_c, t)),
         ]
-        .width(Length::Fill),
+        .width(w)
+        .height(16),
     )
-    .on_press(Ev::Label(id));
+    .on_press(Ev::Label(id))
+    .into()
+}
 
-    let minis = responsive(move |size| {
-        let (w, h) = (size.width - 16.0, size.height - 16.0);
-        let spots = place(&wins, d.monitor, w, h);
-        let mut layers = stack![Space::new().width(Length::Fill).height(Length::Fill)];
-        for (c, (x, y, ww, hh)) in wins.iter().zip(spots) {
-            let ic = d.icons.get(&c.class.to_lowercase()).and_then(|i| i.as_ref());
-            let label =
-                row![icon(ic, 14.0, t), text(c.class.caps()).font(label_font()).size(9).color(fade(p.muted, t))]
-                    .spacing(6)
-                    .align_y(Alignment::Center);
-            let mini = container(match &c.thumb {
-                Some(path) => Element::from(live(path, t)),
-                None => label.into(),
-            })
-            .padding(if c.thumb.is_some() { 0 } else { 6 })
-            .width((ww - 4.0).max(8.0))
-            .height((hh - 4.0).max(8.0))
-            .clip(true)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(fade(p.raised, t))),
-                border: outline(fade(p.line_strong, t)),
-                ..Default::default()
-            });
-            layers = layers.push(container(mini).padding(Padding {
-                left: 8.0 + x + 2.0,
-                top: 8.0 + y + 2.0,
-                right: 0.0,
-                bottom: 0.0,
-            }));
-        }
-        layers.into()
-    });
+fn card<'a>(o: &'a Overview, p: &'static Palette, id: i64, new: bool, t: f32, r: R) -> El<'a, Ev> {
+    let here = id == o.data.current;
+    let dropping = o.drag.as_ref().is_some_and(|dr| dr.active && dr.from_ws != id && dr.hover_ws == Some(id));
     let border_w = if dropping { 2.0 } else { 1.0 };
     let border_c = fade(if here || dropping { p.signal } else { p.line }, t);
-    let body = container(minis).width(Length::Fill).height(CARD_H).style(move |_| container::Style {
-        background: Some(Background::Color(fade(
-            if dropping {
-                p.raised
-            } else if new {
-                p.ground
-            } else {
-                p.panel
-            },
-            t,
-        ))),
+    let bg = if dropping {
+        p.raised
+    } else if new {
+        p.ground
+    } else {
+        p.panel
+    };
+    let plus: El<'_, Ev> =
+        if new { text("+").font(label_font()).size(32).color(fade(p.dim, t)).into() } else { Space::new().into() };
+    let body = container(plus).center_x(r.w).center_y(r.h).style(move |_| container::Style {
+        background: Some(Background::Color(fade(bg, t))),
         border: Border { color: border_c, width: border_w, radius: 0.0.into() },
         ..Default::default()
     });
-    let go = button(body).padding(0).width(Length::Fill).on_press(Ev::Go(id)).style(|_, _| button::Style::default());
-    let drop_target = mouse_area(column![label, go].spacing(10).width(Length::Fill))
-        .on_enter(Ev::HoverWs(Some(id)))
-        .on_exit(Ev::HoverWs(None));
-    // The card rises into place as it fades in.
-    container(drop_target).width(Length::Fill).padding(Padding { top: 24.0 * (1.0 - t), ..Padding::ZERO }).into()
+    let go = button(body).padding(0).on_press(Ev::Go(id)).style(|_, _| button::Style::default());
+    mouse_area(go).on_enter(Ev::HoverWs(Some(id))).on_exit(Ev::HoverWs(None)).into()
 }
 
-/// The current desktop's windows, large.
-fn big_view<'a>(o: &'a Overview, p: &'static Palette, size: Size) -> El<'a, Ev> {
+/// A window in a card: its picture stretched to its own shape (it already has it).
+fn mini<'a>(o: &'a Overview, p: &'static Palette, c: &'a Win, r: R, t: f32) -> El<'a, Ev> {
+    let ic = o.data.icons.get(&c.class.to_lowercase()).and_then(|i| i.as_ref());
+    let body: El<'_, Ev> = match &c.thumb {
+        Some(path) => live(path, t),
+        None => container(icon(ic, (r.h * 0.4).clamp(8.0, 24.0), t)).center(Length::Fill).into(),
+    };
+    container(body)
+        .width(r.w)
+        .height(r.h)
+        .clip(true)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(fade(p.raised, t))),
+            border: outline(fade(p.line_strong, t)),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// A window of the desktop in view: its picture, with a strip naming it that fades in on top.
+fn tile<'a>(o: &'a Overview, p: &'static Palette, c: &'a Win, i: usize, r: R, a: f32) -> El<'a, Ev> {
     let d = &o.data;
-    let a = o.enter.value;
-    let wins: Vec<&Win> = d.wins.iter().filter(|w| w.workspace == d.current).collect();
-    if wins.is_empty() {
-        return container(
-            text(crate::theme::shown("EMPTY DESKTOP — OPEN SOMETHING, OR PICK ANOTHER"))
-                .font(label_font())
-                .size(11)
-                .color(fade(p.dim, a)),
+    let ic = d.icons.get(&c.class.to_lowercase()).and_then(|i| i.as_ref());
+    let lifted = o.drag.as_ref().is_some_and(|dr| dr.active && dr.addr == c.address);
+    let tile_a = if lifted { 0.4 } else { 1.0 };
+    let (bg, fg, edge) =
+        if c.address == d.focused { (p.signal, p.on_signal, p.signal) } else { (p.raised, p.text, p.line_strong) };
+    let short = c.class.caps();
+    let sa = (a * tile_a).clamp(0.0, 1.0);
+    let strip = container(
+        row![
+            icon(ic, 14.0, sa),
+            text(crate::theme::shown(format!("W.{:02} {short}", i + 1)))
+                .font(label_bold())
+                .size(10.5)
+                .color(fade(fg, sa))
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding(Padding::from([0.0, 8.0]))
+    .height(24)
+    .width(Length::Fill)
+    .align_y(Alignment::Center)
+    .style(move |_| fill(fade(bg, sa)));
+    let body: El<'_, Ev> = match &c.thumb {
+        Some(path) => live(path, tile_a),
+        None => container(
+            text(crate::theme::shown(c.title.clone())).font(label_font()).size(10.5).color(fade(p.muted, tile_a)),
         )
-        .center(Length::Fill)
-        .into();
-    }
-    let (w, h) = (size.width - 16.0, size.height - 16.0);
-    let spots = place(&wins, d.monitor, w, h);
-    let mut layers = stack![Space::new().width(Length::Fill).height(Length::Fill)];
-    for (i, (c, (x, y, ww, hh))) in wins.iter().zip(spots).enumerate() {
-        let ic = d.icons.get(&c.class.to_lowercase()).and_then(|i| i.as_ref());
-        let lifted = o.drag.as_ref().is_some_and(|dr| dr.active && dr.addr == c.address);
-        let tile_a = if lifted { a * 0.4 } else { a };
-        let (bg, fg, edge) =
-            if c.address == d.focused { (p.signal, p.on_signal, p.signal) } else { (p.raised, p.text, p.line_strong) };
-        let short = c.class.caps();
-        let strip = container(
-            row![
-                icon(ic, 14.0, tile_a),
-                text(crate::theme::shown(format!("W.{:02} {short}", i + 1)))
-                    .font(label_bold())
-                    .size(10.5)
-                    .color(fade(fg, tile_a))
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+        .padding(8)
+        .into(),
+    };
+    let zone = o.drag.as_ref().filter(|dr| dr.active && dr.addr != c.address).and_then(|dr| dr.hover_win.as_ref());
+    let zone = zone.filter(|(a, _)| *a == c.address).map(|(_, z)| *z);
+    let (tw, th) = (r.w, r.h);
+    let mut layers = stack![body, strip];
+    if let Some(z) = zone {
+        let (zx, zy, zw, zh) = match z {
+            Zone::Swap => (0.0, 0.0, tw, th),
+            Zone::Left => (0.0, 0.0, tw / 2.0, th),
+            Zone::Right => (tw / 2.0, 0.0, tw / 2.0, th),
+            Zone::Up => (0.0, 0.0, tw, th / 2.0),
+            Zone::Down => (0.0, th / 2.0, tw, th / 2.0),
+        };
+        let sig = p.signal;
+        let half = container(
+            container(text(z.word()).font(label_bold()).size(10.5).color(p.on_signal))
+                .padding(Padding::from([4.0, 8.0]))
+                .style(move |_| fill(sig)),
         )
-        .padding(Padding::from([0.0, 8.0]))
-        .height(26)
-        .width(Length::Fill)
+        .width(zw)
+        .height(zh)
+        .align_x(Alignment::Center)
         .align_y(Alignment::Center)
-        .style(move |_| fill(fade(bg, tile_a)));
-        let body: El<'_, Ev> = match &c.thumb {
-            Some(path) => live(path, tile_a),
-            None => container(
-                text(crate::theme::shown(c.title.clone())).font(label_font()).size(10.5).color(fade(p.muted, tile_a)),
-            )
-            .padding(10)
-            .into(),
-        };
-        let zone = o.drag.as_ref().filter(|dr| dr.active && dr.addr != c.address).and_then(|dr| dr.hover_win.as_ref());
-        let zone = zone.filter(|(a, _)| *a == c.address).map(|(_, z)| *z);
-        let (tw, th) = ((ww - 8.0).max(20.0), (hh - 8.0).max(20.0));
-        let body: El<'_, Ev> = match zone {
-            Some(z) => {
-                let (bh, bw) = (th - 26.0, tw);
-                let (zx, zy, zw, zh) = match z {
-                    Zone::Swap => (0.0, 0.0, bw, bh),
-                    Zone::Left => (0.0, 0.0, bw / 2.0, bh),
-                    Zone::Right => (bw / 2.0, 0.0, bw / 2.0, bh),
-                    Zone::Up => (0.0, 0.0, bw, bh / 2.0),
-                    Zone::Down => (0.0, bh / 2.0, bw, bh / 2.0),
-                };
-                let sig = p.signal;
-                let half = container(
-                    container(text(z.word()).font(label_bold()).size(10.5).color(p.on_signal))
-                        .padding(Padding::from([4.0, 8.0]))
-                        .style(move |_| fill(sig)),
-                )
-                .width(zw)
-                .height(zh)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(Color { a: 0.35, ..sig })),
-                    border: outline(sig),
-                    ..Default::default()
-                });
-                stack![body, container(half).padding(Padding { left: zx, top: zy, right: 0.0, bottom: 0.0 })].into()
-            }
-            None => body,
-        };
-        let aim = o.drag.as_ref().is_some_and(|dr| dr.active && dr.addr != c.address);
-        let addr = c.address.clone();
-        let mut win =
-            mouse_area(container(column![strip, body]).width((ww - 8.0).max(20.0)).height((hh - 8.0).max(20.0)).style(
-                move |_| container::Style {
-                    background: Some(Background::Color(fade(p.panel, tile_a))),
-                    border: outline(fade(edge, tile_a)),
-                    ..Default::default()
-                },
-            ))
-            .interaction(if lifted { mouse::Interaction::Grabbing } else { mouse::Interaction::Grab })
-            .on_press(Ev::PressWin { addr: c.address.clone(), label: short, from_ws: c.workspace });
-        if aim {
-            win = win
-                .on_move(move |pt| {
-                    Ev::HoverWin(Some((
-                        addr.clone(),
-                        Zone::at(pt.x / tw, (pt.y - 26.0).max(0.0) / (th - 26.0).max(1.0)),
-                    )))
-                })
-                .on_exit(Ev::HoverWin(None));
-        }
-        layers = layers.push(container(win).padding(Padding {
-            left: 8.0 + x + 4.0,
-            top: 8.0 + y + 4.0,
-            right: 0.0,
-            bottom: 0.0,
-        }));
+        .style(move |_| container::Style {
+            background: Some(Background::Color(Color { a: 0.35, ..sig })),
+            border: outline(sig),
+            ..Default::default()
+        });
+        layers = layers.push(pin(half).x(zx).y(zy));
     }
-    layers.into()
+    let aim = o.drag.as_ref().is_some_and(|dr| dr.active && dr.addr != c.address);
+    let addr = c.address.clone();
+    let mut win = mouse_area(container(layers).width(tw).height(th).clip(true).style(move |_| container::Style {
+        background: Some(Background::Color(fade(p.panel, tile_a))),
+        border: outline(fade(edge, sa)),
+        ..Default::default()
+    }))
+    .interaction(if lifted { mouse::Interaction::Grabbing } else { mouse::Interaction::Grab })
+    .on_press(Ev::PressWin { addr: c.address.clone(), label: short, from_ws: c.workspace });
+    if aim {
+        win = win
+            .on_move(move |pt| Ev::HoverWin(Some((addr.clone(), Zone::at(pt.x / tw.max(1.0), pt.y / th.max(1.0))))))
+            .on_exit(Ev::HoverWin(None));
+    }
+    win.into()
 }
 
 #[cfg(test)]
@@ -845,10 +987,10 @@ mod tests {
     fn windows_scale_into_a_card_or_fall_back_to_columns() {
         let a = Win { w: 720.0, h: 900.0, ..Default::default() };
         let b = Win { x: 720.0, w: 720.0, h: 900.0, ..Default::default() };
-        let spots = place(&[&a, &b], (1440.0, 900.0), 200.0, 100.0);
+        let spots = place(&[&a, &b], (1440.0, 900.0), (0.0, 0.0), 200.0, 100.0);
         assert_eq!(spots, vec![(0.0, 0.0, 100.0, 100.0), (100.0, 0.0, 100.0, 100.0)]);
         let blank = Win::default();
-        assert_eq!(place(&[&blank, &blank], (0.0, 0.0), 200.0, 100.0)[1], (100.0, 0.0, 100.0, 100.0));
+        assert_eq!(place(&[&blank, &blank], (0.0, 0.0), (0.0, 0.0), 200.0, 100.0)[1], (100.0, 0.0, 100.0, 100.0));
     }
 
     #[test]
@@ -878,7 +1020,54 @@ mod tests {
         };
         assert_eq!(o.update(Ev::Key(esc.clone())), Act::None);
         assert!(o.rename.is_none());
-        assert_eq!(o.update(Ev::Key(esc)), Act::Close);
+        // The second one leaves: the windows fly home, then it closes.
+        assert_eq!(o.update(Ev::Key(esc)), Act::None);
+        assert_eq!(o.closing, Some(0));
+        assert_eq!(settle(&mut o), Act::Close);
+    }
+
+    fn settle(o: &mut Overview) -> Act {
+        let start = Instant::now();
+        for i in 1..=200 {
+            if o.update(Ev::Frame(start + Duration::from_millis(i * 8))) == Act::Close {
+                return Act::Close;
+            }
+        }
+        Act::None
+    }
+
+    #[test]
+    fn opens_when_data_comes_and_toggling_mid_flight_turns_it_around() {
+        let mut o = Overview::new(Mode::Dark);
+        assert_eq!(o.enter.target(), 0.0);
+        o.update(Ev::Data(Some(Data { current: 1, workspaces: vec![1], ..Default::default() })));
+        assert_eq!(o.enter.target(), 1.0);
+        let start = Instant::now();
+        for i in 1..=6 {
+            o.update(Ev::Frame(start + Duration::from_millis(i * 8)));
+        }
+        o.toggle();
+        assert_eq!((o.closing, o.enter.target()), (Some(1), 0.0));
+        o.toggle();
+        assert_eq!((o.closing, o.enter.target()), (None, 1.0));
+        assert_eq!(settle(&mut o), Act::None);
+    }
+
+    #[test]
+    fn cards_take_the_monitors_shape_and_the_big_view_too() {
+        let l = layout(Size::new(1440.0, 900.0), 4, (1440.0, 900.0));
+        assert_eq!(l.cards.len(), 4);
+        for c in &l.cards {
+            assert!((c.w / c.h - 1.6).abs() < 0.01);
+        }
+        assert!((l.big.w / l.big.h - 1.6).abs() < 0.01);
+        // Centred, on the grid's gaps, and the big view sits below the cards.
+        assert!((l.cards[0].x - (1440.0 - l.cards[3].x - l.cards[3].w)).abs() < 0.5);
+        assert!((l.cards[1].x - l.cards[0].x - l.cards[0].w - GAP).abs() < 0.01);
+        assert!(l.big.y > l.cards[0].y + l.cards[0].h);
+        // Many desktops shrink the cards to fit.
+        let l = layout(Size::new(1440.0, 900.0), 12, (1440.0, 900.0));
+        assert!(l.cards[11].x + l.cards[11].w <= 1440.0 - SIDE + 0.5);
     }
 
     #[test]
@@ -899,6 +1088,7 @@ mod tests {
             monitor: (1440.0, 900.0),
             focused: "0x1".into(),
             icons: HashMap::new(),
+            ..Default::default()
         })));
 
         // Drag onto desktop 2: moves the tile cleanly and keeps overview open.
@@ -911,10 +1101,11 @@ mod tests {
         assert_eq!(o.data.wins[0].workspace, 2);
         assert_eq!(o.data.workspaces, vec![1, 2]);
 
-        // Small press/release below drag threshold focuses the window and closes overview.
+        // A small press and release focuses the window and leaves the overview.
         o.update(Ev::Move(Point::new(200.0, 400.0)));
         o.update(Ev::PressWin { addr: "0x1".into(), label: "KITTY".into(), from_ws: 2 });
         o.update(Ev::Move(Point::new(202.0, 401.0)));
-        assert_eq!(o.update(Ev::Drop), Act::Close);
+        assert_eq!(o.update(Ev::Drop), Act::None);
+        assert_eq!(o.closing, Some(2));
     }
 }

@@ -836,8 +836,10 @@ fn dock_act(s: &mut Shell, a: DockAct) -> Task<Msg> {
 }
 
 fn ov_toggle(s: &mut Shell) -> Task<Msg> {
-    if let Some((id, _)) = s.ov.take() {
-        return window::close(id);
+    if let Some((_, o)) = &mut s.ov {
+        // Leaves (or comes back, mid-flight); the last frame closes the surface.
+        o.toggle();
+        return Task::none();
     }
     let mut closing = s.close_panel();
     if let Some((id, _)) = s.apps.take() {
