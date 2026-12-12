@@ -15,11 +15,26 @@ pub struct Spring {
     velocity: f32,
     target: f32,
     last: Option<Instant>,
+    stiffness: f32,
+    damping: f32,
 }
 
 impl Spring {
     pub fn new(value: f32) -> Self {
-        Spring { value, velocity: 0.0, target: value, last: None }
+        Spring { value, velocity: 0.0, target: value, last: None, stiffness: STIFFNESS, damping: DAMPING }
+    }
+
+    /// A spring described the way Apple does: `response` is roughly its period in seconds,
+    /// `damping` the fraction of critical damping (1 = no overshoot).
+    pub fn with(value: f32, response: f32, damping: f32) -> Self {
+        let k = (std::f32::consts::TAU / response.max(0.05)).powi(2);
+        let c = 4.0 * std::f32::consts::PI * damping / response.max(0.05);
+        Spring { stiffness: k, damping: c, ..Spring::new(value) }
+    }
+
+    /// Jumps to `v` and stays there.
+    pub fn set(&mut self, v: f32) {
+        (self.value, self.target, self.velocity, self.last) = (v, v, 0.0, None);
     }
 
     pub fn to(&mut self, target: f32) {
@@ -45,7 +60,7 @@ impl Spring {
         let mut left = dt;
         while left > 0.0 {
             let h = left.min(1.0 / 240.0);
-            let force = STIFFNESS * (self.target - self.value) - DAMPING * self.velocity;
+            let force = self.stiffness * (self.target - self.value) - self.damping * self.velocity;
             self.velocity += force * h;
             self.value += self.velocity * h;
             left -= h;
@@ -55,6 +70,13 @@ impl Spring {
             self.velocity = 0.0;
         }
     }
+}
+
+/// UIScrollView's rubber band: `x` pixels of input past an edge show as this much movement in
+/// a `d`-pixel view. It follows less the further it goes and never reaches `d`.
+pub fn rubber(x: f32, d: f32) -> f32 {
+    let d = d.max(1.0);
+    x.signum() * (1.0 - 1.0 / (x.abs() * 0.55 / d + 1.0)) * d
 }
 
 #[cfg(test)]
@@ -80,5 +102,46 @@ mod tests {
         assert!((180..=420).contains(&t), "settled at {t} ms");
         assert!(peak > 1.0 && peak < 1.12, "overshoot {peak}");
         assert!(!s.moving());
+    }
+
+    #[test]
+    fn retargeting_mid_flight_keeps_its_speed() {
+        let mut s = Spring::with(0.0, 0.42, 0.86);
+        s.to(1.0);
+        let start = Instant::now();
+        for i in 1..=10 {
+            s.tick(start + Duration::from_millis(i * 8));
+        }
+        let (mid, v) = (s.value, s.velocity);
+        assert!(mid > 0.1 && mid < 0.95 && v > 0.0);
+        // Turned around: it first carries on a little, never jumps.
+        s.to(0.0);
+        s.tick(start + Duration::from_millis(88));
+        assert!(s.value > mid - 0.05, "{} vs {mid}", s.value);
+        for i in 12..=200 {
+            s.tick(start + Duration::from_millis(i * 8));
+        }
+        assert!(!s.moving() && s.value == 0.0);
+    }
+
+    #[test]
+    fn the_rubber_band_gives_less_the_further_it_goes() {
+        assert_eq!(rubber(0.0, 800.0), 0.0);
+        let (a, b) = (rubber(50.0, 800.0), rubber(400.0, 800.0));
+        assert!(a > 20.0 && a < 50.0, "{a}");
+        assert!(b < 400.0 * 0.55 && b > a);
+        assert!(rubber(1e6, 800.0) < 800.0);
+        assert_eq!(rubber(-50.0, 800.0), -a);
+    }
+
+    #[test]
+    fn critical_damping_never_overshoots() {
+        let mut s = Spring::with(1.0, 0.4, 1.0);
+        s.to(0.0);
+        let start = Instant::now();
+        for i in 1..=200 {
+            s.tick(start + Duration::from_millis(i * 8));
+            assert!(s.value >= -0.001, "{}", s.value);
+        }
     }
 }

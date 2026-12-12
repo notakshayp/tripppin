@@ -418,6 +418,9 @@ pub enum Ev {
     Hover(Option<Act>),
     DragEnd,
     Cancel,
+    /// Super+drag began or ended (Hyprland's mouse binds run `shell --mdrag down|up`).
+    HoldStart,
+    HoldEnd,
     FocusToggle,
     ShelfSwap(String),
     Restore(String),
@@ -441,12 +444,80 @@ pub struct Drag {
     pub since: Option<Instant>,
     /// -1 or 1 while the pointer is on the left or right screen edge.
     pub edge: i32,
+    /// Since when the pointer has rested on that edge.
+    pub edge_since: Option<Instant>,
+    /// The drag already went to another desktop from this edge visit, so letting go there
+    /// drops it where it is.
+    pub switched: bool,
 }
 
 impl Drag {
     pub fn new(src: String, orig: Option<(String, Zone)>) -> Drag {
-        Drag { src, target: None, zone: Zone::Swap, live: None, orig, cand: None, since: None, edge: 0 }
+        Drag {
+            src,
+            target: None,
+            zone: Zone::Swap,
+            live: None,
+            orig,
+            cand: None,
+            since: None,
+            edge: 0,
+            edge_since: None,
+            switched: false,
+        }
     }
+
+    /// How far through the edge dwell it is, 0 to 1.
+    pub fn dwell(&self, now: Instant) -> f32 {
+        self.edge_since.map_or(0.0, |t| now.duration_since(t).as_secs_f32() / EDGE_DWELL.as_secs_f32()).min(1.0)
+    }
+}
+
+/// A window Hyprland is moving for Super+drag: only the edge dwell is ours.
+#[derive(Debug, Default)]
+pub struct Hold {
+    /// The window under the pointer when the drag began (found on the first poll).
+    pub src: Option<String>,
+    pub edge: i32,
+    pub edge_since: Option<Instant>,
+    pub switched: bool,
+    pub started: Option<Instant>,
+}
+
+/// One pointer sample for an edge dwell: tracks the edge and says when the dwell has run out.
+fn dwell_step(edge: &mut i32, since: &mut Option<Instant>, switched: &mut bool, now_edge: i32, now: Instant) -> bool {
+    if now_edge != *edge {
+        *since = (now_edge != 0).then_some(now);
+        if now_edge == 0 {
+            *switched = false;
+        }
+    }
+    *edge = now_edge;
+    *edge != 0 && since.is_some_and(|t| now.duration_since(t) >= EDGE_DWELL)
+}
+
+/// The topmost window of desktop `ws` under `p` (floating ones sit on top).
+pub fn window_at(wins: &[Win], ws: i64, p: (f32, f32)) -> Option<&Win> {
+    let hit = |w: &&Win| {
+        w.ws == ws
+            && p.0 >= w.at.0 as f32
+            && p.0 < (w.at.0 + w.size.0) as f32
+            && p.1 >= w.at.1 as f32
+            && p.1 < (w.at.1 + w.size.1) as f32
+    };
+    wins.iter().filter(|w| w.floating).find(hit).or_else(|| wins.iter().find(hit))
+}
+
+/// How long a dragged window rests on a screen edge before the desktop switches under it.
+pub const EDGE_DWELL: Duration = Duration::from_millis(500);
+
+/// The desktop a dwell on edge `dir` switches to, if any: not a second new one past the last
+/// (a window alone on a new desktop has nowhere newer to go).
+pub fn dwell_ws(wins: &[Win], cur: i64, dir: i32, src: &str) -> Option<i64> {
+    let ws = edge_ws(wins, cur, dir)?;
+    let exists = wins.iter().any(|w| w.ws == ws);
+    let alone = !wins.iter().any(|w| w.ws == cur && w.addr != src);
+    (exists || !alone).then_some(ws)
 }
 
 /// How long the pointer rests on a drop before the layout reflows to show it.
@@ -578,6 +649,8 @@ pub struct Wm {
     pub want: bool,
     pub cursor: Option<(f32, f32)>,
     pub drag: Option<Drag>,
+    /// Super+drag, between Hyprland's press and release binds.
+    pub hold: Option<Hold>,
     /// Commands a drag preview wants run now.
     pub pending: Vec<String>,
     pub focus: Option<Focus>,
@@ -627,6 +700,7 @@ impl Wm {
             want: false,
             cursor: None,
             drag: None,
+            hold: None,
             pending: Vec::new(),
             focus: None,
             from_ws: HashMap::new(),
@@ -665,7 +739,7 @@ impl Wm {
     }
 
     pub fn polling(&self) -> bool {
-        self.cand.is_some() || self.reveal.value > 0.01 || self.drag.is_some()
+        self.cand.is_some() || self.reveal.value > 0.01 || self.drag.is_some() || self.hold.is_some()
     }
 
     pub fn apply(&mut self, f: Fetch, now: Instant) {
@@ -704,7 +778,7 @@ impl Wm {
                     && c.1 >= w.at.1 as f32
                     && c.1 < (w.at.1 + w.size.1) as f32
             });
-            d.edge = edge_of(c, &self.f.mon);
+            let dwelt = dwell_step(&mut d.edge, &mut d.edge_since, &mut d.switched, edge_of(c, &self.f.mon), now);
             d.zone = t
                 .map(|w| {
                     Zone::at(
@@ -714,6 +788,16 @@ impl Wm {
                 })
                 .unwrap_or_default();
             d.target = t.map(|w| w.addr.clone());
+            // Held on the edge long enough: go to that desktop, window and all, and carry on.
+            if dwelt && let Some(ws) = dwell_ws(&self.f.wins, self.f.ws, d.edge, &d.src) {
+                cmds.push(format!("movetoworkspace {ws},address:{}", d.src));
+                if let Some(w) = self.f.wins.iter_mut().find(|w| w.addr == d.src) {
+                    w.ws = ws;
+                }
+                self.f.ws = ws;
+                (d.live, d.orig, d.cand, d.since, d.switched) = (None, None, None, None, true);
+                d.edge_since = Some(now);
+            }
             let cand = if d.edge != 0 || (in_src && d.live.is_some()) {
                 d.live.clone()
             } else {
@@ -728,6 +812,25 @@ impl Wm {
                     cmds = drop_cmds(&d.src, &t, z, self.f.ws);
                 }
                 d.live = d.cand.clone();
+            }
+        }
+        if let Some(h) = &mut self.hold {
+            if h.src.is_none() {
+                h.src = window_at(&self.f.wins, self.f.ws, c).map(|w| w.addr.clone());
+            }
+            let dwelt = dwell_step(&mut h.edge, &mut h.edge_since, &mut h.switched, edge_of(c, &self.f.mon), now);
+            if dwelt
+                && let Some(src) = h.src.clone()
+                && let Some(ws) = dwell_ws(&self.f.wins, self.f.ws, h.edge, &src)
+            {
+                // Hyprland keeps the drag going when the window it holds moves desktop.
+                cmds.push(format!("movetoworkspace {ws},address:{src}"));
+                if let Some(w) = self.f.wins.iter_mut().find(|w| w.addr == src) {
+                    w.ws = ws;
+                }
+                self.f.ws = ws;
+                h.switched = true;
+                h.edge_since = Some(now);
             }
         }
         self.pending = cmds;
@@ -844,6 +947,52 @@ mod tests {
         assert!(drop_target(&wins, 1, "0xb", (1000.0, 100.0)).is_none());
         assert!(drop_target(&wins, 1, "0xa", (1000.0, 800.0)).is_none());
         assert_eq!(drop_target(&wins, 2, "0xa", (10.0, 100.0)).map(|w| w.addr.as_str()), Some("0xc"));
+    }
+
+    fn on_screen(wins: Vec<Win>) -> Wm {
+        let mut wm = Wm::new();
+        wm.f = Fetch { wins, mon: Mon { w: 1920.0, h: 1080.0, ..Default::default() }, active: None, ws: 1 };
+        wm
+    }
+
+    #[test]
+    fn holding_a_grip_drag_on_the_edge_switches_desktop_and_carries_on() {
+        let mut wm = on_screen(vec![win("0xa", 1, (8, 48), (900, 900)), win("0xb", 1, (912, 48), (900, 900))]);
+        wm.drag = Some(Drag::new("0xa".into(), None));
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        wm.pointer((1919.0, 500.0), None, at(0));
+        wm.pointer((1919.0, 500.0), None, at(300));
+        assert!(wm.pending.is_empty());
+        assert!(wm.drag.as_ref().unwrap().dwell(at(300)) > 0.5);
+        wm.pointer((1919.0, 500.0), None, at(520));
+        assert_eq!(wm.pending, vec!["movetoworkspace 2,address:0xa".to_string()]);
+        assert_eq!((wm.f.ws, wm.drag.as_ref().unwrap().switched), (2, true));
+        // Alone on the new desktop: holding on does not make yet another one.
+        wm.pointer((1919.0, 500.0), None, at(1100));
+        assert!(wm.pending.is_empty());
+        // Leaving the edge re-arms it; the left edge goes back.
+        wm.pointer((900.0, 500.0), None, at(1200));
+        assert!(!wm.drag.as_ref().unwrap().switched);
+        wm.pointer((0.0, 500.0), None, at(1300));
+        wm.pointer((0.0, 500.0), None, at(1820));
+        assert_eq!(wm.pending, vec!["movetoworkspace 1,address:0xa".to_string()]);
+    }
+
+    #[test]
+    fn super_drag_finds_its_window_and_dwells_too() {
+        let mut wm = on_screen(vec![win("0xa", 1, (8, 48), (900, 900)), win("0xb", 1, (912, 48), (900, 900))]);
+        wm.hold = Some(Hold::default());
+        assert!(wm.polling());
+        let t0 = Instant::now();
+        wm.pointer((1000.0, 500.0), None, t0);
+        assert_eq!(wm.hold.as_ref().unwrap().src.as_deref(), Some("0xb"));
+        wm.pointer((0.0, 500.0), None, t0 + Duration::from_millis(100));
+        wm.pointer((0.0, 500.0), None, t0 + Duration::from_millis(400));
+        assert!(wm.pending.is_empty(), "no desktop before the first");
+        wm.pointer((1919.0, 500.0), None, t0 + Duration::from_millis(500));
+        wm.pointer((1919.0, 500.0), None, t0 + Duration::from_millis(1010));
+        assert_eq!(wm.pending, vec!["movetoworkspace 2,address:0xb".to_string()]);
     }
 
     #[test]

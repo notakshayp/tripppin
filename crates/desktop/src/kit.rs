@@ -120,7 +120,7 @@ fn key_with_icon<'a, M: Clone + 'a>(
         face = face.push(text(s.caps()).font(font).size(crate::theme::T_LABEL).color(fg));
     }
     button(face)
-        .padding(Padding::from(if s.is_empty() { [10, 11] } else { [10, 18] }))
+        .padding(Padding::from(if s.is_empty() { [10, 12] } else { [10, 16] }))
         .style(move |_, status| {
             let (bg, fg, line) = match status {
                 button::Status::Disabled => {
@@ -557,7 +557,7 @@ pub fn spec_row<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette
     }
     column![
         row![
-            container(label(k, p)).width(220).padding(Padding::from([22, 32])),
+            container(label(k, p)).width(224).padding(Padding::from([24, 32])),
             container(v).width(Length::Fill).padding(Padding::from([theme::ROW_V, 0.0]))
         ]
         .align_y(Alignment::Center),

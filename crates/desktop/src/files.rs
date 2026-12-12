@@ -2185,7 +2185,7 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     } else {
         grid(s, &vis, sel, p)
     };
-    col = col.push(scrollable(list).height(Length::Fill).width(Length::Fill));
+    col = col.push(crate::elastic::elastic(scrollable(list).height(Length::Fill).width(Length::Fill)));
     container(col.padding(if s.win_w < 760.0 { Padding::from([12, 12]) } else { Padding::from([18, 20]) }))
         .width(Length::Fill)
         .height(Length::Fill)

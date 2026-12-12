@@ -68,6 +68,8 @@ pub enum Msg {
     Win(kit::Win),
     Ev(kit::WinEvent),
     Tick,
+    /// A frame while the page slides in.
+    Frame(std::time::Instant),
     Shot(iced::window::Screenshot),
     Wifi(wifi::Msg),
     Bluetooth(bluetooth::Msg),
@@ -136,6 +138,8 @@ impl Appearance {
 pub struct Settings {
     focused: bool,
     page: usize,
+    /// 0 to 1 as a new page slides up into place.
+    page_in: crate::spring::Spring,
     find: String,
     run: Option<find::Run>,
     look: Appearance,
@@ -159,6 +163,7 @@ impl Settings {
         Settings {
             focused: true,
             page,
+            page_in: crate::spring::Spring::with(1.0, 0.38, 0.9),
             find: String::new(),
             run: None,
             look: Appearance::load(),
@@ -240,7 +245,9 @@ fn subscription(s: &Settings) -> iced::Subscription<Msg> {
     let sock = iced::Subscription::run(|| {
         iced::futures::StreamExt::map(crate::shell::overview::requests("tripppin-settings"), Msg::Goto)
     });
-    iced::Subscription::batch([tick, sock, kit::win_events().map(Msg::Ev), theme::watch().map(Msg::Look)])
+    // Frames only while a page slides in; at rest nothing ticks.
+    let frames = if s.page_in.moving() { iced::window::frames().map(Msg::Frame) } else { iced::Subscription::none() };
+    iced::Subscription::batch([tick, frames, sock, kit::win_events().map(Msg::Ev), theme::watch().map(Msg::Look)])
 }
 
 pub fn run(page: Option<&str>) -> anyhow::Result<()> {
@@ -267,8 +274,19 @@ pub fn run(page: Option<&str>) -> anyhow::Result<()> {
 }
 
 fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
+    let was = s.page;
+    let t = update_page(s, m);
+    if s.page != was {
+        s.page_in.set(0.0);
+        s.page_in.to(1.0);
+    }
+    t
+}
+
+fn update_page(s: &mut Settings, m: Msg) -> Task<Msg> {
     let _span = diag::Span::start("settings", "update", format!("{m:?}").chars().take(64).collect::<String>(), 15);
     match m {
+        Msg::Frame(now) => s.page_in.tick(now),
         Msg::Page(i) => {
             diag::log("settings", "NAV", "page", PAGES.get(i).copied().unwrap_or("?"));
             s.page = i;
@@ -511,7 +529,7 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
             });
         list = list.push(column![row![marker, item].height(40), kit::rule(p.line)]);
     }
-    container(scrollable(list)).width(280).height(Length::Fill).into()
+    container(crate::elastic::elastic(scrollable(list))).width(280).height(Length::Fill).into()
 }
 
 /// The page list as a column of icons, each with a tooltip.
@@ -549,7 +567,7 @@ fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
     ]
     .spacing(16)
     .align_y(Alignment::End)
-    .padding(if narrow { Padding::from([16, 18]) } else { Padding::from([22, 32]) });
+    .padding(if narrow { Padding::from([16, 16]) } else { Padding::from([24, 32]) });
     if let Some(r) = &s.run {
         return column![head, kit::rule(p.line), find::view(r, p).map(Msg::Ask)].width(Length::Fill).into();
     }
@@ -569,9 +587,16 @@ fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
         12 => updates::view(&s.updates, p).map(Msg::Updates),
         _ => about::view(&s.about, p).map(Msg::About),
     };
-    column![head, kit::rule(p.line), scrollable(content).width(Length::Fill).height(Length::Fill)]
-        .width(Length::Fill)
-        .into()
+    // A new page rises into place.
+    let rise = 16.0 * (1.0 - s.page_in.value);
+    let content = container(content).padding(Padding { top: rise.max(0.0), ..Padding::ZERO });
+    column![
+        head,
+        kit::rule(p.line),
+        crate::elastic::elastic(scrollable(content).width(Length::Fill).height(Length::Fill))
+    ]
+    .width(Length::Fill)
+    .into()
 }
 
 fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {

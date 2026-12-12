@@ -2350,7 +2350,7 @@ fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Pal
     } else if t.running {
         col = col.push(who("", p.spark, working(t, now, p), 0.0, 1.0));
     }
-    scrollable(col).anchor_bottom().height(Length::Fill).width(Length::Fill).into()
+    crate::elastic::elastic(scrollable(col).anchor_bottom().height(Length::Fill).width(Length::Fill)).into()
 }
 
 /// Read-only text you can drag across and copy: a text editor that ignores every edit, drawn

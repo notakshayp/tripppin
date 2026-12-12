@@ -166,6 +166,8 @@ struct Shell {
     icons: HashMap<String, Option<PathBuf>>,
     hover: Option<usize>,
     scales: Vec<Spring>,
+    /// 0 to 1 as a panel slides out from the bar or the dock.
+    panel_in: Spring,
 
     st: status::Status,
     updates: usize,
@@ -259,6 +261,7 @@ impl Shell {
             icons: HashMap::new(),
             hover: None,
             scales: vec![Spring::new(1.0); dock::MAX + 1],
+            panel_in: Spring::with(1.0, 0.3, 0.88),
             st: status::Status::default(),
             updates: 0,
             notified: 0,
@@ -362,6 +365,8 @@ impl Shell {
         let pre = if self.has_panel() { self.close_panel() } else { Task::none() };
         let panel = Id::unique();
         self.surfaces.insert(panel, Kind::Panel);
+        self.panel_in.set(0.0);
+        self.panel_in.to(1.0);
         self.open = Some(Open { panel, kind });
         diag::log("shell", "PANEL", "open", &format!("id={panel:?} kind={kind:?}"));
         let settings = NewLayerShellSettings {
@@ -836,8 +841,10 @@ fn dock_act(s: &mut Shell, a: DockAct) -> Task<Msg> {
 }
 
 fn ov_toggle(s: &mut Shell) -> Task<Msg> {
-    if let Some((id, _)) = s.ov.take() {
-        return window::close(id);
+    if let Some((_, o)) = &mut s.ov {
+        // Leaves (or comes back, mid-flight); the last frame closes the surface.
+        o.toggle();
+        return Task::none();
     }
     let mut closing = s.close_panel();
     if let Some((id, _)) = s.apps.take() {
@@ -875,6 +882,7 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             }
             s.dict.spring.tick(now);
             s.wm.reveal.tick(now);
+            s.panel_in.tick(now);
             return Task::batch([dict_sync(s), wm_sync(s)]);
         }
         Msg::Hypr(snap) => {
@@ -1295,6 +1303,8 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
                 "look" => Msg::RefreshLook,
                 l if l.starts_with("desk-scroll ") => Msg::DeskScroll(l[12..].trim().parse().unwrap_or(0)),
                 "assist-down" => Msg::AssistDown,
+                "mdrag-down" => Msg::Wm(WmEv::HoldStart),
+                "mdrag-up" => Msg::Wm(WmEv::HoldEnd),
                 "assist-up" => Msg::AssistUp,
                 _ => Msg::OvToggle,
             })
@@ -1322,12 +1332,13 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
     if let Some((_, l)) = &s.apps {
         subs.push(launcher::subscription(l, true).map(Msg::Apps));
     }
-    if s.scales.iter().any(Spring::moving) || s.dict.spring.moving() || s.wm.reveal.moving() {
+    if s.scales.iter().any(Spring::moving) || s.dict.spring.moving() || s.wm.reveal.moving() || s.panel_in.moving() {
         subs.push(window::frames().map(Msg::Frame));
     }
     subs.push(Subscription::run(dictate_events));
     if s.wm.polling() {
-        let every = std::time::Duration::from_millis(if s.wm.drag.is_some() { 33 } else { 100 });
+        let fast = s.wm.drag.is_some() || s.wm.hold.is_some();
+        let every = std::time::Duration::from_millis(if fast { 33 } else { 100 });
         subs.push(iced::time::every(every).map(|_| Msg::Wm(WmEv::Poll)));
     }
     if s.wm.drag.is_some() {
@@ -1525,7 +1536,30 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
             let again = std::mem::take(&mut s.wm.fetch_again);
             Task::batch([wm_sync(s), if again { wm_fetch(s) } else { Task::none() }])
         }
+        WmEv::HoldStart => {
+            s.wm.hold = Some(wm::Hold { started: Some(now), ..Default::default() });
+            // Hyprland's own bind catches a release with Super still down; this one, only
+            // while the drag lasts, catches it after Super is let go.
+            let up = std::env::current_exe().map_or("tripppin-desktop".into(), |p| p.display().to_string());
+            let bind = format!("keyword bindrn , mouse:272, exec, {up} shell --mdrag up");
+            Task::perform(async move { hypr::request(&bind).ok() }, |_| Msg::Wm(WmEv::Poll))
+        }
+        WmEv::HoldEnd => {
+            if s.wm.hold.take().is_none() {
+                return Task::none();
+            }
+            Task::perform(async { hypr::request("keyword unbind , mouse:272").ok() }, |_| Msg::Wm(WmEv::Noop))
+        }
         WmEv::Poll => {
+            if s.wm
+                .hold
+                .as_ref()
+                .and_then(|h| h.started)
+                .is_some_and(|t| t.elapsed() > std::time::Duration::from_secs(60))
+            {
+                // A release we never heard of: stop watching.
+                return wm_update(s, WmEv::HoldEnd);
+            }
             if s.wm.poll_busy {
                 return Task::none();
             }
@@ -1588,7 +1622,10 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
             let Some(d) = s.wm.drag.take() else { return Task::none() };
             let close = s.drop_id.take().map_or_else(Task::none, window::close);
             let end = matches!(ev, WmEv::DragEnd);
-            let cmds = if end && d.edge != 0 {
+            let cmds = if end && d.edge != 0 && d.switched {
+                // It already went there while held: drop it where it is.
+                vec![format!("focuswindow address:{}", d.src)]
+            } else if end && d.edge != 0 {
                 wm::edge_ws(&s.wm.f.wins, s.wm.f.ws, d.edge).map(|ws| wm::edge_cmds(&d.src, ws)).unwrap_or_default()
             } else if end {
                 match d.cand.clone().filter(|c| Some(c) != d.live.as_ref()) {
@@ -1766,6 +1803,8 @@ fn panel_view<'a>(s: &'a Shell) -> El<'a, Msg> {
         .on_right_press(Msg::ClosePanel);
     let absorb = |w: El<'a, Msg>| -> El<'a, Msg> { mouse_area(w).on_press(Msg::Noop).on_right_press(Msg::Noop).into() };
     let Some(o) = &s.open else { return catcher.into() };
+    // Panels slide out a little from the bar (or up from the dock) on a soft spring.
+    let slide = (12.0 * (1.0 - s.panel_in.value)).max(0.0);
     let overlay: El<'_, Msg> = match o.kind {
         PanelKind::QuickLog => responsive(move |size| {
             let max_log_h =
@@ -1775,7 +1814,7 @@ fn panel_view<'a>(s: &'a Shell) -> El<'a, Msg> {
                 .height(Length::Fill)
                 .align_x(Alignment::End)
                 .align_y(Alignment::Start)
-                .padding(Padding { top: PANEL_TOP as f32, ..Padding::ZERO })
+                .padding(Padding { top: (PANEL_TOP as f32 - slide).max(0.0), ..Padding::ZERO })
                 .into()
         })
         .into(),
@@ -1784,21 +1823,25 @@ fn panel_view<'a>(s: &'a Shell) -> El<'a, Msg> {
             .height(Length::Fill)
             .align_x(Alignment::Start)
             .align_y(Alignment::Start)
-            .padding(Padding { top: BAR_H as f32, ..Padding::ZERO })
+            .padding(Padding { top: (BAR_H as f32 - slide).max(0.0), ..Padding::ZERO })
             .into(),
         PanelKind::Dock { left } => container(absorb(dock_menu(s)))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Start)
             .align_y(Alignment::End)
-            .padding(Padding { bottom: (DOCK_SURFACE.1 + 4) as f32, left: left as f32, ..Padding::ZERO })
+            .padding(Padding {
+                bottom: ((DOCK_SURFACE.1 + 4) as f32 - slide).max(0.0),
+                left: left as f32,
+                ..Padding::ZERO
+            })
             .into(),
         PanelKind::Ws { left } => container(absorb(ws_menu(s)))
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::Start)
             .align_y(Alignment::Start)
-            .padding(Padding { top: BAR_H as f32, left: left as f32, ..Padding::ZERO })
+            .padding(Padding { top: (BAR_H as f32 - slide).max(0.0), left: left as f32, ..Padding::ZERO })
             .into(),
     };
     stack![catcher, overlay].width(Length::Fill).height(Length::Fill).into()

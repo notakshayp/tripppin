@@ -768,7 +768,7 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
         let msg = if l.apps.is_empty() { "LOOKING FOR APPS…" } else { "NOTHING INSTALLED MATCHES" };
         container(kit::mono(msg, 11.0, fade(p.dim, t))).padding(12).into()
     } else {
-        scrollable(grid).id(scroll_id()).width(Length::Fill).height(Length::Fill).into()
+        crate::elastic::elastic(scrollable(grid).id(scroll_id()).width(Length::Fill).height(Length::Fill)).into()
     };
 
     let head = row![
