@@ -747,6 +747,8 @@ pub struct ServerInfo {
     pub caps: Capabilities,
     /// It is another server (a cloud key or the person's own), not the model on this computer.
     pub remote: bool,
+    /// Requests the server works on at once (llama.cpp's `total_slots`; 1 when unknown).
+    pub slots: usize,
 }
 
 impl ServerInfo {
@@ -756,14 +758,14 @@ impl ServerInfo {
     }
 
     fn local(loading: bool, caps: Capabilities) -> Self {
-        ServerInfo { loading, context: caps.context, caps, remote: false }
+        ServerInfo { loading, context: caps.context, caps, remote: false, slots: 1 }
     }
 }
 
 /// Another server (a cloud key) is assumed ready, with the chosen model's own abilities.
 pub fn remote_info(e: &Endpoint) -> ServerInfo {
     let caps = e.caps();
-    ServerInfo { loading: false, context: caps.context, caps, remote: true }
+    ServerInfo { loading: false, context: caps.context, caps, remote: true, slots: 4 }
 }
 
 /// The harness mode in use, as a word for the screen ("SMALL" or "LARGE"). For a cloud model
@@ -828,7 +830,9 @@ fn parse_props(props: &serde_json::Value) -> ServerInfo {
         reasoning: false,
         source: if n_ctx.is_some() { Source::Reported } else { Source::Assumed },
     };
-    ServerInfo::local(props.get("is_sleeping").and_then(|v| v.as_bool()).unwrap_or(false), caps)
+    let mut info = ServerInfo::local(props.get("is_sleeping").and_then(|v| v.as_bool()).unwrap_or(false), caps);
+    info.slots = props.get("total_slots").and_then(|n| n.as_u64()).map_or(1, |n| n.max(1) as usize);
+    info
 }
 
 /// Token counts in a streamed chunk: llama.cpp's `timings` (with its own cache count) or the

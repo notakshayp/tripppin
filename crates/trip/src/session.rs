@@ -86,6 +86,9 @@ pub struct Session {
     /// Skills the model loaded (`load_skill`): their tools stay offered for the session.
     #[serde(default)]
     pub skills: Vec<String>,
+    /// Sub-agents started so far (`spawn_agent`), to number the next.
+    #[serde(default)]
+    pub agents: usize,
 }
 
 /// One compaction: when, how much it saved and what went.
