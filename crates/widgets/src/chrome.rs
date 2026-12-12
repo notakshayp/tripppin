@@ -8,6 +8,7 @@
 
 use crate::grid::{self, Cells, Zone};
 use crate::host::{self, Host};
+use crate::policy;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use gtk4_layer_shell::{Layer, LayerShell};
@@ -20,6 +21,30 @@ use webkit6::{WebView, glib};
 
 /// The strip's height and the corner's size, in pixels.
 const STRIP: i32 = 18;
+
+thread_local! {
+    /// The strip labels with their titles, so a change of Letter case can redraw them.
+    static LABELS: RefCell<Vec<(gtk::glib::WeakRef<gtk::Label>, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn upper() -> bool {
+    policy::upper_of(&std::fs::read_to_string(trip::paths::config_dir().join("appearance.json")).unwrap_or_default())
+}
+
+fn cased(title: &str) -> String {
+    if upper() { title.to_uppercase() } else { title.to_string() }
+}
+
+/// Sets every strip label to the saved Letter case.
+pub fn recase() {
+    LABELS.with(|l| {
+        l.borrow_mut().retain(|(w, t)| {
+            let Some(w) = w.upgrade() else { return false };
+            w.set_text(&cased(t));
+            true
+        })
+    });
+}
 const GRIP: i32 = 14;
 
 /// The pointer's place on the screen, from Hyprland.
@@ -51,9 +76,9 @@ pub fn screen_cells(host: &Host, win: &gtk::Window) -> (i32, i32) {
             let cols = g.width() / c;
             let rows = g.height() / c;
             let reserved_bottom = (b.rows as i32 - b.bottom_cell).max(0);
-            (cols, (rows - reserved_bottom).max(b.top_cell + trip::webwidget::MIN_H as i32))
+            (cols, (rows - reserved_bottom).max(b.top_cell + trip::webwidget::MIN_H as i32).max(host.bottom()))
         }
-        _ => (b.cols as i32, b.bottom_cell),
+        _ => (b.cols as i32, host.bottom()),
     }
 }
 
@@ -75,7 +100,8 @@ pub fn wrap(host: &Rc<Host>, id: &str, title: &str, win: &gtk::Window, view: &We
     strip.set_halign(gtk::Align::Fill);
     strip.set_valign(gtk::Align::Start);
     strip.set_size_request(-1, STRIP);
-    let label = gtk::Label::new(Some(&title.to_uppercase()));
+    let label = gtk::Label::new(Some(&cased(title)));
+    LABELS.with(|l| l.borrow_mut().push((label.downgrade(), title.to_string())));
     label.set_hexpand(true);
     label.set_xalign(0.0);
     label.add_css_class("tw-striptext");

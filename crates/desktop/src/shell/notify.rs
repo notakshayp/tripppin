@@ -212,6 +212,19 @@ mod bus {
     }
 }
 
+/// "Restart to finish updating", after an update touched the kernel, libc, init, graphics, the
+/// compositor or Tripppin itself (the Updates page has the restart key).
+pub(crate) fn restart_note(t: i64) -> Note {
+    Note {
+        t,
+        src: "SYSTEM · RESTART".into(),
+        body: trip::autoupdate::RESTART_NOTE.into(),
+        action: Some("RESTART".into()),
+        cmd: Some("tripppin-desktop settings updates".into()),
+        tone: Some("signal".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

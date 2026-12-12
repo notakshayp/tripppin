@@ -1,14 +1,15 @@
 //! The building blocks every screen is made of, drawn the Industrial way: square corners,
 //! hairline borders, small monospace labels, square status lights, keys instead of pills.
 
-use crate::theme::{self, LABEL, LABEL_BOLD, Palette, UI, UI_BOLD};
+use crate::theme::Caps;
+use crate::theme::{self, Palette, label_bold, label_font, ui, ui_bold};
 use iced::widget::{Space, button, column, container, mouse_area, row, svg, text, tooltip};
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Subscription, Task, Vector, keyboard,
     window,
 };
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub type El<'a, M> = Element<'a, M>;
 
@@ -22,24 +23,24 @@ fn border(color: Color) -> Border {
 
 /// A small uppercase monospace label: "W.01 — CHROME", "SIGNAL COLOUR".
 pub fn label<'a, M: 'a>(s: impl ToString, p: &'static Palette) -> El<'a, M> {
-    text(s.to_string().to_uppercase()).font(LABEL).size(crate::theme::T_LABEL).color(p.muted).into()
+    text(s.to_string().caps()).font(label_font()).size(crate::theme::T_LABEL).color(p.muted).into()
 }
 
 pub fn label_c<'a, M: 'a>(s: impl ToString, c: Color) -> El<'a, M> {
-    text(s.to_string().to_uppercase()).font(LABEL).size(crate::theme::T_LABEL).color(c).into()
+    text(s.to_string().caps()).font(label_font()).size(crate::theme::T_LABEL).color(c).into()
 }
 
 /// Body text, and a heading.
 pub fn body<'a, M: 'a>(s: impl ToString, p: &'static Palette) -> El<'a, M> {
-    text(s.to_string()).font(UI).size(theme::T_BODY).line_height(theme::LINE).color(p.text).into()
+    text(s.to_string()).font(ui()).size(theme::T_BODY).line_height(theme::LINE).color(p.text).into()
 }
 
 pub fn heading<'a, M: 'a>(s: impl ToString, size: f32, p: &'static Palette) -> El<'a, M> {
-    text(s.to_string()).font(UI_BOLD).size(size).color(p.text).into()
+    text(s.to_string()).font(ui_bold()).size(size).color(p.text).into()
 }
 
 pub fn mono<'a, M: 'a>(s: impl ToString, size: f32, c: Color) -> El<'a, M> {
-    text(s.to_string()).font(LABEL).size(size).color(c).into()
+    text(crate::theme::shown(s.to_string())).font(label_font()).size(size).color(c).into()
 }
 
 /// A square status light.
@@ -110,16 +111,16 @@ fn key_with_icon<'a, M: Clone + 'a>(
         Key::Ghost => (Color::TRANSPARENT, p.text, p.line_strong),
     };
     let fg = if on.is_none() { p.dim } else { fg };
-    let font = if kind == Key::Ghost { LABEL } else { LABEL_BOLD };
+    let font = if kind == Key::Ghost { label_font() } else { label_bold() };
     let mut face = row![].spacing(8).align_y(Alignment::Center);
     if let Some(i) = i {
         face = face.push(icon(i, 15.0, fg));
     }
     if !s.is_empty() {
-        face = face.push(text(s.to_uppercase()).font(font).size(crate::theme::T_LABEL).color(fg));
+        face = face.push(text(s.caps()).font(font).size(crate::theme::T_LABEL).color(fg));
     }
     button(face)
-        .padding(Padding::from(if s.is_empty() { [10, 11] } else { [10, 18] }))
+        .padding(Padding::from(if s.is_empty() { [10, 12] } else { [10, 16] }))
         .style(move |_, status| {
             let (bg, fg, line) = match status {
                 button::Status::Disabled => {
@@ -400,13 +401,14 @@ pub fn icon<'a, M: 'a>(i: Icon, size: f32, c: Color) -> El<'a, M> {
 
 /// A tooltip in the Industrial style: inset ground, hairline, 12 px mono.
 pub fn tip<'a, M: 'a>(content: impl Into<El<'a, M>>, label: impl ToString, p: &'static Palette) -> El<'a, M> {
-    let words = container(text(label.to_string()).font(LABEL).size(theme::T_LABEL).color(p.text))
-        .padding(Padding::from([6, 10]))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.inset)),
-            border: border(p.line_strong),
-            ..Default::default()
-        });
+    let words =
+        container(text(crate::theme::shown(label.to_string())).font(label_font()).size(theme::T_LABEL).color(p.text))
+            .padding(Padding::from([6, 10]))
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.inset)),
+                border: border(p.line_strong),
+                ..Default::default()
+            });
     tooltip(content, words, tooltip::Position::Bottom).gap(6).into()
 }
 
@@ -440,72 +442,21 @@ pub fn icon_button<'a, M: Clone + 'a>(i: Icon, label: impl ToString, on: Option<
 
 // --- windows ---
 
-/// What the strip's keys ask of the window.
+/// What an app asks of its window (the shell's strip does the rest: move, minimise, full screen).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Win {
     Close,
-    /// The `_` key.
-    Minimise,
-    /// The square key: true full screen, or back from it.
-    Full,
-    /// Double-click on the strip: maximise inside the desktop, or restore.
-    Toggle,
-    /// Press on the strip: start moving the window.
-    Drag,
-    /// Esc: leave full screen.
+    /// Esc.
     Escape,
     /// The tiny-window tile was clicked: maximise and focus.
     Expand,
 }
 
-/// Where the window is: tiled, maximised (fills the work area, bar and dock stay, border shows)
-/// or full screen (edge to edge).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WinState {
-    Tiled,
-    Maximised,
-    Full,
+/// Brings this program's window to the front and gives it the keyboard.
+pub fn focus_self() {
+    hypr(&["focuswindow", &format!("pid:{}", std::process::id())]);
 }
 
-static WIN_STATE: AtomicU8 = AtomicU8::new(0);
-static WIN_BEFORE_FULL: AtomicU8 = AtomicU8::new(0);
-
-fn to_u8(s: WinState) -> u8 {
-    match s {
-        WinState::Tiled => 0,
-        WinState::Maximised => 1,
-        WinState::Full => 2,
-    }
-}
-
-fn from_u8(n: u8) -> WinState {
-    match n {
-        1 => WinState::Maximised,
-        2 => WinState::Full,
-        _ => WinState::Tiled,
-    }
-}
-
-pub fn win_state() -> WinState {
-    from_u8(WIN_STATE.load(Ordering::Relaxed))
-}
-
-/// The next state for a request, given the state now and the one before full screen.
-pub fn next_state(now: WinState, before_full: WinState, w: Win) -> Option<WinState> {
-    match (w, now) {
-        (Win::Toggle, WinState::Tiled) => Some(WinState::Maximised),
-        (Win::Toggle, WinState::Maximised) => Some(WinState::Tiled),
-        (Win::Toggle, WinState::Full) | (Win::Full, WinState::Full) | (Win::Escape, WinState::Full) => {
-            Some(before_full)
-        }
-        (Win::Full, _) => Some(WinState::Full),
-        _ => None,
-    }
-}
-
-/// Hyprland: `fullscreenstate <internal> <client>` sets the state of the focused window.
-/// 1 = maximise (fills the work area; layer-shell bar and dock stay, gaps and border remain),
-/// 2 = true full screen, 0 = back to tiled. Minimise parks it silently on a special workspace.
 fn hypr(args: &[&str]) {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     std::thread::spawn(move || {
@@ -518,41 +469,14 @@ fn hypr(args: &[&str]) {
     });
 }
 
-/// Brings this program's window to the front and gives it the keyboard.
-pub fn focus_self() {
-    hypr(&["focuswindow", &format!("pid:{}", std::process::id())]);
-}
-
-/// Does what a window key asks. Close and Drag go through iced; the rest through Hyprland.
 pub fn win_task<M: Send + 'static>(w: Win) -> Task<M> {
     match w {
         Win::Close => iced::exit(),
-        Win::Drag => window::latest().and_then(window::drag),
         Win::Expand => {
-            WIN_STATE.store(to_u8(WinState::Maximised), Ordering::Relaxed);
             hypr(&["fullscreenstate", "1", "0"]);
             Task::none()
         }
-        Win::Minimise => {
-            hypr(&["movetoworkspacesilent", "special:minimized"]);
-            Task::none()
-        }
-        Win::Toggle | Win::Full | Win::Escape => {
-            let now = win_state();
-            let before = from_u8(WIN_BEFORE_FULL.load(Ordering::Relaxed));
-            if let Some(next) = next_state(now, before, w) {
-                if next == WinState::Full {
-                    WIN_BEFORE_FULL.store(to_u8(now), Ordering::Relaxed);
-                }
-                WIN_STATE.store(to_u8(next), Ordering::Relaxed);
-                match next {
-                    WinState::Tiled => hypr(&["fullscreenstate", "0", "0"]),
-                    WinState::Maximised => hypr(&["fullscreenstate", "1", "0"]),
-                    WinState::Full => hypr(&["fullscreenstate", "2", "2"]),
-                }
-            }
-            Task::none()
-        }
+        Win::Escape => Task::none(),
     }
 }
 
@@ -570,63 +494,21 @@ pub fn win_events() -> Subscription<WinEvent> {
         iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::Escape),
             ..
-        }) if status == iced::event::Status::Ignored && win_state() == WinState::Full => Some(WinEvent::Escape),
+        }) if status == iced::event::Status::Ignored => Some(WinEvent::Escape),
         _ => None,
     })
 }
 
-/// The strip at the top of every window: number, name, and square window keys. Focused it is
-/// signal-coloured, otherwise a neutral raised panel. Press and drag moves the window;
-/// double-click maximises or restores.
-pub fn title_strip<'a, M: Clone + 'a>(
-    number: usize,
-    name: &str,
-    focused: bool,
-    on: fn(Win) -> M,
-    p: &'static Palette,
-) -> El<'a, M> {
-    let (bg, fg) = if focused { (p.signal, p.on_signal) } else { (p.raised, p.text) };
-    let title =
-        text(format!("W.{number:02} — {}", name.to_uppercase())).font(LABEL_BOLD).size(theme::T_LABEL).color(fg);
-    let wkey = |i: Icon, tip_text: &'static str, w: Win| {
-        let b = button(container(icon(i, 14.0, fg)).center(Length::Fill))
-            .width(34)
-            .height(34)
-            .padding(0)
-            .style(move |_, status| button::Style {
-                background: matches!(status, button::Status::Hovered)
-                    .then_some(Background::Color(Color { a: 0.15, ..p.shadow })),
-                text_color: fg,
-                ..Default::default()
-            })
-            .on_press(on(w));
-        tip(b, tip_text, p)
-    };
-    let full = win_state() == WinState::Full;
-    let drag = mouse_area(
-        container(row![Space::new().width(10), title].align_y(Alignment::Center))
-            .width(Length::Fill)
-            .height(34)
-            .center_y(34),
-    )
-    .on_press(on(Win::Drag))
-    .on_double_click(on(Win::Toggle));
-    container(
-        row![
-            drag,
-            wkey(Icon::Minimise, "Minimise", Win::Minimise),
-            wkey(
-                if full { Icon::Restore } else { Icon::Maximise },
-                if full { "Restore" } else { "Full screen" },
-                Win::Full
-            ),
-            wkey(Icon::Close, "Close", Win::Close),
-        ]
-        .align_y(Alignment::Center)
-        .height(34),
-    )
-    .style(move |_| container::Style { background: Some(Background::Color(bg)), ..Default::default() })
-    .into()
+/// How much of an app's top bar the shell's window strip covers: it slides down over the top
+/// right corner, 6 px in from the edge and inside a 40 px bar.
+pub const STRIP_ROOM: f32 = STRIP_W as f32 + 12.0;
+/// The window strip's width (the shell draws it; apps keep room for it).
+pub const STRIP_W: u32 = 244;
+
+/// The end of an app's top bar, kept clear for the window strip so no control sits under it.
+/// It draws nothing: the bar's own background shows through.
+pub fn strip_room<'a, M: 'a>() -> El<'a, M> {
+    iced::widget::Space::new().width(STRIP_ROOM).into()
 }
 
 /// Below this the window shows only its tile (see `tiny`).
@@ -675,7 +557,7 @@ pub fn spec_row<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette
     }
     column![
         row![
-            container(label(k, p)).width(220).padding(Padding::from([22, 32])),
+            container(label(k, p)).width(224).padding(Padding::from([24, 32])),
             container(v).width(Length::Fill).padding(Padding::from([theme::ROW_V, 0.0]))
         ]
         .align_y(Alignment::Center),
@@ -692,17 +574,6 @@ mod tests {
     fn ellipsis() {
         assert_eq!(ellipsize("short", 10), "short");
         assert_eq!(ellipsize("a long sentence here", 10), "a long...");
-    }
-
-    #[test]
-    fn states() {
-        use WinState::*;
-        assert_eq!(next_state(Tiled, Tiled, Win::Toggle), Some(Maximised));
-        assert_eq!(next_state(Maximised, Tiled, Win::Toggle), Some(Tiled));
-        assert_eq!(next_state(Maximised, Tiled, Win::Full), Some(Full));
-        assert_eq!(next_state(Full, Maximised, Win::Escape), Some(Maximised));
-        assert_eq!(next_state(Full, Maximised, Win::Toggle), Some(Maximised));
-        assert_eq!(next_state(Tiled, Tiled, Win::Escape), None);
     }
 
     #[test]

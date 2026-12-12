@@ -201,6 +201,23 @@ fn base_tools() -> Value {
         {
             "type": "function",
             "function": {
+                "name": "spawn_agent",
+                "description": "Start a sub-agent on a self-contained task; several in one reply run in parallel. \
+    You get back its short summary.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": { "type": "string", "description": "The whole task, self-contained." },
+                        "tools": { "type": "string", "description": "Optional: the tools it may use, space separated." },
+                        "budget": { "type": "integer", "description": "Optional: most tokens it may use." }
+                    },
+                    "required": ["prompt"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
                 "name": "note",
                 "description": "Write a short note in your task notebook: a fact you found, what worked or what \
     failed. The notebook is shown to you at every step, even after old messages are dropped, so note anything \
@@ -288,7 +305,7 @@ fn base_tools() -> Value {
     ])
 }
 
-const TOOL_NAMES: &str = "reply, exec, job_wait, job_output, job_stop, plan, done, blocked, research, note, store_search, store_install, \
+const TOOL_NAMES: &str = "reply, exec, job_wait, job_output, job_stop, plan, done, blocked, research, spawn_agent, note,store_search, store_install, \
 read_file, write_file, edit_file, load_skill, web_search, web_read, pkg_search, pkg_add, pkg_remove, sys_info, list_files, service, \
 widget_create, widget_update, widget_remove, widget_list, widget_read, widget_reload, widget_logs, calendar_add, setting and model_switch";
 
@@ -331,6 +348,12 @@ pub enum Action {
     /// A question for a helper with its own context.
     Research {
         question: String,
+    },
+    /// A sub-agent: its task, the tools it may use (empty: the usual set) and its tokens.
+    Spawn {
+        prompt: String,
+        tools: Vec<String>,
+        budget: usize,
     },
     StoreSearch {
         query: String,
@@ -497,6 +520,24 @@ pub fn verify(call: &ToolCall) -> Result<Action, String> {
         }
         "reply" => Ok(Action::Reply { message: text("message", false)? }),
         "research" => Ok(Action::Research { question: text("question", false)? }),
+        "spawn_agent" => {
+            let prompt = text("prompt", false)?;
+            let tools: Vec<String> = match args.get("tools") {
+                Some(Value::String(s)) => s.split([' ', ',']).filter(|w| !w.is_empty()).map(String::from).collect(),
+                Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).map(String::from).collect(),
+                _ => Vec::new(),
+            };
+            let known = tools_named(&[]);
+            if let Some(bad) = tools.iter().find(|t| !known.iter().any(|k| k["function"]["name"] == t.as_str())) {
+                return Err(format!("there's no tool called \"{bad}\". The tools are {TOOL_NAMES}."));
+            }
+            let budget = match args.get("budget") {
+                Some(Value::Number(n)) => n.as_u64().map_or(SUB_TOKENS, |n| n as usize),
+                Some(Value::String(s)) => s.trim().parse().unwrap_or(SUB_TOKENS),
+                _ => SUB_TOKENS,
+            };
+            Ok(Action::Spawn { prompt, tools, budget: budget.clamp(4_000, SUB_TOKENS_MAX) })
+        }
         "note" => Ok(Action::Note { text: text("text", false)? }),
         "store_search" => Ok(Action::StoreSearch { query: text("query", false)? }),
         "store_install" => {
@@ -534,6 +575,7 @@ fn example(tool: &str) -> &'static str {
         "blocked" => r#"{"step": 2, "reason": "there's no internet connection"}"#,
         "reply" => r#"{"message": "Chromium is installed and open."}"#,
         "research" => r#"{"question": "which Alpine package provides the Chromium browser?"}"#,
+        "spawn_agent" => r#"{"prompt": "find the five largest files in ~/Downloads", "tools": "exec list_files"}"#,
         _ => r#"{"command": "ls -la ~"}"#,
     }
 }
@@ -579,6 +621,12 @@ pub trait Ui {
     fn result(&mut self, _text: &str) {}
     /// The next step's command, query or path in full (`step` gets it cut to one line).
     fn full_detail(&mut self, _full: &str) {}
+    /// A piece of the model's working as it streams: its reasoning, or the text it writes beside
+    /// a tool call. Not the answer (that comes through `text`).
+    fn reasoning(&mut self, _piece: &str) {}
+    /// The model server failed (`status`, 0 for a dropped connection); trying again in `secs`.
+    /// `waiting` hears the same in words.
+    fn retrying(&mut self, _secs: u64, _status: u16) {}
 }
 
 /// How a task ended.
@@ -593,7 +641,17 @@ pub struct Done {
 /// session records every step and is saved as it goes; a request that fails leaves no
 /// half-finished tool turns in the conversation.
 pub fn run(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui) -> Result<Done> {
-    let result = work(session, cancel, ui, &Profile::main());
+    run_with(session, cancel, ui, &[])
+}
+
+/// `run`, offering only the tools named in `only` (and the ones every task needs), or the
+/// usual set when it is empty. A Tripper with a tool list runs this way.
+pub fn run_with(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, only: &[String]) -> Result<Done> {
+    let mut profile = Profile::main();
+    if !only.is_empty() {
+        profile.tools = Some(Value::Array(tools_named(only)));
+    }
+    let result = work(session, cancel, ui, &profile);
     model::set_override(None);
     match &result {
         Ok(done) => session.finish(Ok(&done.answer)),
@@ -613,11 +671,15 @@ struct Profile {
     tools: Option<Value>,
     max_steps: usize,
     helpers: bool,
+    /// How deep in sub-agents this loop is: 0 for the main agent.
+    depth: usize,
+    /// Tokens read and written before it must answer (sub-agents only).
+    tokens: Option<usize>,
 }
 
 impl Profile {
     fn main() -> Self {
-        Profile { tools: None, max_steps: MAX_STEPS, helpers: true }
+        Profile { tools: None, max_steps: MAX_STEPS, helpers: true, depth: 0, tokens: None }
     }
 
     fn research() -> Self {
@@ -628,7 +690,363 @@ impl Profile {
                 all.iter().filter(|t| keep.contains(&t["function"]["name"].as_str().unwrap_or(""))).cloned().collect()
             })
             .unwrap_or_default();
-        Profile { tools: Some(Value::Array(tools)), max_steps: RESEARCH_STEPS, helpers: false }
+        Profile {
+            tools: Some(Value::Array(tools)),
+            max_steps: RESEARCH_STEPS,
+            helpers: false,
+            depth: MAX_DEPTH,
+            tokens: None,
+        }
+    }
+
+    fn sub(spec: &Spec, depth: usize) -> Self {
+        let mut only = spec.tools.clone();
+        if depth < MAX_DEPTH && !only.is_empty() {
+            only.push("spawn_agent".into());
+        }
+        let tools = (!only.is_empty()).then(|| Value::Array(tools_named(&only)));
+        Profile { tools, max_steps: SUB_STEPS, helpers: false, depth, tokens: Some(spec.budget) }
+    }
+}
+
+/// Every tool's schema (with `load_skill`), or only those named in `only` plus the ones every
+/// task needs.
+fn tools_named(only: &[String]) -> Vec<Value> {
+    let always = ["reply", "plan", "done", "note"];
+    let mut all: Vec<Value> = tools().as_array().cloned().unwrap_or_default();
+    all.push(crate::skills::schema());
+    if only.is_empty() {
+        return all;
+    }
+    all.into_iter()
+        .filter(|t| {
+            let n = t["function"]["name"].as_str().unwrap_or("");
+            always.contains(&n) || only.iter().any(|o| o == n)
+        })
+        .collect()
+}
+
+/// Sub-agents: at most this deep (a sub-agent may start its own, once)…
+const MAX_DEPTH: usize = 2;
+/// …this many working at once (fewer when the local server has fewer slots)…
+const MAX_PARALLEL: usize = 4;
+/// …this many started from one reply…
+const MAX_SPAWN: usize = 8;
+/// …and steps and tokens each, unless the call asks for another budget.
+const SUB_STEPS: usize = 24;
+const SUB_TOKENS: usize = 60_000;
+const SUB_TOKENS_MAX: usize = 400_000;
+
+/// What a `spawn_agent` call asked for.
+struct Spec {
+    prompt: String,
+    tools: Vec<String>,
+    budget: usize,
+}
+
+/// How many sub-agents work at once across tripd, and whether this thread holds a place.
+static ACTIVE: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static FREED: std::sync::Condvar = std::sync::Condvar::new();
+thread_local! {
+    static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sub-agents the model server can work on at once: up to four for a cloud, the local
+/// llama.cpp server's slots (one by default) so they take turns there.
+fn agent_limit() -> usize {
+    let info = model::server_info();
+    if info.remote { MAX_PARALLEL } else { info.slots.clamp(1, MAX_PARALLEL) }
+}
+
+/// A place among the sub-agents working at once; given back when dropped.
+struct Slot;
+
+impl Slot {
+    /// Waits for a place; `None` when the task is stopped first.
+    fn take(limit: usize, cancel: &AtomicBool) -> Option<Slot> {
+        let mut n = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        while *n >= limit {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            n = FREED.wait_timeout(n, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        *n += 1;
+        HOLDING.with(|h| h.set(true));
+        Some(Slot)
+    }
+
+    fn give_back() {
+        let mut n = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        *n = n.saturating_sub(1);
+        FREED.notify_all();
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        HOLDING.with(|h| h.set(false));
+        Slot::give_back();
+    }
+}
+
+/// What a sub-agent's thread tells the loop that started it.
+enum Sub {
+    /// One finished step: its events, sent together so parallel agents' steps never mix.
+    Group(usize, Vec<Piece>),
+    Waiting(usize, String),
+    Confirm(usize, String, String, crate::tools::Confirm, std::sync::mpsc::Sender<crate::tools::Decision>),
+    /// Agent `n`, for call `i`, finished: its answer (or why not) and the tokens it used.
+    Done(usize, usize, Result<String, String>, u64),
+}
+
+impl Sub {
+    fn agent(&self) -> usize {
+        match self {
+            Sub::Group(n, _) | Sub::Waiting(n, _) | Sub::Confirm(n, ..) | Sub::Done(n, ..) => *n,
+        }
+    }
+}
+
+enum Piece {
+    Step(String, String, String),
+    Output(String),
+    Result(String),
+    Done(bool),
+}
+
+/// A sub-agent's `Ui`: each step is held until it ends, then sent as one group.
+struct SubUi {
+    n: usize,
+    tx: std::sync::mpsc::Sender<Sub>,
+    buf: Vec<Piece>,
+    full: String,
+    out: usize,
+}
+
+impl SubUi {
+    fn flush(&mut self) {
+        if !self.buf.is_empty() {
+            let _ = self.tx.send(Sub::Group(self.n, std::mem::take(&mut self.buf)));
+        }
+        self.out = 0;
+    }
+}
+
+impl Ui for SubUi {
+    fn text(&mut self, _piece: &str) {}
+    fn step(&mut self, label: &str, detail: &str) {
+        self.flush();
+        self.buf.push(Piece::Step(label.into(), detail.into(), std::mem::take(&mut self.full)));
+    }
+    fn output(&mut self, line: &str) {
+        if !self.buf.is_empty() && self.out < 20_000 {
+            self.out += line.len();
+            self.buf.push(Piece::Output(line.into()));
+        }
+    }
+    fn note(&mut self, _text: &str) {}
+    fn step_done(&mut self, ok: bool) {
+        self.buf.push(Piece::Done(ok));
+        self.flush();
+    }
+    fn thinking(&mut self) {
+        let _ = self.tx.send(Sub::Waiting(self.n, "thinking".into()));
+    }
+    fn waiting(&mut self, what: &str) {
+        let _ = self.tx.send(Sub::Waiting(self.n, what.into()));
+    }
+    fn full_detail(&mut self, full: &str) {
+        self.full = full.into();
+    }
+    fn result(&mut self, text: &str) {
+        self.buf.push(Piece::Result(text.into()));
+    }
+    fn confirm(&mut self, label: &str, detail: &str, req: &crate::tools::Confirm) -> crate::tools::Decision {
+        self.flush();
+        let (tx, rx) = std::sync::mpsc::channel();
+        if self.tx.send(Sub::Confirm(self.n, label.into(), detail.into(), req.clone(), tx)).is_err() {
+            return crate::tools::Decision::Deny;
+        }
+        rx.recv().unwrap_or(crate::tools::Decision::Deny)
+    }
+}
+
+/// The label a sub-agent's step is shown under: "agent 2 · exec".
+pub fn sub_label(n: usize, label: &str) -> String {
+    format!("agent {n} · {label}")
+}
+
+/// Runs the sub-agents one reply asked for, each in its own thread and session, at most
+/// `agent_limit` at a time. Their steps show on `ui` (and in `session`) under their number as
+/// they finish; returns each call's result for the model, by call index.
+fn run_agents(
+    specs: Vec<(usize, Spec)>,
+    session: &mut Session,
+    cancel: &AtomicBool,
+    ui: &mut dyn Ui,
+    depth: usize,
+) -> HashMap<usize, String> {
+    let limit = agent_limit();
+    let mut results = HashMap::new();
+    let numbered: Vec<(usize, usize, Spec)> = specs
+        .into_iter()
+        .map(|(i, s)| {
+            session.agents += 1;
+            (session.agents, i, s)
+        })
+        .collect();
+    for (n, _, s) in &numbered {
+        let label = format!("agent {n}");
+        ui.full_detail(&s.prompt);
+        show_step(ui, &label, &s.prompt);
+        ui.step_done(true);
+        session.step_started(&label, &s.prompt);
+        session.step_finished(Some(true), "");
+    }
+    crate::diag::log("agent", "SPAWN", &format!("agents={} depth={depth}", numbered.len()), &format!("limit={limit}"));
+    // A sub-agent that starts its own gives its place to them while it waits.
+    let held = HOLDING.with(|h| h.get());
+    if held {
+        Slot::give_back();
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<Sub>();
+    std::thread::scope(|scope| {
+        for (n, i, spec) in &numbered {
+            let tx = tx.clone();
+            let (n, i) = (*n, *i);
+            scope.spawn(move || {
+                let Some(_slot) = Slot::take(limit, cancel) else {
+                    let _ = tx.send(Sub::Done(n, i, Err("stopped".into()), 0));
+                    return;
+                };
+                let mut sub = Session::new("agent");
+                sub.ephemeral = true;
+                sub.ask(&format!(
+                    "You are a sub-agent: another agent handed you this task and sees only your reply. Do it, then \
+reply with a short summary of the result (under 150 words): the facts, numbers and paths it needs.\n\nTask: {}",
+                    spec.prompt
+                ));
+                let mut sui = SubUi { n, tx: tx.clone(), buf: Vec::new(), full: String::new(), out: 0 };
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    work(&mut sub, cancel, &mut sui, &Profile::sub(spec, depth))
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("it crashed")));
+                sui.flush();
+                let tokens = sub.prompt_tokens + sub.completion_tokens;
+                let _ = tx.send(Sub::Done(n, i, r.map(|d| d.answer).map_err(|e| format!("{e:#}")), tokens));
+            });
+        }
+        drop(tx);
+        let mut queue: std::collections::VecDeque<Sub> = Default::default();
+        let mut hold: Option<usize> = None;
+        let mut waiting: std::collections::BTreeMap<usize, String> = Default::default();
+        let mut open = numbered.len();
+        while open > 0 {
+            // A question to the person keeps that agent's next step right under it.
+            let pick = queue.iter().position(|m| hold.is_none_or(|h| m.agent() == h));
+            let msg = match pick {
+                Some(p) => queue.remove(p),
+                None => rx.recv().ok(),
+            };
+            let Some(msg) = msg else { break };
+            if pick.is_none() && hold.is_some_and(|h| msg.agent() != h) {
+                queue.push_back(msg);
+                continue;
+            }
+            match msg {
+                Sub::Group(n, pieces) => {
+                    hold = None;
+                    forward(n, pieces, session, ui);
+                }
+                Sub::Waiting(n, what) => {
+                    waiting.insert(n, what);
+                    let all: Vec<String> = waiting.iter().map(|(n, w)| format!("{n}: {}", one_line(w))).collect();
+                    ui.waiting(&clip_line(&format!("{} agents · {}", waiting.len(), all.join(" · "))));
+                }
+                Sub::Confirm(n, label, detail, req, answer) => {
+                    ui.full_detail(&detail);
+                    let d = ui.confirm(&sub_label(n, &label), &detail, &req);
+                    let _ = answer.send(d);
+                    hold = Some(n);
+                }
+                Sub::Done(n, i, r, tokens) => {
+                    hold = hold.filter(|h| *h != n);
+                    waiting.remove(&n);
+                    open -= 1;
+                    let label = sub_label(n, "result");
+                    let (ok, text) = match &r {
+                        Ok(a) => (true, a.clone()),
+                        Err(e) => (false, format!("Error: {e}")),
+                    };
+                    ui.full_detail(&text);
+                    show_step(ui, &label, &text);
+                    ui.result(&text);
+                    ui.step_done(ok);
+                    session.step_started(&label, &one_line(&text));
+                    session.step_finished(Some(ok), &text);
+                    let reply = match r {
+                        Ok(a) => format!("Agent {n} finished ({tokens} tokens): {a}"),
+                        Err(e) => format!("Error: agent {n} didn't finish: {e}"),
+                    };
+                    results.insert(i, reply);
+                }
+            }
+        }
+    });
+    if held {
+        // Wait for a place again before carrying on.
+        loop {
+            let mut n = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+            if *n < limit || cancel.load(Ordering::Relaxed) {
+                *n += 1;
+                break;
+            }
+            drop(FREED.wait_timeout(n, Duration::from_millis(200)));
+        }
+    }
+    results
+}
+
+/// A long line cut to fit the status bar.
+fn clip_line(s: &str) -> String {
+    let s: String = s.chars().take(160).collect();
+    s
+}
+
+/// Shows one finished step of agent `n` on `ui` and records it in `session`. Plan bookkeeping
+/// stays inside the agent.
+fn forward(n: usize, pieces: Vec<Piece>, session: &mut Session, ui: &mut dyn Ui) {
+    let mut output = String::new();
+    let mut shown = false;
+    for p in pieces {
+        match p {
+            Piece::Step(label, _, _) if matches!(label.as_str(), "plan" | "done") => return,
+            Piece::Step(label, detail, full) => {
+                if !full.is_empty() {
+                    ui.full_detail(&full);
+                }
+                let label = sub_label(n, &label);
+                ui.step(&label, &detail);
+                session.step_started(&label, if full.is_empty() { &detail } else { &full });
+                shown = true;
+            }
+            Piece::Output(line) => {
+                ui.output(&line);
+                output.push_str(&line);
+                output.push('\n');
+            }
+            Piece::Result(text) => {
+                ui.result(&text);
+                output = text;
+            }
+            Piece::Done(ok) => {
+                ui.step_done(ok);
+                if shown {
+                    session.step_finished(Some(ok), &output);
+                }
+            }
+        }
     }
 }
 
@@ -786,8 +1204,13 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &P
             tools.as_array().into_iter().flatten().filter(|t| t["function"]["name"] == "reply").cloned().collect(),
         );
         let tools_chars = tools.to_string().len();
-        let answer_now = watch.must_answer();
-        if answer_now && !watch.told_to_stop {
+        let spent = (session.prompt_tokens + session.completion_tokens) as usize;
+        let over_budget = profile.tokens.is_some_and(|max| spent >= max);
+        let answer_now = watch.must_answer() || over_budget;
+        if over_budget && !watch.told_to_stop {
+            watch.told_to_stop = true;
+            ui.note(&format!("used {spent} tokens of its budget; asking it to answer"));
+        } else if answer_now && !watch.told_to_stop {
             watch.told_to_stop = true;
             ui.note("the model seems stuck; asking it to say where it got to");
         }
@@ -862,10 +1285,38 @@ try asking for something smaller, or a model that writes more at once.",
             }
         }
         history.push(Message::assistant_calls(&reply.text, &calls));
+        // The sub-agents this reply asks for start together, in parallel, before the rest.
+        let specs: Vec<(usize, Spec)> = calls
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| match verify(c) {
+                Ok(Action::Spawn { prompt, tools, budget }) => Some((i, Spec { prompt, tools, budget })),
+                _ => None,
+            })
+            .take(MAX_SPAWN)
+            .collect();
+        let mut spawned = if specs.is_empty() || profile.depth >= MAX_DEPTH {
+            HashMap::new()
+        } else {
+            let r = run_agents(specs, session, cancel, ui, profile.depth + 1);
+            session.save();
+            r
+        };
         let mut broken = false;
         let mut answer: Option<String> = None;
-        for call in &calls {
+        for (ci, call) in calls.iter().enumerate() {
             let result = match verify(call) {
+                Ok(Action::Spawn { .. }) => match spawned.remove(&ci) {
+                    Some(r) => {
+                        watch.step(Some(!r.starts_with("Error")));
+                        watch.progress();
+                        r
+                    }
+                    None if profile.depth >= MAX_DEPTH => {
+                        "Error: sub-agents can't start more sub-agents this deep; do it yourself.".into()
+                    }
+                    None => format!("Error: at most {MAX_SPAWN} sub-agents from one reply; this one wasn't started."),
+                },
                 Ok(Action::Exec { command, .. }) if bump(&mut runs, &command) > MAX_REPEATS => {
                     ui.note(&format!("not running `{}` again; it already ran {MAX_REPEATS} times", one_line(&command)));
                     watch.step(Some(false));
@@ -1316,14 +1767,17 @@ fn ask(
             });
         }
         model::Event::Writing => ui.waiting("writing"),
-        model::Event::Retry { secs, status } => ui.waiting(&match status {
-            0 => format!("connection dropped; retrying in {secs}s"),
-            429 => format!("rate limited (429); retrying in {secs}s"),
-            s => format!("the model server is busy ({s}); retrying in {secs}s"),
-        }),
+        model::Event::Retry { secs, status } => {
+            ui.retrying(secs, status);
+            ui.waiting(&match status {
+                0 => format!("connection dropped; retrying in {secs}s"),
+                429 => format!("rate limited (429); retrying in {secs}s"),
+                s => format!("the model server is busy ({s}); retrying in {secs}s"),
+            })
+        }
         // The person hears from the model only through `reply`; text it writes beside a tool
-        // call is its own working, kept in the conversation but not shown.
-        model::Event::Text(_) => {}
+        // call is its own working, shown as the thinking trace.
+        model::Event::Text(t) | model::Event::Thought(t) => ui.reasoning(t),
     })?;
     if reply.usage.prompt > 0 {
         budget.learn(chars, reply.usage.prompt);
@@ -1561,6 +2015,7 @@ fn describe_action(action: &Action) -> (String, String) {
         Action::Blocked { step, reason } => ("blocked".into(), format!("step {step}: {reason}")),
         Action::Reply { message } => ("reply".into(), message.clone()),
         Action::Research { question } => ("research".into(), question.clone()),
+        Action::Spawn { prompt, .. } => ("agent".into(), prompt.clone()),
         Action::Done { step, check } => ("done".into(), format!("step {step}: {check}")),
         Action::StoreSearch { query } => ("store search".into(), query.clone()),
         Action::StoreInstall { id } => ("store install".into(), id.clone()),
@@ -1570,6 +2025,19 @@ fn describe_action(action: &Action) -> (String, String) {
         Action::LoadSkill { name } => ("skill".into(), name.clone()),
         Action::Ext { name, args } => crate::tools::describe(name, args),
     }
+}
+
+/// What the model is told when the person says no.
+const DENIED: &str = "Error: not run. The person said no. Don't try it again, and don't reach the same goal another way \
+(no other command, tool or workaround). Tell them what you wanted to do and ask what they'd like instead.";
+
+/// What the model is told when the person says no and what to do instead.
+fn denied_instead(note: &str) -> String {
+    format!(
+        "Error: not run. The person said no, and said what to do instead: \"{}\". Do that. Don't try what you \
+were going to do again, and don't reach the same goal another way (no other command, tool or workaround).",
+        note.trim()
+    )
 }
 
 /// Asks the person first when the call is risky. `Some` is the result to give the model when
@@ -1583,13 +2051,11 @@ fn approval(action: &Action, label: &str, detail: &str, ui: &mut dyn Ui) -> Opti
     }?;
     use crate::tools::Decision;
     match ui.confirm(label, detail, &req) {
-        Decision::Deny => Some(
-            "Error: not run. The person said no. Don't try the same thing again; tell them what you wanted to do \
-and ask what they'd like instead."
-                .to_string(),
-        ),
+        Decision::Deny => Some(DENIED.to_string()),
+        Decision::DenyInstead(note) if !note.trim().is_empty() => Some(denied_instead(&note)),
+        Decision::DenyInstead(_) => Some(DENIED.to_string()),
         Decision::AllowAlways => {
-            crate::tools::allow_always(req.kind);
+            crate::tools::allow_always(&req.pattern);
             None
         }
         Decision::Allow => None,
@@ -1605,7 +2071,8 @@ fn perform(action: &Action, cancel: &AtomicBool, ui: &mut dyn Ui) -> String {
         | Action::Blocked { .. }
         | Action::Reply { .. }
         | Action::LoadSkill { .. }
-        | Action::Research { .. } => "Noted.".into(),
+        | Action::Research { .. }
+        | Action::Spawn { .. } => "Noted.".into(),
         Action::Exec { command, wait_secs, background } => {
             show_step(ui, if *background { "exec in the background" } else { "exec" }, command);
             ui.waiting(&format!("running {}", one_line(command)));
@@ -2141,5 +2608,68 @@ mod tests {
         assert_eq!(read_file(path), "hello");
         assert!(read_file(dir.to_str().unwrap()).contains("is a folder"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn spawn_agent_reads_its_tools_and_budget() {
+        let a = verify(&call("spawn_agent", r#"{"prompt": "list ~", "tools": "exec, list_files", "budget": 9000}"#));
+        assert_eq!(
+            a,
+            Ok(Action::Spawn {
+                prompt: "list ~".into(),
+                tools: vec!["exec".into(), "list_files".into()],
+                budget: 9000
+            })
+        );
+        let a = verify(&call("spawn_agent", r#"{"prompt": "x", "budget": 99999999}"#)).unwrap();
+        assert_eq!(a, Action::Spawn { prompt: "x".into(), tools: vec![], budget: SUB_TOKENS_MAX });
+        assert!(
+            verify(&call("spawn_agent", r#"{"prompt": "x", "tools": "teleport"}"#)).unwrap_err().contains("teleport")
+        );
+        // A sub-agent with a tool list still has what every task needs, and can go one deeper.
+        let spec = Spec { prompt: "x".into(), tools: vec!["exec".into()], budget: 1 };
+        let names = |p: &Profile| -> Vec<String> {
+            let all = p.tools.as_ref().and_then(|t| t.as_array()).cloned().unwrap_or_default();
+            all.iter().map(|t| t["function"]["name"].as_str().unwrap_or("").to_string()).collect()
+        };
+        let one = names(&Profile::sub(&spec, 1));
+        assert!(["exec", "reply", "plan", "spawn_agent"].iter().all(|n| one.iter().any(|m| m == n)), "{one:?}");
+        assert!(!names(&Profile::sub(&spec, MAX_DEPTH)).iter().any(|m| m == "spawn_agent"));
+        assert_eq!(sub_label(2, "exec"), "agent 2 · exec");
+    }
+
+    #[test]
+    fn parallel_steps_are_forwarded_whole() {
+        #[derive(Default)]
+        struct Log(Vec<String>);
+        impl Ui for Log {
+            fn text(&mut self, _: &str) {}
+            fn step(&mut self, l: &str, _: &str) {
+                self.0.push(format!("step {l}"));
+            }
+            fn output(&mut self, line: &str) {
+                self.0.push(format!("out {line}"));
+            }
+            fn note(&mut self, _: &str) {}
+            fn step_done(&mut self, ok: bool) {
+                self.0.push(format!("done {ok}"));
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut a = SubUi { n: 1, tx: tx.clone(), buf: vec![], full: String::new(), out: 0 };
+        let mut b = SubUi { n: 2, tx, buf: vec![], full: String::new(), out: 0 };
+        a.step("exec", "ls");
+        b.step("read", "x");
+        a.output("one");
+        b.step_done(true);
+        a.step_done(false);
+        let mut s = Session::new("t");
+        s.ask("go");
+        let mut log = Log::default();
+        while let Ok(Sub::Group(n, pieces)) = rx.try_recv() {
+            forward(n, pieces, &mut s, &mut log);
+        }
+        assert_eq!(log.0, ["step agent 2 · read", "done true", "step agent 1 · exec", "out one", "done false"]);
+        assert_eq!(s.turns[0].steps.len(), 2);
     }
 }

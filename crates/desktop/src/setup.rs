@@ -3,7 +3,8 @@
 
 use crate::kit::{self, El, Key};
 use crate::settings::{ui, wifi};
-use crate::theme::{self, Mode, Palette, UI_BOLD};
+use crate::theme::Caps;
+use crate::theme::{self, Mode, Palette, ui_bold};
 use iced::widget::{column, container, row, text};
 use iced::{Alignment, Background, Length, Padding, Task};
 use trip::models::{self, LocalModel};
@@ -44,7 +45,6 @@ const KEYS: [(&str, &str, &str); 3] = [
 #[derive(Clone, Debug)]
 pub enum Msg {
     Look(Mode),
-    Win(kit::Win),
     Ev(kit::WinEvent),
     Go(usize),
     Wifi(wifi::Msg),
@@ -106,9 +106,15 @@ pub fn run(force: bool) -> anyhow::Result<()> {
     })
     .title("Set up Tripppin")
     .theme(|a: &App| theme::iced_theme_for(a.mode, a.signal))
-    .font(theme::INTER)
-    .font(theme::MONO)
-    .default_font(theme::UI)
+    .font(theme::INTER_REGULAR)
+    .font(theme::INTER_MEDIUM)
+    .font(theme::INTER_SEMIBOLD)
+    .font(theme::INTER_BOLD)
+    .font(theme::MONO_REGULAR)
+    .font(theme::MONO_MEDIUM)
+    .font(theme::MONO_BOLD)
+    .font(theme::MONO_EXTRABOLD)
+    .default_font(theme::ui())
     .window_size((1000.0, 680.0))
     .run()?;
     Ok(())
@@ -117,7 +123,6 @@ pub fn run(force: bool) -> anyhow::Result<()> {
 fn update(a: &mut App, m: Msg) -> Task<Msg> {
     match m {
         Msg::Look(m) => a.mode = m,
-        Msg::Win(w) => return kit::win_task(w),
         Msg::Ev(kit::WinEvent::Focus(f)) => a.focused = f,
         Msg::Ev(_) => {}
         Msg::Go(i) => a.step = i.min(STEPS.len() - 1),
@@ -178,8 +183,12 @@ fn view(a: &App) -> El<'_, Msg> {
         nav = nav.push(
             container(
                 row![
-                    text(format!("{:02}", i + 1)).font(theme::LABEL).size(theme::T_LABEL).color(p.dim).width(30),
-                    text(name.to_uppercase()).font(theme::LABEL).size(theme::T_LABEL).color(if on {
+                    text(crate::theme::shown(format!("{:02}", i + 1)))
+                        .font(theme::label_font())
+                        .size(theme::T_LABEL)
+                        .color(p.dim)
+                        .width(30),
+                    text(name.caps()).font(theme::label_font()).size(theme::T_LABEL).color(if on {
                         p.text
                     } else {
                         p.muted
@@ -207,7 +216,7 @@ fn view(a: &App) -> El<'_, Msg> {
     ]
     .padding(Padding::from([16, 32]));
     let body = column![
-        container(text(STEPS[a.step]).font(UI_BOLD).size(32).color(p.text)).padding(Padding::from([22, 32])),
+        container(text(STEPS[a.step]).font(ui_bold()).size(32).color(p.text)).padding(Padding::from([22, 32])),
         kit::rule(p.line),
         iced::widget::scrollable(page(a, p)).height(Length::Fill),
         kit::rule(p.line),
@@ -215,7 +224,7 @@ fn view(a: &App) -> El<'_, Msg> {
     ]
     .width(Length::Fill);
     let all = row![container(nav).padding(Padding { top: 8.0, ..Padding::ZERO }), kit::vrule(p.line), body];
-    container(column![kit::title_strip(0, "Set up", a.focused, Msg::Win, p), all])
+    container(all)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })

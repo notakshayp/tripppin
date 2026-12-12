@@ -46,14 +46,35 @@ need several searches.",
             "widget_remove",
             "widget_list",
         ],
-        "Use only these tools for widgets: never write their files or restart their host. After creating or \
-changing one, check widget_logs; fix what it reports with widget_update.",
+        "Use only these tools for widgets: never write their files or restart their host. widget_create and \
+widget_update check their own result and print it: errors, what each source returned, and a preview image path. \
+Fix every error with widget_update and read the check again. Run `trip check <name>` in exec to see it any time \
+(exit 0 fine, 1 errors). widget_logs shows errors from the running desktop.\n\
+Write a declarative widget (JSON, no code) unless you need logic. Example, a clock and disk bar: sources \
+[{\"name\":\"t\",\"builtin\":\"time\"},{\"name\":\"d\",\"cmd\":\"df / | awk 'NR==2{print $5}'\",\"every_secs\":60}], ui \
+{\"type\":\"col\",\"children\":[{\"type\":\"label\",\"text\":\"$t.hhmm\",\"size\":\"huge\"},{\"type\":\"bar\",\"value\":\"$d\"}]}. \
+A source runs one command or one https fetch (host in permissions.net) and returns text or JSON; use \"path\" \
+to pick a JSON field and \"format\": \"json\" or \"lines\". A script widget is plain JavaScript in a sandbox: \
+render(state, data) returns a ui node. There is NO DOM, DOMParser, document, window, fetch, timers or modules, so \
+turn RSS/XML/HTML into data with a command (for example sed or grep in a cmd source, printing one item per line \
+with format \"lines\") or a JSON endpoint, then lay the lines out with a list node. Test every command with exec \
+first.",
     ),
     (
         "system",
         "system info, files, services, settings (volume, brightness, Wi-Fi), the calendar, switching model",
         &["sys_info", "list_files", "service", "setting", "calendar_add", "model_switch"],
         "Prefer these typed tools over raw commands when one fits.",
+    ),
+    (
+        "agents",
+        "hand parts of a big task to sub-agents that work in parallel",
+        &["spawn_agent"],
+        "spawn_agent starts a sub-agent with its own memory on one self-contained part of the task. Put several \
+spawn_agent calls in one reply to run them in parallel (up to 4 at once; a local model takes them in turn). Each prompt \
+must say everything the agent needs, because it sees nothing else. Give tools (space separated names) to keep it \
+focused, and budget (tokens) for a bigger job. You get back each agent's short summary; check it, then combine them. \
+Use sub-agents for independent pieces (research several things, check several folders), not for one quick step.",
     ),
     (
         "tasks",

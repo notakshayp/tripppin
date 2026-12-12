@@ -20,7 +20,8 @@ pub(crate) mod wifi;
 mod windows;
 
 use crate::kit::{self, El, Key};
-use crate::theme::{self, Mode, Palette, UI_BOLD};
+use crate::theme::Caps;
+use crate::theme::{self, Mode, Palette, ui_bold};
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
 use trip::diag;
@@ -43,6 +44,10 @@ pub const PAGES: [&str; 14] = [
 ];
 
 const MOTION: [&str; 3] = ["Fluid", "Quick", "Off"];
+const WEIGHTS: [&str; 3] = ["Regular", "Medium", "Bold"];
+const FAMILIES: [&str; 3] = ["Mixed", "Sans", "Mono"];
+const CASES: [&str; 2] = ["UPPERCASE", "Normal"];
+const DESKS: [&str; 2] = ["Dots", "Topography"];
 
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -55,10 +60,16 @@ pub enum Msg {
     Theme(Option<Mode>),
     Signal(usize),
     Motion(usize),
+    Weight(usize),
+    Family(usize),
+    Case(usize),
+    Desk(usize),
     Grid,
     Win(kit::Win),
     Ev(kit::WinEvent),
     Tick,
+    /// A frame while the page slides in.
+    Frame(std::time::Instant),
     Shot(iced::window::Screenshot),
     Wifi(wifi::Msg),
     Bluetooth(bluetooth::Msg),
@@ -87,6 +98,14 @@ struct Appearance {
     motion: usize,
     #[serde(default = "yes")]
     grid: bool,
+    #[serde(default)]
+    weight: theme::Weight,
+    #[serde(default)]
+    case: theme::Case,
+    #[serde(default)]
+    family: theme::Family,
+    #[serde(default)]
+    desk: theme::Desk,
 }
 
 fn yes() -> bool {
@@ -98,15 +117,20 @@ impl Appearance {
         trip::paths::config_dir().join("appearance.json")
     }
     fn load() -> Self {
-        std::fs::read_to_string(Self::path())
+        let a: Self = std::fs::read_to_string(Self::path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(Appearance { grid: true, ..Default::default() })
+            .unwrap_or(Appearance { grid: true, ..Default::default() });
+        theme::set_type(a.weight, a.case, a.family);
+        a
     }
     fn save(&self) {
         let _ = std::fs::create_dir_all(trip::paths::config_dir());
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(Self::path(), s);
+            let tmp = Self::path().with_extension("tmp");
+            if std::fs::write(&tmp, s).is_ok() {
+                let _ = std::fs::rename(tmp, Self::path());
+            }
         }
     }
 }
@@ -114,6 +138,8 @@ impl Appearance {
 pub struct Settings {
     focused: bool,
     page: usize,
+    /// 0 to 1 as a new page slides up into place.
+    page_in: crate::spring::Spring,
     find: String,
     run: Option<find::Run>,
     look: Appearance,
@@ -137,6 +163,7 @@ impl Settings {
         Settings {
             focused: true,
             page,
+            page_in: crate::spring::Spring::with(1.0, 0.38, 0.9),
             find: String::new(),
             run: None,
             look: Appearance::load(),
@@ -218,7 +245,9 @@ fn subscription(s: &Settings) -> iced::Subscription<Msg> {
     let sock = iced::Subscription::run(|| {
         iced::futures::StreamExt::map(crate::shell::overview::requests("tripppin-settings"), Msg::Goto)
     });
-    iced::Subscription::batch([tick, sock, kit::win_events().map(Msg::Ev), theme::watch().map(Msg::Look)])
+    // Frames only while a page slides in; at rest nothing ticks.
+    let frames = if s.page_in.moving() { iced::window::frames().map(Msg::Frame) } else { iced::Subscription::none() };
+    iced::Subscription::batch([tick, frames, sock, kit::win_events().map(Msg::Ev), theme::watch().map(Msg::Look)])
 }
 
 pub fn run(page: Option<&str>) -> anyhow::Result<()> {
@@ -236,17 +265,34 @@ pub fn run(page: Option<&str>) -> anyhow::Result<()> {
     .subscription(subscription)
     .title("Settings")
     .theme(|s: &Settings| theme::iced_theme_for(s.look.mode, s.look.signal))
-    .font(theme::INTER)
-    .font(theme::MONO)
-    .default_font(theme::UI)
+    .font(theme::INTER_REGULAR)
+    .font(theme::INTER_MEDIUM)
+    .font(theme::INTER_SEMIBOLD)
+    .font(theme::INTER_BOLD)
+    .font(theme::MONO_REGULAR)
+    .font(theme::MONO_MEDIUM)
+    .font(theme::MONO_BOLD)
+    .font(theme::MONO_EXTRABOLD)
+    .default_font(theme::ui())
     .window_size(crate::shot::size((1160.0, 760.0)))
     .run()?;
     Ok(())
 }
 
 fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
+    let was = s.page;
+    let t = update_page(s, m);
+    if s.page != was {
+        s.page_in.set(0.0);
+        s.page_in.to(1.0);
+    }
+    t
+}
+
+fn update_page(s: &mut Settings, m: Msg) -> Task<Msg> {
     let _span = diag::Span::start("settings", "update", format!("{m:?}").chars().take(64).collect::<String>(), 15);
     match m {
+        Msg::Frame(now) => s.page_in.tick(now),
         Msg::Page(i) => {
             diag::log("settings", "NAV", "page", PAGES.get(i).copied().unwrap_or("?"));
             s.page = i;
@@ -254,8 +300,8 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
         }
         Msg::Tick => {}
         Msg::Look(m) => {
+            s.look = Appearance::load();
             s.look.mode = m;
-            s.look.signal = theme::load_signal();
         }
         Msg::Find(t) => s.find = t,
         Msg::FindGo => {
@@ -321,6 +367,21 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
             })
             .map(|_| Msg::Tick);
         }
+        Msg::Weight(i) => {
+            s.look.weight = [theme::Weight::Regular, theme::Weight::Medium, theme::Weight::Bold][i.min(2)];
+            s.look.save();
+            theme::set_type(s.look.weight, s.look.case, s.look.family);
+        }
+        Msg::Case(i) => {
+            s.look.case = if i == 0 { theme::Case::Upper } else { theme::Case::Normal };
+            s.look.save();
+            theme::set_type(s.look.weight, s.look.case, s.look.family);
+        }
+        Msg::Family(i) => {
+            s.look.family = [theme::Family::Mixed, theme::Family::Sans, theme::Family::Mono][i.min(2)];
+            s.look.save();
+            theme::set_type(s.look.weight, s.look.case, s.look.family);
+        }
         Msg::Motion(i) => {
             s.look.motion = i;
             s.look.save();
@@ -330,6 +391,11 @@ fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
                 let _ = ui::hypr("animations:enabled", enabled);
             })
             .map(|()| Msg::Tick);
+        }
+        Msg::Desk(i) => {
+            s.look.desk = if i == 0 { theme::Desk::Dots } else { theme::Desk::Topography };
+            s.look.save();
+            crate::shell::signal_look();
         }
         Msg::Grid => {
             s.look.grid = !s.look.grid;
@@ -377,7 +443,7 @@ fn full_view(s: &Settings) -> El<'_, Msg> {
         kit::set_layout(content < 560.0, content < 640.0);
         row![nav(s, p, rail), kit::vrule(p.line), page(s, p, content < 560.0)].height(Length::Fill).into()
     });
-    container(column![kit::title_strip(5, "Settings", s.focused, Msg::Win, p), body])
+    container(body)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
@@ -410,7 +476,7 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
         text_input("or say what to change", &s.find)
             .on_input(Msg::Find)
             .on_submit(Msg::FindGo)
-            .font(theme::LABEL)
+            .font(theme::label_font())
             .size(crate::theme::T_LABEL)
             .padding(0)
             .style(move |_, _| text_input::Style {
@@ -434,10 +500,14 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
         let on = i == s.page;
         let item = button(
             row![
-                text(format!("{:02}", i + 1)).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.dim).width(30),
+                text(crate::theme::shown(format!("{:02}", i + 1)))
+                    .font(theme::label_font())
+                    .size(crate::theme::T_LABEL)
+                    .color(p.dim)
+                    .width(30),
                 container(kit::icon(PAGE_ICONS[i], 14.0, if on { p.text } else { p.muted }))
                     .padding(Padding { right: 10.0, ..Padding::ZERO }),
-                text(name.to_uppercase()).font(theme::LABEL).size(crate::theme::T_LABEL).color(if on {
+                text(name.caps()).font(theme::label_font()).size(crate::theme::T_LABEL).color(if on {
                     p.text
                 } else {
                     p.muted
@@ -465,7 +535,7 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
             });
         list = list.push(column![row![marker, item].height(40), kit::rule(p.line)]);
     }
-    container(scrollable(list)).width(280).height(Length::Fill).into()
+    container(crate::elastic::elastic(scrollable(list))).width(280).height(Length::Fill).into()
 }
 
 /// The page list as a column of icons, each with a tooltip.
@@ -498,12 +568,12 @@ fn nav_rail<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
 
 fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
     let head = row![
-        text(format!("{:02}", s.page + 1)).font(theme::LABEL).size(12).color(p.dim),
-        text(PAGES[s.page]).font(UI_BOLD).size(if narrow { 22 } else { 32 }).color(p.text),
+        text(crate::theme::shown(format!("{:02}", s.page + 1))).font(theme::label_font()).size(12).color(p.dim),
+        text(PAGES[s.page]).font(ui_bold()).size(if narrow { 22 } else { 32 }).color(p.text),
     ]
     .spacing(16)
     .align_y(Alignment::End)
-    .padding(if narrow { Padding::from([16, 18]) } else { Padding::from([22, 32]) });
+    .padding(if narrow { Padding::from([16, 16]) } else { Padding::from([24, 32]) });
     if let Some(r) = &s.run {
         return column![head, kit::rule(p.line), find::view(r, p).map(Msg::Ask)].width(Length::Fill).into();
     }
@@ -523,9 +593,16 @@ fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
         12 => updates::view(&s.updates, p).map(Msg::Updates),
         _ => about::view(&s.about, p).map(Msg::About),
     };
-    column![head, kit::rule(p.line), scrollable(content).width(Length::Fill).height(Length::Fill)]
-        .width(Length::Fill)
-        .into()
+    // A new page rises into place.
+    let rise = 16.0 * (1.0 - s.page_in.value);
+    let content = container(content).padding(Padding { top: rise.max(0.0), ..Padding::ZERO });
+    column![
+        head,
+        kit::rule(p.line),
+        crate::elastic::elastic(scrollable(content).width(Length::Fill).height(Length::Fill))
+    ]
+    .width(Length::Fill)
+    .into()
 }
 
 fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
@@ -602,6 +679,23 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
     .align_y(Alignment::Center)
     .wrap();
 
+    let weight = kit::segmented(&WEIGHTS, look.weight as usize, Msg::Weight, p);
+    let family = kit::segmented(&FAMILIES, look.family as usize, Msg::Family, p);
+    let case = kit::segmented(&CASES, look.case as usize, Msg::Case, p);
+    let desk = row![
+        kit::segmented(&DESKS, look.desk as usize, Msg::Desk, p),
+        Space::new().width(16),
+        kit::label(
+            match look.desk {
+                theme::Desk::Dots => "dots on the 40 px grid · still",
+                theme::Desk::Topography => "moving contour lines · pauses when covered or locked",
+            },
+            p,
+        ),
+    ]
+    .align_y(Alignment::Center)
+    .wrap();
+
     let grid = row![
         kit::toggle(look.grid, Msg::Grid, p),
         kit::mono(if look.grid { "ON · 40 PX · WIDGETS SNAP TO IT" } else { "OFF" }, crate::theme::T_LABEL, p.text)
@@ -615,7 +709,11 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
         kit::spec_row("Theme", themes, p),
         kit::spec_row("Signal colour", swatches, p),
         kit::spec_row("Motion", motion, p),
+        kit::spec_row("Font weight", weight, p),
+        kit::spec_row("Font", family, p),
+        kit::spec_row("Letter case", case, p),
         kit::spec_row("Grid", grid, p),
+        kit::spec_row("Desk background", desk, p),
         kit::spec_row("Corners", corners, p),
         kit::spec_row("Lock screen", lock, p),
         container(kit::key("Done", Key::Ghost, Some(Msg::Win(kit::Win::Close)), p)).padding(32),

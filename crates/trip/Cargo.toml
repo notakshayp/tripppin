@@ -1,5 +1,6 @@
 [package]
 name = "trip"
+default-run = "trip"
 description = "The Tripppin command line: hardware, models and (later) the bill of materials."
 version.workspace = true
 edition.workspace = true

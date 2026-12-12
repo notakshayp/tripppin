@@ -28,6 +28,9 @@ struct Pointer {
     speed: Option<u8>,
     #[serde(default)]
     variant: Option<String>,
+    /// Hold Super to list the shortcuts; `None` is on.
+    #[serde(default)]
+    shortcut_assist: Option<bool>,
 }
 
 impl Pointer {
@@ -86,6 +89,7 @@ impl Default for State {
 pub enum Msg {
     Layout(usize),
     Natural,
+    Assist,
     Speed(u8),
     Done(String),
 }
@@ -118,6 +122,11 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             let v = if now { "true" } else { "false" };
             work(move || applied(ui::hypr("input:touchpad:natural_scroll", v))).map(Msg::Done)
         }
+        Msg::Assist => {
+            s.ptr.shortcut_assist = Some(!s.ptr.shortcut_assist.unwrap_or(true));
+            s.ptr.save();
+            Task::none()
+        }
         Msg::Speed(pct) => {
             s.ptr.speed = Some(pct);
             s.ptr.save();
@@ -137,7 +146,7 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     for (i, (code, name)) in LAYOUTS.iter().enumerate() {
         let on = *code == s.layout;
         lines.push(ui::line(vec![
-            ui::cell(text(*code).font(crate::theme::LABEL).size(12).color(p.muted), 40),
+            ui::cell(text(crate::theme::shown(*code)).font(crate::theme::label_font()).size(12).color(p.muted), 40),
             ui::cell(ui::name(name, "", p), Length::Fill),
             ui::cell(ui::status(on, if on { "in use" } else { "" }, p), 100),
             kit::key("Use", if on { Key::Solid } else { Key::Ghost }, (!on).then_some(Msg::Layout(i)), p),
@@ -150,11 +159,19 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     ]
     .spacing(14)
     .align_y(Alignment::Center);
+    let assist = s.ptr.shortcut_assist.unwrap_or(true);
+    let assist_row = row![
+        kit::toggle(assist, Msg::Assist, p),
+        ui::value(if assist { "hold Super to see every shortcut" } else { "off" }, p)
+    ]
+    .spacing(14)
+    .align_y(Alignment::Center);
     ui::page(
         &s.msg,
         vec![
             ui::spec("Layout", ui::table(lines, p), p),
             ui::spec("Natural scroll", natural, p),
+            ui::spec("Shortcut assist", assist_row, p),
             ui::spec("Pointer speed", ui::fader(s.ptr.speed.unwrap_or(50), Msg::Speed, p.signal, p), p),
         ],
         p,

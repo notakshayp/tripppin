@@ -307,6 +307,21 @@ pub fn password_strength(p: &str) -> (u8, &'static str) {
 
 pub const MIN_PASSWORD: usize = 4;
 
+/// The live ISO's published login password. An installed system never gets it (#111).
+pub const LIVE_PASSWORD: &str = "tripppin";
+
+/// Why `p` can't be the installed system's password, if it can't: too short, or the live
+/// ISO's public one (whatever the case or spaces around it).
+pub fn password_problem(p: &str) -> Option<&'static str> {
+    if p.chars().count() < MIN_PASSWORD {
+        Some("a few more characters")
+    } else if p.trim().eq_ignore_ascii_case(LIVE_PASSWORD) {
+        Some("that's the live USB's public password; choose your own")
+    } else {
+        None
+    }
+}
+
 // ---- keyboard and time zone --------------------------------------------------------------
 
 /// (xkb layout, name).
@@ -708,6 +723,14 @@ mod tests {
         assert!(check_host("-x").is_err());
         assert!(check_host("a b").is_err());
         assert!(check_host("").is_err());
+    }
+
+    #[test]
+    fn the_live_password_is_never_accepted() {
+        assert!(password_problem("tripppin").is_some());
+        assert!(password_problem("Tripppin ").is_some());
+        assert!(password_problem("abc").is_some());
+        assert_eq!(password_problem("hunter22"), None);
     }
 
     #[test]

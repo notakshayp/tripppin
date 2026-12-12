@@ -10,7 +10,7 @@ job=$(echo "$cmdline" | sed -n 's/.*tripppin\.run=\([^ ]*\).*/\1/p')
 # The installer fetches what the medium lacks (the kernel): wait for the network first.
 n=0; while [ "$n" -lt 90 ] && ! wget -q --spider https://dl-cdn.alpinelinux.org/alpine/ 2>/dev/null; do sleep 2; n=$((n + 2)); done
 if [ -n "$dev" ]; then
-	echo tripppin | trip-install --disk "$dev" --user trip --name Tripppin --password-stdin --keyboard "${TRIPPPIN_KEYBOARD:-us}" >/dev/console 2>&1
+	echo tripppin | trip-install --disk "$dev" --user trip --name Tripppin --password-stdin --test-login --keyboard "${TRIPPPIN_KEYBOARD:-us}" >/dev/console 2>&1
 elif [ -n "$job" ]; then
 	echo "$job" | base64 -d | gunzip > /tmp/job.sh
 	sh /tmp/job.sh >/dev/console 2>&1

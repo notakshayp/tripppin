@@ -127,12 +127,12 @@ fn bearing(dx: f64, dy: f64) -> f64 {
 }
 
 /// Fraction of the way along the ring, starting at the left end of the gap and running down and around.
-fn along(deg: f64) -> f64 {
+pub(crate) fn along(deg: f64) -> f64 {
     (-GAP_DEG - deg).rem_euclid(360.0) / SPAN
 }
 
 /// Whether a point is on the drawn part of the ring, and if so how far behind the drawn end it is (0 = at the head).
-fn ring_at(x: f64, y: f64, progress: f64) -> Option<f64> {
+pub(crate) fn ring_at(x: f64, y: f64, progress: f64) -> Option<f64> {
     if progress <= 0.0 {
         return None;
     }
@@ -172,7 +172,7 @@ fn in_polygon(x: f64, y: f64, pts: &[(f64, f64)]) -> bool {
     inside
 }
 
-fn in_spark(x: f64, y: f64, scale: f64, turn_deg: f64) -> bool {
+pub(crate) fn in_spark(x: f64, y: f64, scale: f64, turn_deg: f64) -> bool {
     scale > 0.0 && in_polygon(x, y, &spark_points(scale, turn_deg))
 }
 

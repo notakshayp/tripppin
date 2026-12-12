@@ -3,10 +3,12 @@
 mod apps;
 mod ask;
 mod files;
+mod highlight;
 mod installer;
 // The toolkit is shared by every screen; each uses part of it.
 #[cfg(test)]
 mod contract_tests;
+mod elastic;
 #[allow(dead_code)]
 mod kit;
 mod lock;
@@ -19,6 +21,7 @@ mod shot;
 mod spring;
 #[allow(dead_code)]
 mod theme;
+mod trippers;
 mod widgets;
 
 use clap::{Parser, Subcommand};
@@ -43,6 +46,14 @@ enum What {
         /// Open a "NEW WIDGET" chat that builds a desktop widget from a description.
         #[arg(long)]
         widget: bool,
+        /// Open this saved chat (a session id), following it live if it is still working.
+        #[arg(long, value_name = "SESSION")]
+        chat: Option<String>,
+    },
+    /// Trippers: your own agents, run by hand or on a schedule.
+    Trippers {
+        /// Open this one's page (an id or a name).
+        id: Option<String>,
     },
     /// Files.
     Files {
@@ -68,12 +79,24 @@ enum What {
         /// Toggle focus mode: the focused window takes the screen, the rest go on a shelf (Super+F).
         #[arg(long)]
         focus: bool,
+        /// Super went `down` or `up` (Hyprland runs this for Shortcut assist).
+        #[arg(long, value_name = "down|up")]
+        assist: Option<String>,
+        /// A Super+drag went `down` or `up` (Hyprland runs this, for the edge dwell).
+        #[arg(long, value_name = "down|up")]
+        mdrag: Option<String>,
     },
     /// The widget host: the widgets on the desktop (the session starts it).
     Widgets {
         /// Toggle arrange mode in the running host (Super+W).
         #[arg(long)]
         arrange: bool,
+    },
+    /// Draw one widget with given data to a PNG (used by `trip check`; needs --shot).
+    #[command(hide = true)]
+    WidgetPreview {
+        /// JSON with the widget, its data and its script's render output.
+        file: std::path::PathBuf,
     },
     /// Lock the screen (Wayland session lock; asks for the account password).
     Lock,
@@ -94,15 +117,26 @@ enum What {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    theme::init();
     if let Some(path) = cli.shot {
         shot::set(path);
     }
     match cli.what {
-        What::Ask { prompt, widget } => ask::run(prompt, widget),
+        What::Ask { prompt, widget, chat } => ask::run(prompt, widget, chat),
+        What::Trippers { id } => trippers::run(id),
         What::Files { path } => files::run(path.as_deref()),
         What::Apps { query } => apps::run(query),
-        What::Shell { overview, layouts, apps, focus } => shell::run_with(overview, layouts, apps, focus),
+        What::Shell { assist: Some(a), .. } => {
+            shell::assist_signal(&a);
+            Ok(())
+        }
+        What::Shell { mdrag: Some(m), .. } => {
+            shell::mdrag_signal(&m);
+            Ok(())
+        }
+        What::Shell { overview, layouts, apps, focus, .. } => shell::run_with(overview, layouts, apps, focus),
         What::Widgets { arrange } => widgets::run(arrange),
+        What::WidgetPreview { file } => widgets::preview(&file),
         What::Lock => lock::run(),
         What::Installer => installer::run(),
         What::Setup { force } => setup::run(force),

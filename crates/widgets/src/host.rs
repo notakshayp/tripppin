@@ -12,6 +12,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use trip::diag;
@@ -21,6 +22,20 @@ use webkit6::{NavigationPolicyDecision, PolicyDecisionType, UserContentManager, 
 
 /// Every file of a widget folder with its modified time: a change means reload.
 type Stamp = Vec<(String, Option<SystemTime>)>;
+
+/// How far the desktop is scrolled up, in pixels (the native host writes it; see `read_scroll`).
+static SCROLL: AtomicI32 = AtomicI32::new(0);
+
+/// The file the native widget host keeps the scroll offset in.
+pub fn scroll_file() -> Option<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|r| Path::new(&r).join("tripppin-widgets-scroll"))
+}
+
+fn read_scroll() {
+    let v =
+        scroll_file().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| t.trim().parse().ok()).unwrap_or(0);
+    SCROLL.store(v, Ordering::Relaxed);
+}
 
 pub struct Live {
     pub win: gtk::Window,
@@ -37,7 +52,11 @@ pub struct Host {
     css: gtk::CssProvider,
     theme: Cell<&'static str>,
     signal: Cell<usize>,
+    type_vars: RefCell<String>,
+    /// The lowest cell row any widget (of any kind) reaches.
+    low: Cell<i32>,
     bounds: Cell<Bounds>,
+    covered: Cell<bool>,
 }
 
 fn theme_css(theme: &str, signal: usize) -> String {
@@ -137,7 +156,10 @@ impl Host {
             css,
             theme: Cell::new(t0),
             signal: Cell::new(s0),
+            type_vars: RefCell::new(String::new()),
+            low: Cell::new(0),
             bounds: Cell::new(webwidget::desktop_bounds()),
+            covered: Cell::new(webwidget::desktop_covered()),
         })
     }
 
@@ -195,7 +217,7 @@ impl Host {
             timers: RefCell::new(Vec::new()),
         });
         let b = self.bounds.get();
-        apply(&live, cells(&live.meta.borrow()).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell));
+        apply(&live, cells(&live.meta.borrow()).clamp_in(b.cols as i32, b.top_cell, self.bottom()));
         {
             let (l, host_w) = (Rc::downgrade(&live), Rc::downgrade(self));
             live.view.connect_load_changed(move |_, ev| {
@@ -234,8 +256,22 @@ impl Host {
             });
         }
         live.view.load_uri(&format!("tripppin://{id}/index.html"));
-        live.win.present();
+        if !self.covered.get() {
+            live.win.present();
+        }
         self.live.borrow_mut().insert(id, live);
+    }
+
+    /// Widgets show only on the widget screen: unmap them while windows cover the desktop.
+    fn set_covered(&self, covered: bool) {
+        self.covered.set(covered);
+        for l in self.live.borrow().values() {
+            if covered {
+                l.win.set_visible(false);
+            } else {
+                l.win.present();
+            }
+        }
     }
 
     fn destroy(&self, id: &str) {
@@ -252,8 +288,9 @@ impl Host {
     fn sync(self: &Rc<Self>) {
         let _span = diag::Span::start("widgets", "sync", "", 20);
         let b = self.bounds.get();
-        let want: Vec<WebWidget> =
-            webwidget::load_placed_in(b).into_iter().filter(|w| w.kind == webwidget::Kind::Web && !w.hidden).collect();
+        let all = webwidget::load_placed_in(b);
+        self.low.set(all.iter().filter(|w| !w.hidden).map(|w| w.y + w.h as i32).max().unwrap_or(0));
+        let want: Vec<WebWidget> = all.into_iter().filter(|w| w.kind == webwidget::Kind::Web && !w.hidden).collect();
         let gone: Vec<String> =
             self.live.borrow().keys().filter(|id| !want.iter().any(|w| &w.id == *id)).cloned().collect();
         for id in gone {
@@ -276,7 +313,7 @@ impl Host {
             };
             *live.stamp.borrow_mut() = st;
             let old = live.meta.replace(w.clone());
-            apply(&live, cells(&w).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell));
+            apply(&live, cells(&w).clamp_in(b.cols as i32, b.top_cell, self.bottom()));
             if !json_only || old.permissions != w.permissions || old.refresh_secs != w.refresh_secs {
                 *live.perms.borrow_mut() = w.permissions.clone();
                 live.view.reload();
@@ -288,9 +325,15 @@ impl Host {
     /// Re-reads `appearance.json` and updates GTK CSS, the arrange stage, and all live widgets.
     pub fn apply_look(&self, force: bool) {
         let (t, s) = current_look();
-        if !force && t == self.theme.get() && s == self.signal.get() {
+        let tv = policy::type_vars(
+            &std::fs::read_to_string(trip::paths::config_dir().join("appearance.json")).unwrap_or_default(),
+        );
+        let type_changed = *self.type_vars.borrow() != tv;
+        if !force && !type_changed && t == self.theme.get() && s == self.signal.get() {
             return;
         }
+        *self.type_vars.borrow_mut() = tv.clone();
+        chrome::recase();
         self.theme.set(t);
         self.signal.set(s);
         diag::log("widgets", "THEME", "apply", &format!("{t} sig={s}"));
@@ -298,7 +341,7 @@ impl Host {
         if let Some(gs) = gtk::Settings::default() {
             gs.set_gtk_application_prefer_dark_theme(t == "dark");
         }
-        let code = theme_js(t, s);
+        let code = format!("{}(function(){{var s=document.documentElement;{tv}}})();", theme_js(t, s) + ";");
         for l in self.live.borrow().values() {
             bridge::js(&l.view, &code);
         }
@@ -321,6 +364,21 @@ impl Host {
         }
     }
 
+    /// The bottom row widgets may reach: the screen's, or lower where scrolling shows more.
+    pub fn bottom(&self) -> i32 {
+        let b = self.bounds.get();
+        b.bottom_cell.max(self.low.get() + 8)
+    }
+
+    /// Puts every widget where the saved scroll offset shows it.
+    fn rescroll(&self) {
+        read_scroll();
+        let b = self.bounds.get();
+        for live in self.live.borrow().values() {
+            apply(live, cells(&live.meta.borrow()).clamp_in(b.cols as i32, b.top_cell, self.bottom()));
+        }
+    }
+
     pub fn bounds(&self) -> Bounds {
         self.bounds.get()
     }
@@ -338,7 +396,7 @@ impl Host {
             &format!("cols={} rows={} top={} bottom={}", b.cols, b.rows, b.top_cell, b.bottom_cell),
         );
         for live in self.live.borrow().values() {
-            apply(live, cells(&live.meta.borrow()).clamp_in(b.cols as i32, b.top_cell, b.bottom_cell));
+            apply(live, cells(&live.meta.borrow()).clamp_in(b.cols as i32, b.top_cell, self.bottom()));
         }
     }
 }
@@ -351,7 +409,7 @@ pub fn cells(w: &WebWidget) -> Cells {
 pub fn apply(live: &Live, c: Cells) {
     let (x, y, w, h) = c.px();
     live.win.set_margin(Edge::Left, x);
-    live.win.set_margin(Edge::Top, y);
+    live.win.set_margin(Edge::Top, y - SCROLL.load(Ordering::Relaxed));
     live.win.set_default_size(w, h);
     live.view.set_size_request(w, h);
 }
@@ -376,7 +434,9 @@ pub fn signal_arrange() -> bool {
 
 enum HostEvent {
     Look,
+    Scroll,
     Bounds(Bounds),
+    Covered(bool),
 }
 
 /// Control socket requests (arrange toggle or live look reload from Settings / Shell).
@@ -388,8 +448,16 @@ fn sock_events(tx: async_channel::Sender<HostEvent>) {
         for stream in listener.incoming().flatten() {
             let mut line = String::new();
             let mut r = BufReader::new(stream);
-            if r.read_line(&mut line).is_ok() && line.trim() == "look" {
-                let _ = tx.send_blocking(HostEvent::Look);
+            if r.read_line(&mut line).is_ok() {
+                match line.trim() {
+                    "look" => {
+                        let _ = tx.send_blocking(HostEvent::Look);
+                    }
+                    "scroll" => {
+                        let _ = tx.send_blocking(HostEvent::Scroll);
+                    }
+                    _ => {}
+                }
             }
         }
     });
@@ -400,6 +468,7 @@ fn sock_events(tx: async_channel::Sender<HostEvent>) {
 fn hypr_events(tx: async_channel::Sender<HostEvent>) {
     std::thread::spawn(move || {
         use std::io::BufRead;
+        let mut covered = webwidget::desktop_covered();
         loop {
             let path = std::env::var_os("XDG_RUNTIME_DIR")
                 .zip(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE"))
@@ -409,6 +478,15 @@ fn hypr_events(tx: async_channel::Sender<HostEvent>) {
             {
                 for line in std::io::BufReader::new(s).lines().map_while(Result::ok) {
                     let t = line.trim();
+                    if webwidget::desktop_event(t) {
+                        let now = webwidget::desktop_covered();
+                        if now != covered {
+                            covered = now;
+                            if tx.send_blocking(HostEvent::Covered(now)).is_err() {
+                                return;
+                            }
+                        }
+                    }
                     if t.starts_with("monitor") || t == "configreloaded>>" {
                         let b = webwidget::desktop_bounds();
                         if tx.send_blocking(HostEvent::Bounds(b)).is_err() {
@@ -433,6 +511,7 @@ pub fn run() -> ExitCode {
         }
         let css = gtk::CssProvider::new();
         gtk::style_context_add_provider_for_display(&display, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        read_scroll();
         let host = Host::new(css);
         let heartbeat = Arc::new(Mutex::new((Instant::now(), "init")));
         let hb_ui = heartbeat.clone();
@@ -477,7 +556,9 @@ pub fn run() -> ExitCode {
             while let Ok(ev) = rx.recv().await {
                 match ev {
                     HostEvent::Look => h.apply_look(true),
+                    HostEvent::Scroll => h.rescroll(),
                     HostEvent::Bounds(b) => h.update_bounds(b),
+                    HostEvent::Covered(c) => h.set_covered(c),
                 }
             }
         });

@@ -9,7 +9,7 @@
 
 use crate::kit::{self, El, Key};
 use crate::spring::Spring;
-use crate::theme::{self, LABEL, LABEL_BOLD, Mode, Palette, UI};
+use crate::theme::{self, Caps, Mode, Palette, label_bold, label_font, ui};
 use iced::widget::{Space, button, canvas, container, responsive, stack, svg, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Point, Rectangle, Size, Subscription, Task};
 use iced::{event, keyboard, mouse};
@@ -26,7 +26,30 @@ fn field_id() -> iced::widget::Id {
     iced::widget::Id::new(FIELD)
 }
 
+/// Where the running lock screen leaves its pid, so the shell can pause the desk animation.
+fn marker() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|d| std::path::PathBuf::from(d).join("tripppin-locked"))
+}
+
+/// Whether the lock screen is up: its marker names a process that is still running.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn is_locked() -> bool {
+    marker()
+        .and_then(|m| std::fs::read_to_string(m).ok())
+        .and_then(|t| t.trim().parse::<u32>().ok())
+        .is_some_and(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+}
+
+fn unmark() {
+    if let Some(m) = marker() {
+        let _ = std::fs::remove_file(m);
+    }
+}
+
 pub fn run() -> anyhow::Result<()> {
+    if let Some(m) = marker() {
+        let _ = std::fs::write(m, std::process::id().to_string());
+    }
     #[cfg(target_os = "linux")]
     {
         iced_sessionlock::application(Lock::new, update, view_on)
@@ -36,9 +59,15 @@ pub fn run() -> anyhow::Result<()> {
                 background_color: s.mode.palette().ground,
                 text_color: s.mode.palette().text,
             })
-            .default_font(theme::UI)
-            .font(theme::INTER)
-            .font(theme::MONO)
+            .default_font(theme::ui())
+            .font(theme::INTER_REGULAR)
+            .font(theme::INTER_MEDIUM)
+            .font(theme::INTER_SEMIBOLD)
+            .font(theme::INTER_BOLD)
+            .font(theme::MONO_REGULAR)
+            .font(theme::MONO_MEDIUM)
+            .font(theme::MONO_BOLD)
+            .font(theme::MONO_EXTRABOLD)
             .run()?;
         Ok(())
     }
@@ -47,9 +76,15 @@ pub fn run() -> anyhow::Result<()> {
         iced::application(Lock::new, update, view)
             .title("Lock")
             .theme(|s: &Lock| theme::iced_theme(s.mode))
-            .font(theme::INTER)
-            .font(theme::MONO)
-            .default_font(theme::UI)
+            .font(theme::INTER_REGULAR)
+            .font(theme::INTER_MEDIUM)
+            .font(theme::INTER_SEMIBOLD)
+            .font(theme::INTER_BOLD)
+            .font(theme::MONO_REGULAR)
+            .font(theme::MONO_MEDIUM)
+            .font(theme::MONO_BOLD)
+            .font(theme::MONO_EXTRABOLD)
+            .default_font(theme::ui())
             .subscription(subscription)
             .window_size((1440.0, 900.0))
             .run()?;
@@ -93,7 +128,7 @@ struct Readout {
 
 fn readout() -> Readout {
     let (model, local) = trip::models::model_label();
-    let model = format!("{} · {}", model.to_uppercase(), if local { "LOCAL" } else { "CLOUD" });
+    let model = format!("{} · {}", model.caps(), if local { "LOCAL" } else { "CLOUD" });
     let power = match trip::sysx::battery() {
         Some((pct, charging, hours)) => {
             let rest = match (charging, hours) {
@@ -193,6 +228,7 @@ fn update(s: &mut Lock, m: Msg) -> Task<Msg> {
         }
         Msg::Checked(true) => {
             s.password.clear();
+            unmark();
             #[cfg(target_os = "linux")]
             return Task::done(Msg::UnLock);
             #[cfg(not(target_os = "linux"))]
@@ -251,8 +287,8 @@ fn layout_name() -> String {
         .and_then(|k| k["active_keymap"].as_str().map(str::to_string));
     match name {
         Some(n) => match (n.find('('), n.find(')')) {
-            (Some(a), Some(b)) if b > a + 1 => n[a + 1..b].to_uppercase(),
-            _ => n.chars().take(2).collect::<String>().to_uppercase(),
+            (Some(a), Some(b)) if b > a + 1 => n[a + 1..b].caps(),
+            _ => n.chars().take(2).collect::<String>().caps(),
         },
         None => "--".into(),
     }
@@ -357,7 +393,7 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
         container(e).padding(Padding { left: ox + x * k, top: oy + y * k, right: 0.0, bottom: 0.0 }).into()
     };
     let small = |t: &str, size: f32, c: Color| -> El<'a, Msg> {
-        text(t.to_string()).font(LABEL).size(size * k).color(c).into()
+        text(crate::theme::shown(t)).font(label_font()).size(size * k).color(c).into()
     };
 
     let backdrop = canvas(Backdrop { p, k, ox, oy }).width(Length::Fill).height(Length::Fill);
@@ -370,9 +406,9 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
         MONTHS[(s.now.month as usize + 11) % 12],
         s.now.year
     )
-    .to_uppercase();
+    .caps();
     let clock = text(format!("{:02}:{:02}", s.now.hour, s.now.min))
-        .font(iced::Font { weight: iced::font::Weight::Light, ..UI })
+        .font(iced::Font { weight: iced::font::Weight::Light, ..ui() })
         .size(176.0 * k)
         .color(p.text);
 
@@ -410,7 +446,7 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
         .secure(true)
         .on_input(Msg::Pw)
         .on_submit(Msg::Submit)
-        .font(LABEL)
+        .font(label_font())
         .size(15.0 * k)
         .padding(0)
         .style(move |_, _| text_input::Style {
@@ -449,13 +485,16 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
         ..Default::default()
     });
     let hint = match s.phase {
-        Phase::Wrong => text("WRONG PASSWORD").font(LABEL_BOLD).size(12.0 * k).color(p.signal),
-        Phase::Checking => text("CHECKING…").font(LABEL).size(12.0 * k).color(p.muted),
+        Phase::Wrong => text(crate::theme::shown("WRONG PASSWORD")).font(label_bold()).size(12.0 * k).color(p.signal),
+        Phase::Checking => text(crate::theme::shown("CHECKING…")).font(label_font()).size(12.0 * k).color(p.muted),
         Phase::Typing => {
             if s.caps {
-                text("CAPS LOCK IS ON").font(LABEL_BOLD).size(12.0 * k).color(p.signal)
+                text(crate::theme::shown("CAPS LOCK IS ON")).font(label_bold()).size(12.0 * k).color(p.signal)
             } else {
-                text("OR FINGERPRINT · OR SAY \"UNLOCK\" (VOICE MATCH OFF)").font(LABEL).size(12.0 * k).color(p.dim)
+                text(crate::theme::shown("OR FINGERPRINT · OR SAY \"UNLOCK\" (VOICE MATCH OFF)"))
+                    .font(label_font())
+                    .size(12.0 * k)
+                    .color(p.dim)
             }
         }
     };
@@ -463,9 +502,9 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
     let shake = s.shake.value;
 
     let keys = iced::widget::row![
-        kit::key("SLEEP", Key::Ghost, Some(Msg::Run("loginctl suspend || doas -n /usr/sbin/zzz")), p),
-        kit::key("RESTART", Key::Ghost, Some(Msg::Run("doas -n /sbin/reboot")), p),
-        kit::key("OFF", Key::Ghost, Some(Msg::Run("doas -n /sbin/poweroff")), p),
+        kit::key("SLEEP", Key::Ghost, Some(Msg::Run("loginctl suspend || doas -n /usr/bin/trip-root suspend")), p),
+        kit::key("RESTART", Key::Ghost, Some(Msg::Run("doas -n /usr/bin/trip-root reboot")), p),
+        kit::key("OFF", Key::Ghost, Some(Msg::Run("doas -n /usr/bin/trip-root poweroff")), p),
     ];
 
     stack![
@@ -476,7 +515,7 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
         at(800.0, 120.0, small(&date, 12.0, p.muted)),
         at(800.0, 142.0, clock.into()),
         at(800.0, 380.0, readout.into()),
-        at(800.0, 610.0, small(&format!("USER 01 / {}", s.user.to_uppercase()), 12.0, p.dim)),
+        at(800.0, 610.0, small(&format!("USER 01 / {}", s.user.caps()), 12.0, p.dim)),
         at(800.0 + shake, 634.0, field.into()),
         at(800.0, 696.0, hint.into()),
         at(

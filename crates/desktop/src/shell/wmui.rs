@@ -3,14 +3,14 @@
 
 use super::wm::{Act, Ev, Win, Wm, short_name};
 use crate::kit::{self, El, Icon};
-use crate::theme::{LABEL_BOLD, Palette};
+use crate::theme::{Palette, label_bold};
 use iced::widget::{Space, button, column, container, image, mouse_area, pin, row, svg, text};
 use iced::{Alignment, Background, Border, Color, Length, Padding};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-pub const CTL_W: u32 = 244;
+pub const CTL_W: u32 = kit::STRIP_W;
 pub const CTL_H: u32 = 30;
 const CELL: f32 = 30.0;
 /// The shelf and tray keys: square, like the dock's.
@@ -70,7 +70,9 @@ pub fn ctl_view<'a>(wm: &'a Wm, w: &'a Win, p: &'static Palette) -> El<'a, Ev> {
     };
     let ink = |act: Act, danger: bool| if wm.hover == Some(act) && danger { p.on_signal } else { p.text };
     let max_icon = if w.fullscreen == 1 { Icon::Restore } else { Icon::Maximise };
-    let label = wm.hover.map_or_else(|| short_name(&w.class), |a| a.name().to_string());
+    let label = wm
+        .hover
+        .map_or_else(|| short_name(if w.class.is_empty() { &w.title } else { &w.class }), |a| a.name().to_string());
     let grip = mouse_area(
         container(glyph(1, 16.0, if wm.hover == Some(Act::Grip) { p.signal } else { p.muted }))
             .width(CELL - 2.0)
@@ -106,27 +108,39 @@ pub fn ctl_view<'a>(wm: &'a Wm, w: &'a Win, p: &'static Palette) -> El<'a, Ev> {
     pin(body).y(-(1.0 - t) * CTL_H as f32).width(Length::Fill).height(Length::Fill).into()
 }
 
-/// The translucent orange square over the tile a drag would swap with.
+/// While a drag is up: an edge bar when the pointer is on a screen edge (the window goes to
+/// another desktop), else an outline round the dragged window, whose layout is already live.
 pub fn drop_view<'a>(wm: &'a Wm, p: &'static Palette) -> El<'a, Ev> {
     let Some(d) = &wm.drag else { return Space::new().into() };
-    let Some(t) = d.target.as_deref().and_then(|a| wm.win(a)) else { return Space::new().into() };
-    let (x, y) = ((t.at.0 - wm.f.mon.x) as f32, (t.at.1 - wm.f.mon.y) as f32);
-    let src = wm.win(&d.src).map(|w| short_name(&w.class)).unwrap_or_default();
-    let (sig, fillc) = (p.signal, Color { a: 0.22, ..p.signal });
-    let tile = container(
-        container(kit::mono(format!("SWAP {src} WITH {}", short_name(&t.class)), 11.0, p.on_signal))
-            .padding(Padding::from([5.0, 10.0]))
-            .style(move |_| fill(sig)),
-    )
-    .width(t.size.0 as f32)
-    .height(t.size.1 as f32)
-    .center(Length::Shrink)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(fillc)),
-        border: Border { color: sig, width: 2.0, radius: 0.0.into() },
-        ..Default::default()
+    let sig = p.signal;
+    if d.edge != 0 {
+        let ws = super::wm::edge_ws(&wm.f.wins, wm.f.ws, d.edge);
+        let word = match ws {
+            _ if d.switched => format!("DESKTOP {}", wm.f.ws),
+            Some(n) if wm.f.wins.iter().any(|w| w.ws == n) => format!("HOLD · DESKTOP {n}"),
+            Some(n) => format!("HOLD · NEW DESKTOP {n}"),
+            None => "NO DESKTOP THERE".to_string(),
+        };
+        // The bar fills out as the dwell runs, then the desktop slides over.
+        let grow = if d.switched { 0.0 } else { d.dwell(std::time::Instant::now()) };
+        let bar = container(Space::new()).width(4.0 + 12.0 * grow).height(Length::Fill).style(move |_| fill(sig));
+        let label =
+            container(kit::mono(word, 11.0, p.on_signal)).padding(Padding::from([5.0, 10.0])).style(move |_| fill(sig));
+        let label = container(label)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_y(Length::Fill)
+            .align_x(if d.edge < 0 { Alignment::Start } else { Alignment::End });
+        let bar =
+            container(bar).width(Length::Fill).align_x(if d.edge < 0 { Alignment::Start } else { Alignment::End });
+        return iced::widget::stack![bar, label].into();
+    }
+    let Some(w) = d.live.as_ref().and_then(|_| wm.win(&d.src)) else { return Space::new().into() };
+    let (x, y) = ((w.at.0 - wm.f.mon.x) as f32, (w.at.1 - wm.f.mon.y) as f32);
+    let frame = container(Space::new()).width(w.size.0 as f32).height(w.size.1 as f32).style(move |_| {
+        container::Style { border: Border { color: sig, width: 2.0, radius: 0.0.into() }, ..Default::default() }
     });
-    pin(tile).x(x).y(y).width(Length::Fill).height(Length::Fill).into()
+    pin(frame).x(x).y(y).width(Length::Fill).height(Length::Fill).into()
 }
 
 fn art<'a>(class: &str, name: &str, icons: &HashMap<String, Option<PathBuf>>, p: &'static Palette) -> El<'a, Ev> {
@@ -139,7 +153,7 @@ fn art<'a>(class: &str, name: &str, icons: &HashMap<String, Option<PathBuf>>, p:
         Some(path) => image(image::Handle::from_path(path)).width(size).height(size).into(),
         None => match super::dock::own_glyph(class) {
             // One of ours: just its glyph, no box.
-            Some(g) => container(text(g).font(LABEL_BOLD).size(22).color(p.text))
+            Some(g) => container(text(crate::theme::shown(g)).font(label_bold()).size(22).color(p.text))
                 .width(size)
                 .height(size)
                 .center(Length::Shrink)
@@ -148,7 +162,7 @@ fn art<'a>(class: &str, name: &str, icons: &HashMap<String, Option<PathBuf>>, p:
             None => {
                 let initial =
                     short_name(if name.is_empty() { class } else { name }).chars().next().unwrap_or('?').to_string();
-                container(text(initial).font(LABEL_BOLD).size(15).color(p.muted))
+                container(text(crate::theme::shown(initial)).font(label_bold()).size(15).color(p.muted))
                     .width(size)
                     .height(size)
                     .center(Length::Shrink)

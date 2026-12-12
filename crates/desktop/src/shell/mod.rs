@@ -4,13 +4,14 @@
 // The drawing is Linux-only; on other systems the parts it uses (and their tests) still build.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+mod assist;
 mod desk;
 mod dictate;
 mod dock;
 pub(crate) mod hypr;
 mod launcher;
 mod layouts;
-mod notify;
+pub(crate) mod notify;
 mod overlay;
 pub(crate) mod overview;
 #[cfg(test)]
@@ -19,6 +20,7 @@ mod status;
 mod systheme;
 #[cfg(target_os = "linux")]
 mod ui;
+pub(crate) use notify::restart_note;
 mod wm;
 mod wmui;
 
@@ -45,6 +47,17 @@ pub fn signal_widgets(line: &str) -> bool {
     overview::signal("tripppin-widgets", line)
 }
 
+/// Sends a line to the shell; false when it is not running.
+pub fn signal_shell(line: &str) -> bool {
+    overview::signal("tripppin-shell", line)
+}
+
+/// Sends a line to the web widget host (`tripppin-widgets`); false when it is not running.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn signal_widgets_web(line: &str) -> bool {
+    overview::signal("tripppin-widgets-web", line)
+}
+
 /// The pointer position in a `j/cursorpos` answer.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn cursor_pos(s: &str) -> Option<(f32, f32)> {
@@ -66,6 +79,16 @@ pub fn run() -> anyhow::Result<()> {
 pub fn run() -> anyhow::Result<()> {
     eprintln!("the shell runs on Linux (Wayland)");
     std::process::exit(1);
+}
+
+/// Tells the running shell that Super went `down` or `up` (Shortcut assist).
+pub fn assist_signal(state: &str) {
+    overview::signal("tripppin-shell", &format!("assist-{state}"));
+}
+
+/// Tells the running shell that a Super+drag went `down` or `up`.
+pub fn mdrag_signal(state: &str) {
+    overview::signal("tripppin-shell", &format!("mdrag-{state}"));
 }
 
 /// What `tripppin-desktop shell` was asked: the shell itself, or one of its overlays.
@@ -91,20 +114,35 @@ pub fn run_with(overview: bool, layouts: bool, apps: bool, focus: bool) -> anyho
         }
         return overlay::run_overview();
     }
-    if std::env::var_os("TRIPPPIN_SHELL_CHILD").is_none() && supervise() {
-        return Ok(());
+    if std::env::var_os("TRIPPPIN_SHELL_CHILD").is_none() {
+        // Two shells fight over the socket, the bar and the dock: leave the running one alone.
+        if overview::is_listening("tripppin-shell") {
+            eprintln!("tripppin-desktop shell: already running");
+            return Ok(());
+        }
+        if supervise() {
+            return Ok(());
+        }
     }
     run()
 }
 
-/// Runs the shell as a child and restarts it after a crash (gives up after 5 crashes in 30 s).
+/// Runs the shell as a child and restarts it after a crash (pausing 10 s after 5 in 30 s). Its
+/// stderr goes to `$XDG_RUNTIME_DIR/tripppin-shell.log`, so a crash leaves its reason.
 /// Returns false when it cannot spawn, so the caller runs the shell itself.
 fn supervise() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut crashes: Vec<std::time::Instant> = Vec::new();
     loop {
-        let Ok(mut child) = std::process::Command::new(&exe).arg("shell").env("TRIPPPIN_SHELL_CHILD", "1").spawn()
-        else {
+        let log = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(|d| std::path::PathBuf::from(d).join("tripppin-shell.log"))
+            .and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok());
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("shell").env("TRIPPPIN_SHELL_CHILD", "1").env("RUST_BACKTRACE", "1");
+        if let Some(f) = log {
+            cmd.stderr(f);
+        }
+        let Ok(mut child) = cmd.spawn() else {
             return false;
         };
         let ok = child.wait().is_ok_and(|s| s.success());
@@ -116,7 +154,9 @@ fn supervise() -> bool {
         crashes.push(now);
         trip::diag::log("shell", "SUPERVISOR", "restart", "shell crashed");
         if crashes.len() >= 5 {
-            return true;
+            // Crashing in a loop: pause rather than leave the person with no bar or dock.
+            crashes.clear();
+            std::thread::sleep(std::time::Duration::from_secs(10));
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }

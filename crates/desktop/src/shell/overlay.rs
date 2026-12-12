@@ -39,7 +39,7 @@ fn settings() -> Settings {
             start_mode: StartMode::Active,
             ..Default::default()
         },
-        default_font: theme::UI,
+        default_font: theme::ui(),
         ..Default::default()
     }
 }
@@ -102,16 +102,28 @@ pub fn run_apps() -> anyhow::Result<()> {
             text_color: a.0.mode.palette().text,
         })
         .settings(settings())
-        .font(theme::INTER)
-        .font(theme::MONO)
+        .font(theme::INTER_REGULAR)
+        .font(theme::INTER_MEDIUM)
+        .font(theme::INTER_SEMIBOLD)
+        .font(theme::INTER_BOLD)
+        .font(theme::MONO_REGULAR)
+        .font(theme::MONO_MEDIUM)
+        .font(theme::MONO_BOLD)
+        .font(theme::MONO_EXTRABOLD)
         .run()?;
     #[cfg(not(target_os = "linux"))]
     iced::application(apps_boot, apps_update, apps_view)
         .title("Apps")
         .theme(|a: &AppsApp| theme::iced_theme(a.0.mode))
-        .font(theme::INTER)
-        .font(theme::MONO)
-        .default_font(theme::UI)
+        .font(theme::INTER_REGULAR)
+        .font(theme::INTER_MEDIUM)
+        .font(theme::INTER_SEMIBOLD)
+        .font(theme::INTER_BOLD)
+        .font(theme::MONO_REGULAR)
+        .font(theme::MONO_MEDIUM)
+        .font(theme::MONO_BOLD)
+        .font(theme::MONO_EXTRABOLD)
+        .default_font(theme::ui())
         .subscription(apps_subs)
         .window_size((1440.0, 900.0))
         .run()?;
@@ -145,7 +157,7 @@ fn ov_update(a: &mut OvApp, m: OvMsg) -> Task<OvMsg> {
                 return iced::exit();
             }
         }
-        OvMsg::Sock => return iced::exit(),
+        OvMsg::Sock => a.0.toggle(),
         OvMsg::Hypr => return Task::perform(async { overview::fetch() }, |d| OvMsg::Ev(overview::Ev::Data(d))),
         OvMsg::Shot(s) => return crate::shot::save(s),
         #[cfg(target_os = "linux")]
@@ -181,16 +193,28 @@ pub fn run_overview() -> anyhow::Result<()> {
             text_color: a.0.mode.palette().text,
         })
         .settings(settings())
-        .font(theme::INTER)
-        .font(theme::MONO)
+        .font(theme::INTER_REGULAR)
+        .font(theme::INTER_MEDIUM)
+        .font(theme::INTER_SEMIBOLD)
+        .font(theme::INTER_BOLD)
+        .font(theme::MONO_REGULAR)
+        .font(theme::MONO_MEDIUM)
+        .font(theme::MONO_BOLD)
+        .font(theme::MONO_EXTRABOLD)
         .run()?;
     #[cfg(not(target_os = "linux"))]
     iced::application(ov_boot, ov_update, ov_view)
         .title("Desktops")
         .theme(|a: &OvApp| theme::iced_theme(a.0.mode))
-        .font(theme::INTER)
-        .font(theme::MONO)
-        .default_font(theme::UI)
+        .font(theme::INTER_REGULAR)
+        .font(theme::INTER_MEDIUM)
+        .font(theme::INTER_SEMIBOLD)
+        .font(theme::INTER_BOLD)
+        .font(theme::MONO_REGULAR)
+        .font(theme::MONO_MEDIUM)
+        .font(theme::MONO_BOLD)
+        .font(theme::MONO_EXTRABOLD)
+        .default_font(theme::ui())
         .subscription(ov_subs)
         .window_size((1440.0, 900.0))
         .run()?;
@@ -226,6 +250,7 @@ fn sample_overview() -> Option<overview::Data> {
         y,
         w,
         h,
+        ..Default::default()
     };
     Some(overview::Data {
         wins: vec![
@@ -240,7 +265,7 @@ fn sample_overview() -> Option<overview::Data> {
         current: 1,
         monitor: (1440.0, 856.0),
         focused: "0x1".into(),
-        icons: Default::default(),
+        ..Default::default()
     })
 }
 
@@ -257,7 +282,8 @@ enum KeyMsg {
 }
 
 fn key_boot() -> (KeyApp, Task<KeyMsg>) {
-    (KeyApp(Keypad::new(Mode::load())), crate::shot::take(KeyMsg::Shot))
+    let thumbs = Task::perform(async { layouts::thumbs() }, |t| KeyMsg::Ev(layouts::Ev::Thumbs(t)));
+    (KeyApp(Keypad::new(Mode::load())), Task::batch([thumbs, crate::shot::take(KeyMsg::Shot)]))
 }
 
 fn key_update(a: &mut KeyApp, m: KeyMsg) -> Task<KeyMsg> {
@@ -303,16 +329,28 @@ pub fn run_layouts() -> anyhow::Result<()> {
             text_color: a.0.mode.palette().text,
         })
         .settings(settings())
-        .font(theme::INTER)
-        .font(theme::MONO)
+        .font(theme::INTER_REGULAR)
+        .font(theme::INTER_MEDIUM)
+        .font(theme::INTER_SEMIBOLD)
+        .font(theme::INTER_BOLD)
+        .font(theme::MONO_REGULAR)
+        .font(theme::MONO_MEDIUM)
+        .font(theme::MONO_BOLD)
+        .font(theme::MONO_EXTRABOLD)
         .run()?;
     #[cfg(not(target_os = "linux"))]
     iced::application(key_boot, key_update, key_view)
         .title("Layouts")
         .theme(|a: &KeyApp| theme::iced_theme(a.0.mode))
-        .font(theme::INTER)
-        .font(theme::MONO)
-        .default_font(theme::UI)
+        .font(theme::INTER_REGULAR)
+        .font(theme::INTER_MEDIUM)
+        .font(theme::INTER_SEMIBOLD)
+        .font(theme::INTER_BOLD)
+        .font(theme::MONO_REGULAR)
+        .font(theme::MONO_MEDIUM)
+        .font(theme::MONO_BOLD)
+        .font(theme::MONO_EXTRABOLD)
+        .default_font(theme::ui())
         .subscription(key_subs)
         .window_size((1440.0, 900.0))
         .run()?;

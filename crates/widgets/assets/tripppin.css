@@ -1,18 +1,19 @@
 /* Tripppin widget design: the Industrial look. Injected into every widget page.
    Colours follow the desktop theme (data-theme on <html>, switched live). */
-@font-face { font-family: "Inter Tight"; src: url("/_/fonts/InterTight.ttf"); font-weight: 100 900; }
+@font-face { font-family: "Inter"; src: url("/_/fonts/Inter.ttf"); font-weight: 100 900; }
 @font-face { font-family: "JetBrains Mono"; src: url("/_/fonts/JetBrainsMono.ttf"); font-weight: 100 800; }
 
 :root, :root[data-theme="dark"] {
   --ground: #101010; --grid: #1a1a1a; --panel: #151515; --inset: #0c0c0c; --raised: #1f1f1f;
-  --line: #2a2a2a; --line-strong: #3a3a3a; --text: #e8e4dc; --muted: #8a8780; --dim: #55524d;
+  --line: #3d3d3d; --line-strong: #6b6b6b; --text: #e8e4dc; --muted: #a8a49c; --dim: #8f8c85;
   --signal: #ff5a1f; --spark: #3ddc84; --on-signal: #0c0c0c;
   --ok: #3ddc84; --warn: #ffb020; --bad: #ff4d3d;
-  --ui: "Inter Tight", system-ui, sans-serif; --mono: "JetBrains Mono", ui-monospace, monospace;
+  --wt: 400; --wt-bold: 600; --case: uppercase;
+  --ui: "Inter", system-ui, sans-serif; --mono: "JetBrains Mono", ui-monospace, monospace;
 }
 :root[data-theme="light"] {
   --ground: #e6e3dc; --grid: #dcd8d0; --panel: #f4f2ed; --inset: #ebe8e1; --raised: #fbfaf7;
-  --line: #d3cfc6; --line-strong: #b3aea4; --text: #121212; --muted: #6e6b65; --dim: #9a968e;
+  --line: #bab5ab; --line-strong: #78746b; --text: #121212; --muted: #4d4a45; --dim: #5f5c56;
   --signal: #ff5a1f; --spark: #1f9d55; --on-signal: #0c0c0c;
   --ok: #1f9d55; --warn: #c07800; --bad: #d63a2a;
 }
@@ -23,7 +24,7 @@ html[data-theme="light"] { color-scheme: light; }
 body {
   margin: 0; height: 100vh; overflow: hidden; padding: 14px;
   background: var(--panel); border: 1px solid var(--line); color: var(--text);
-  font: 14px/1.4 var(--ui); -webkit-font-smoothing: antialiased; user-select: none; cursor: default;
+  font: 14px/1.4 var(--ui); font-weight: var(--wt); -webkit-font-smoothing: antialiased; user-select: none; cursor: default;
 }
 a { color: var(--signal); text-decoration: none; }
 h1, h2, h3 { margin: 0; font-weight: 600; letter-spacing: -0.01em; }
@@ -43,7 +44,7 @@ hr, .hair { border: 0; border-top: 1px solid var(--line); margin: 10px 0; height
 .scroll { overflow: auto; }
 
 /* text */
-.label { font: 600 11px/1 var(--mono); text-transform: uppercase; letter-spacing: 0.12em; color: var(--muted); }
+.label { font: var(--wt-bold) 11px/1 var(--lab, var(--mono)); text-transform: var(--case); letter-spacing: 0.12em; color: var(--muted); }
 .big { font: 600 40px/1.05 var(--mono); letter-spacing: -0.02em; }
 .huge { font: 600 64px/1 var(--mono); letter-spacing: -0.03em; }
 .mono { font-family: var(--mono); }
@@ -55,7 +56,7 @@ hr, .hair { border: 0; border-top: 1px solid var(--line); margin: 10px 0; height
 
 /* keys (buttons) */
 .btn, button {
-  font: 600 11px/1 var(--mono); text-transform: uppercase; letter-spacing: 0.12em; cursor: pointer;
+  font: var(--wt-bold) 11px/1 var(--lab, var(--mono)); text-transform: var(--case); letter-spacing: 0.12em; cursor: pointer;
   color: var(--text); background: var(--raised); border: 1px solid var(--line-strong); padding: 9px 12px;
 }
 .btn:hover, button:hover { border-color: var(--text); }

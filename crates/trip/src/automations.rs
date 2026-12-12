@@ -104,7 +104,7 @@ pub fn cron_matches(expr: &str, t: &timex::Local) -> bool {
         && field_matches(f[4], (t.weekday + 1) % 7, 0)
 }
 
-fn cron_valid(expr: &str) -> bool {
+pub fn cron_valid(expr: &str) -> bool {
     let f: Vec<&str> = expr.split_whitespace().collect();
     f.len() == 5 && f.iter().all(|x| x.chars().all(|c| c.is_ascii_digit() || "*/,-".contains(c)))
 }
@@ -259,11 +259,72 @@ fn message(a: &Automation) -> String {
     m
 }
 
+/// When schedules come due: shared by automations and trippers (tripd's scheduler).
 #[derive(Default)]
-struct Runner {
+pub struct Due {
     last: HashMap<String, i64>,
     active: HashMap<String, bool>,
     cron_minute: HashMap<String, i64>,
+}
+
+impl Due {
+    /// Marks `name` as last fired at `t`, so an interval counts from a run made by hand.
+    pub fn seen(&mut self, name: &str, t: i64) {
+        let last = self.last.entry(name.to_string()).or_insert(t);
+        *last = (*last).max(t);
+    }
+
+    /// Whether `name` fires now: on its cron minute (once), after its interval, or, with
+    /// `when`, once each time the condition becomes true.
+    pub fn check(
+        &mut self,
+        name: &str,
+        (every, cron, when): (Option<Duration>, Option<&str>, Option<&str>),
+        now: i64,
+        local: &timex::Local,
+    ) -> bool {
+        let due = if let Some(c) = cron {
+            let minute = now / 60;
+            let hit = cron_matches(c, local) && self.cron_minute.get(name) != Some(&minute);
+            if hit {
+                self.cron_minute.insert(name.to_string(), minute);
+            }
+            hit
+        } else {
+            let every = every.map_or(60, |d| d.as_secs() as i64);
+            let due = self.last.get(name).is_none_or(|t| now - t >= every);
+            if due {
+                self.last.insert(name.to_string(), now);
+            }
+            due
+        };
+        if !due {
+            return false;
+        }
+        match when {
+            Some(w) => {
+                let now_true = condition(w);
+                let was = self.active.insert(name.to_string(), now_true).unwrap_or(false);
+                now_true && !was
+            }
+            None => true,
+        }
+    }
+}
+
+/// Whether a condition ("battery<20", "disk>90") holds now.
+pub fn condition(when: &str) -> bool {
+    parse_when(when).is_some_and(|(n, _, _)| holds(when, reading(n)))
+}
+
+/// Whether `condition` can read this condition.
+pub fn condition_valid(when: &str) -> bool {
+    parse_when(when).is_some()
+}
+
+#[derive(Default)]
+struct Runner {
+    due: Due,
 }
 
 impl Runner {
@@ -271,33 +332,8 @@ impl Runner {
     fn tick(&mut self, now: i64, local: &timex::Local, all: &[(String, Automation)]) -> usize {
         let mut posted = 0;
         for (name, a) in all {
-            let due = if let Some(c) = &a.cron {
-                let minute = now / 60;
-                let hit = cron_matches(c, local) && self.cron_minute.get(name) != Some(&minute);
-                if hit {
-                    self.cron_minute.insert(name.clone(), minute);
-                }
-                hit
-            } else {
-                let every = a.every.as_deref().and_then(parse_every).map_or(60, |d| d.as_secs() as i64);
-                let due = self.last.get(name).is_none_or(|t| now - t >= every);
-                if due {
-                    self.last.insert(name.clone(), now);
-                }
-                due
-            };
-            if !due {
-                continue;
-            }
-            let fire = match &a.when {
-                Some(w) => {
-                    let now_true = parse_when(w).is_some_and(|(n, _, _)| holds(w, reading(n)));
-                    let was = self.active.insert(name.clone(), now_true).unwrap_or(false);
-                    now_true && !was
-                }
-                None => true,
-            };
-            if fire {
+            let every = a.every.as_deref().and_then(parse_every);
+            if self.due.check(name, (every, a.cron.as_deref(), a.when.as_deref()), now, local) {
                 post(&format!("AUTOMATION · {}", name.to_uppercase()), &message(a), a);
                 posted += 1;
             }

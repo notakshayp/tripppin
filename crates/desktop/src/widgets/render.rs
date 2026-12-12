@@ -3,7 +3,8 @@
 
 use super::chart;
 use crate::kit::{self, El, Key};
-use crate::theme::{LABEL, LABEL_BOLD, Palette, T_BODY, T_SMALL, UI, UI_BOLD};
+use crate::theme::Caps;
+use crate::theme::{Palette, T_BODY, T_SMALL, label_bold, label_font, ui, ui_bold};
 use iced::widget::{Space, canvas, column, container, row, text, text_input};
 use iced::{Alignment, Background, Color, Length};
 use serde_json::Value;
@@ -92,21 +93,26 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
         }
         Body::Label { text: t, size, tone, mono } => {
             let c = tone_color(tone_of(tone, sc), p);
-            let face = if *mono { LABEL } else { UI };
+            let face = if *mono { label_font() } else { ui() };
             let big = matches!(size, Size::Big | Size::Huge);
-            text(t.text(sc)).font(if big && !*mono { UI_BOLD } else { face }).size(px(*size)).color(c).into()
+            text(if *mono { t.text(sc).caps() } else { t.text(sc) })
+                .font(if big && !*mono { ui_bold() } else { face })
+                .size(px(*size))
+                .color(c)
+                .into()
         }
         Body::Metric { label, value, unit, tone } => {
             let c = tone_color(tone_of(tone, sc), p);
-            let mut v = row![text(value.text(sc)).font(UI_BOLD).size(34.0).color(c)].align_y(Alignment::End).spacing(6);
+            let mut v =
+                row![text(value.text(sc)).font(ui_bold()).size(34.0).color(c)].align_y(Alignment::End).spacing(6);
             if let Some(u) = unit {
-                v = v.push(text(u.text(sc)).font(LABEL).size(T_SMALL).color(p.muted));
+                v = v.push(text(crate::theme::shown(u.text(sc))).font(label_font()).size(T_SMALL).color(p.muted));
             }
             column![kit::label(label.text(sc), p), v].spacing(6).into()
         }
         Body::Badge { text: t, tone } => {
             let c = tone_color(tone_of(tone, sc), p);
-            container(text(t.text(sc).to_uppercase()).font(LABEL_BOLD).size(11.0).color(c))
+            container(text(t.text(sc).caps()).font(label_bold()).size(11.0).color(c))
                 .padding([2, 8])
                 .style(move |_| container::Style {
                     border: iced::Border { color: c, width: 1.0, radius: 0.0.into() },
@@ -171,7 +177,7 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
             let cur = sc.state.get(bind).map(show).unwrap_or_default();
             let key = bind.clone();
             let mut i = text_input(placeholder.as_deref().unwrap_or(""), &cur)
-                .font(UI)
+                .font(ui())
                 .size(T_BODY)
                 .padding(8)
                 .on_input(move |s| W::Set(key.clone(), s))

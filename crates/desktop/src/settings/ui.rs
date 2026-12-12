@@ -1,6 +1,7 @@
 //! Helpers shared by the Settings pages: background work, rows, fields, faders, downloads.
 
 use crate::kit::{self, El};
+use crate::theme::Caps;
 use crate::theme::{self, Palette};
 use iced::widget::{Space, button, column, container, row, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
@@ -84,7 +85,7 @@ pub fn wrap_row<'a, M: 'a>(items: Vec<El<'a, M>>) -> El<'a, M> {
 
 /// A status line in the signal colour that wraps, for a result the person must see.
 pub fn note<'a, M: 'a>(msg: &str, p: &'static Palette) -> El<'a, M> {
-    text(msg.to_uppercase()).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.signal).into()
+    text(msg.caps()).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.signal).into()
 }
 
 /// One line of a list: its cells side by side.
@@ -112,25 +113,25 @@ pub fn cell<'a, M: 'a>(e: impl Into<El<'a, M>>, w: impl Into<Length>) -> El<'a, 
 
 /// A name with a muted second line under it.
 pub fn name<'a, M: 'a>(title: &str, sub: &str, p: &'static Palette) -> El<'a, M> {
-    let mut c = column![text(title.to_string()).font(theme::UI).size(crate::theme::T_BODY).color(p.text)].spacing(3);
+    let mut c = column![text(title.to_string()).font(theme::ui()).size(crate::theme::T_BODY).color(p.text)].spacing(3);
     if !sub.is_empty() {
-        c = c.push(text(sub.to_string()).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.muted));
+        c = c.push(text(crate::theme::shown(sub)).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.muted));
     }
     c.into()
 }
 
 /// A plain mono value in the text colour.
 pub fn value<'a, M: 'a>(s: impl ToString, p: &'static Palette) -> El<'a, M> {
-    kit::mono(s.to_string().to_uppercase(), crate::theme::T_LABEL, p.text)
+    kit::mono(s.to_string().caps(), crate::theme::T_LABEL, p.text)
 }
 
 pub fn muted<'a, M: 'a>(s: impl ToString, p: &'static Palette) -> El<'a, M> {
-    kit::mono(s.to_string().to_uppercase(), crate::theme::T_LABEL, p.muted)
+    kit::mono(s.to_string().caps(), crate::theme::T_LABEL, p.muted)
 }
 
 /// A square light and a word: "● CONNECTED".
 pub fn status<'a, M: 'a>(on: bool, word: &str, p: &'static Palette) -> El<'a, M> {
-    row![kit::led(if on { p.spark } else { p.dim }, 8.0), kit::mono(word.to_uppercase(), crate::theme::T_LABEL, p.text)]
+    row![kit::led(if on { p.spark } else { p.dim }, 8.0), kit::mono(word.caps(), crate::theme::T_LABEL, p.text)]
         .spacing(8)
         .align_y(Alignment::Center)
         .into()
@@ -162,7 +163,7 @@ pub fn field<'a, M: Clone + 'a>(
 ) -> El<'a, M> {
     let mut t = text_input(hint, v)
         .on_input(on_input)
-        .font(theme::LABEL)
+        .font(theme::label_font())
         .size(12)
         .padding(Padding::from([11, 12]))
         .secure(secure)

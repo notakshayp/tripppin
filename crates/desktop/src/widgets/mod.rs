@@ -12,8 +12,19 @@ mod chart;
 mod host;
 #[cfg(target_os = "linux")]
 mod legacy;
+mod preview;
 mod render;
 mod sched;
+
+/// Wheel movement in pixels (the shell scrolls the widgets from the bare desktop with it).
+pub fn scroll_px(d: iced::mouse::ScrollDelta) -> i32 {
+    arrange::scroll_px(d)
+}
+
+/// `tripppin-desktop widget-preview FILE --shot PNG`: draws one widget with the data in FILE.
+pub fn preview(file: &std::path::Path) -> anyhow::Result<()> {
+    preview::run(file)
+}
 
 /// Runs the host; with `arrange`, asks the running one to toggle arrange mode instead.
 pub fn run(arrange: bool) -> anyhow::Result<()> {

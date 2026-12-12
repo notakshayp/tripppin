@@ -2,21 +2,200 @@
 //! desktop draws comes from a `Palette`, so dark and light are the same design.
 
 use iced::{Color, Font, font};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-/// The interface face (Inter Tight) and the label face (JetBrains Mono), bundled.
-pub const INTER: &[u8] = include_bytes!("../fonts/InterTight.ttf");
-pub const MONO: &[u8] = include_bytes!("../fonts/JetBrainsMono.ttf");
+/// The interface face (Inter) and the label face (JetBrains Mono), bundled as real static cuts:
+/// cosmic-text only applies the width axis of a variable font, so a variable file would draw
+/// every weight as Regular. Other scripts, emoji and symbols come from the system fonts
+/// (fontconfig's database, which cosmic-text loads next to these).
+pub const INTER_REGULAR: &[u8] = include_bytes!("../fonts/Inter-Regular.ttf");
+pub const INTER_MEDIUM: &[u8] = include_bytes!("../fonts/Inter-Medium.ttf");
+pub const INTER_SEMIBOLD: &[u8] = include_bytes!("../fonts/Inter-SemiBold.ttf");
+pub const INTER_BOLD: &[u8] = include_bytes!("../fonts/Inter-Bold.ttf");
+pub const MONO_REGULAR: &[u8] = include_bytes!("../fonts/JetBrainsMono-Regular.ttf");
+pub const MONO_MEDIUM: &[u8] = include_bytes!("../fonts/JetBrainsMono-Medium.ttf");
+pub const MONO_BOLD: &[u8] = include_bytes!("../fonts/JetBrainsMono-Bold.ttf");
+pub const MONO_EXTRABOLD: &[u8] = include_bytes!("../fonts/JetBrainsMono-ExtraBold.ttf");
 
-pub const UI: Font = Font::with_name("Inter Tight");
-pub const UI_BOLD: Font = Font { weight: font::Weight::Semibold, ..UI };
-pub const LABEL: Font = Font::with_name("JetBrains Mono");
-pub const LABEL_BOLD: Font = Font { weight: font::Weight::Bold, ..LABEL };
+const UI_FACE: Font = Font::with_name("Inter");
+const LABEL_FACE: Font = Font::with_name("JetBrains Mono");
+
+/// Settings → Appearance: how heavy the text is, and whether labels are capitals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Weight {
+    #[default]
+    Regular,
+    Medium,
+    Bold,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Case {
+    #[default]
+    Upper,
+    Normal,
+}
+
+/// Settings → Appearance: which face the text uses. Mixed is sans text with mono labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Family {
+    #[default]
+    Mixed,
+    Sans,
+    Mono,
+}
+
+/// Settings → Appearance: what the widget screen is drawn on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Desk {
+    /// A dot grid on the widgets' 40 px cells, still.
+    #[default]
+    Dots,
+    /// Contour lines of a slowly changing terrain, like a hiking map.
+    Topography,
+}
+
+/// The saved desk background (Dots when there is none).
+pub fn load_desk() -> Desk {
+    std::fs::read_to_string(trip::paths::config_dir().join("appearance.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| serde_json::from_value(v["desk"].clone()).ok())
+        .unwrap_or_default()
+}
+
+static FAMILY: AtomicU8 = AtomicU8::new(0);
+static WEIGHT: AtomicU8 = AtomicU8::new(0);
+static UPPER: AtomicBool = AtomicBool::new(true);
+
+pub fn set_type(w: Weight, c: Case, f: Family) {
+    FAMILY.store(f as u8, Ordering::Relaxed);
+    WEIGHT.store(w as u8, Ordering::Relaxed);
+    UPPER.store(c == Case::Upper, Ordering::Relaxed);
+}
+
+fn weights(regular: font::Weight, medium: font::Weight, bold: font::Weight) -> font::Weight {
+    match WEIGHT.load(Ordering::Relaxed) {
+        0 => regular,
+        1 => medium,
+        _ => bold,
+    }
+}
+
+fn family(label: bool) -> Font {
+    match FAMILY.load(Ordering::Relaxed) {
+        1 => UI_FACE,
+        2 => LABEL_FACE,
+        _ if label => LABEL_FACE,
+        _ => UI_FACE,
+    }
+}
+
+/// The interface face and its heavier cut, at the saved weight and family.
+pub fn ui() -> Font {
+    Font { weight: weights(font::Weight::Normal, font::Weight::Medium, font::Weight::Bold), ..family(false) }
+}
+
+pub fn ui_bold() -> Font {
+    Font { weight: weights(font::Weight::Semibold, font::Weight::Bold, font::Weight::ExtraBold), ..family(false) }
+}
+
+/// The label face and its heavier cut.
+pub fn label_font() -> Font {
+    Font { weight: weights(font::Weight::Normal, font::Weight::Medium, font::Weight::Bold), ..family(true) }
+}
+
+pub fn label_bold() -> Font {
+    Font { weight: weights(font::Weight::Bold, font::Weight::Bold, font::Weight::ExtraBold), ..family(true) }
+}
+
+/// Code and numbers stay mono whatever the family.
+pub fn code_font() -> Font {
+    Font { weight: weights(font::Weight::Normal, font::Weight::Medium, font::Weight::Bold), ..LABEL_FACE }
+}
+
+/// Reads the saved type settings; `main` calls it before any window is built, so the default
+/// font handed to iced already matches the file.
+pub fn init() {
+    Mode::load();
+}
+
+/// Capitals for labels, or the text as written, as Appearance says.
+pub trait Caps {
+    fn caps(&self) -> String;
+}
+
+impl<T: AsRef<str> + ?Sized> Caps for T {
+    fn caps(&self) -> String {
+        if UPPER.load(Ordering::Relaxed) { self.as_ref().to_uppercase() } else { fold(self.as_ref()) }
+    }
+}
+
+/// Text for a label face: with Letter case = Upper it is as written; with Normal, text written in
+/// capitals ("SHARP · 0 PX") becomes "Sharp · 0 px" (key names and acronyms stay).
+pub fn shown(s: impl AsRef<str>) -> String {
+    if UPPER.load(Ordering::Relaxed) { s.as_ref().to_string() } else { fold(s.as_ref()) }
+}
+
+/// Words that stay in capitals in Normal case: key names and acronyms.
+const KEEP: [&str; 24] = [
+    "SUPER", "ALT", "CTRL", "SHIFT", "ESC", "TAB", "ENTER", "CPU", "GPU", "RAM", "USB", "DNS", "VPN", "AI", "ISO",
+    "SSID", "PIN", "OK", "UI", "LAN", "IP", "NFC", "HDR", "PDF",
+];
+
+/// Sentence case for a string written in capitals; anything with lower case in it is left alone.
+fn fold(s: &str) -> String {
+    if !s.chars().any(char::is_alphabetic) || s.chars().any(char::is_lowercase) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut first = true;
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String, first: &mut bool| {
+        if word.is_empty() {
+            return;
+        }
+        let keep = KEEP.contains(&word.as_str())
+            || (word.len() >= 2 && word.starts_with('F') && word[1..].chars().all(|c| c.is_ascii_digit()));
+        if keep {
+            out.push_str(word);
+        } else {
+            let mut cs = word.chars();
+            if let Some(c) = cs.next() {
+                if *first {
+                    out.extend(c.to_uppercase());
+                } else {
+                    out.extend(c.to_lowercase());
+                }
+                out.extend(cs.flat_map(char::to_lowercase));
+            }
+        }
+        if word.chars().any(char::is_alphabetic) {
+            *first = false;
+        }
+        word.clear();
+    };
+    for c in s.chars() {
+        if c.is_alphanumeric() {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out, &mut first);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out, &mut first);
+    out
+}
 
 // --- type scale (px) ---
 /// Mono labels (uppercase; no letter-spacing in iced, so the size does the work).
 pub const T_LABEL: f32 = 12.0;
 /// Secondary text.
-pub const T_SMALL: f32 = 13.5;
+pub const T_SMALL: f32 = 13.0;
 /// Body text (line height 1.45).
 pub const T_BODY: f32 = 15.0;
 pub const T_H3: f32 = 18.0;
@@ -25,22 +204,16 @@ pub const T_H1: f32 = 28.0;
 /// Line height for body copy.
 pub const LINE: f32 = 1.45;
 
-pub const SIGNALS: [(&str, u32); 5] = [
-    ("Signal orange", 0xff5a1f),
-    ("Spark green", 0x3ddc84),
-    ("Cobalt", 0x3b5bdb),
-    ("Sodium", 0xfcc419),
-    ("Bone", 0xe8e4dc),
-];
+pub const SIGNALS: [(&str, u32); 5] = trip::idle::SIGNALS;
 
-// --- spacing scale (px) ---
-pub const GAP_S: f32 = 10.0;
-pub const GAP_M: f32 = 14.0;
-pub const GAP_L: f32 = 20.0;
+// --- spacing scale (px): an 8-pt grid, with 4 for fine steps ---
+pub const GAP_S: f32 = 8.0;
+pub const GAP_M: f32 = 16.0;
+pub const GAP_L: f32 = 24.0;
 /// Vertical padding of a list row.
-pub const ROW_V: f32 = 15.0;
+pub const ROW_V: f32 = 16.0;
 /// Padding inside a panel.
-pub const PANEL: f32 = 22.0;
+pub const PANEL: f32 = 24.0;
 /// Smallest hit target.
 pub const HIT: f32 = 36.0;
 
@@ -87,11 +260,11 @@ pub const DARK: Palette = Palette {
     panel: hex(0x151515),
     inset: hex(0x0c0c0c),
     raised: hex(0x1f1f1f),
-    line: hex(0x2a2a2a),
-    line_strong: hex(0x3a3a3a),
+    line: hex(0x3d3d3d),
+    line_strong: hex(0x6b6b6b),
     text: hex(0xe8e4dc),
-    muted: hex(0x8a8780),
-    dim: hex(0x55524d),
+    muted: hex(0xa8a49c),
+    dim: hex(0x8f8c85),
     signal: hex(0xff5a1f),
     spark: hex(0x3ddc84),
     on_signal: hex(0x0c0c0c),
@@ -104,11 +277,11 @@ pub const LIGHT: Palette = Palette {
     panel: hex(0xf4f2ed),
     inset: hex(0xebe8e1),
     raised: hex(0xfbfaf7),
-    line: hex(0xd3cfc6),
-    line_strong: hex(0xb3aea4),
+    line: hex(0xbab5ab),
+    line_strong: hex(0x78746b),
     text: hex(0x121212),
-    muted: hex(0x6e6b65),
-    dim: hex(0x9a968e),
+    muted: hex(0x4d4a45),
+    dim: hex(0x5f5c56),
     signal: hex(0xff5a1f),
     spark: hex(0x1f9d55),
     on_signal: hex(0x0c0c0c),
@@ -154,12 +327,21 @@ impl Mode {
 
     /// The saved choice (Settings → Appearance), dark when there is none.
     pub fn load() -> Mode {
-        let path = trip::paths::config_dir().join("appearance.json");
-        std::fs::read_to_string(path)
+        static LAST: AtomicU8 = AtomicU8::new(0);
+        // A file caught mid-write or missing keeps what was last read, rather than flipping to dark.
+        let Some(v) = std::fs::read_to_string(trip::paths::config_dir().join("appearance.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| serde_json::from_value(v["mode"].clone()).ok())
-            .unwrap_or_default()
+        else {
+            return if LAST.load(Ordering::Relaxed) == 1 { Mode::Light } else { Mode::Dark };
+        };
+        fn get<T: serde::de::DeserializeOwned + Default>(v: &serde_json::Value, k: &str) -> T {
+            serde_json::from_value(v[k].clone()).unwrap_or_default()
+        }
+        set_type(get(&v, "weight"), get(&v, "case"), get(&v, "family"));
+        let mode: Mode = get(&v, "mode");
+        LAST.store((mode == Mode::Light) as u8, Ordering::Relaxed);
+        mode
     }
 }
 
@@ -228,4 +410,17 @@ pub fn iced_theme_for(mode: Mode, signal: usize) -> iced::Theme {
             danger: p.signal,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fold;
+
+    #[test]
+    fn capitals_become_sentence_case_but_key_names_stay() {
+        assert_eq!(fold("SHARP · 0 PX"), "Sharp · 0 px");
+        assert_eq!(fold("ASK  SUPER SPACE"), "Ask  SUPER space");
+        assert_eq!(fold("ESC TO FINISH"), "ESC to finish");
+        assert_eq!(fold("Already Mixed"), "Already Mixed");
+    }
 }

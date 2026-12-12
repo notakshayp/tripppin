@@ -64,12 +64,10 @@ desktop() {
     mkdir -p "$HOME/.config/tripppin"
     [ -f "$HOME/.config/tripppin/hyprland.conf" ] || : >"$HOME/.config/tripppin/hyprland.conf"
     [ -f "$HOME/.config/tripppin/settings.conf" ] || : >"$HOME/.config/tripppin/settings.conf"
-    hypr=Hyprland
-    command -v start-hyprland >/dev/null && hypr="start-hyprland --"
     tries=0
     while [ "$tries" -lt 3 ]; do
         start=$(date +%s)
-        XDG_CURRENT_DESKTOP=Hyprland dbus-run-session $hypr -c /etc/tripppin/hyprland.conf \
+        XDG_CURRENT_DESKTOP=Hyprland dbus-run-session Hyprland -c /etc/tripppin/hyprland.conf \
             >"$XDG_RUNTIME_DIR/hyprland.log" 2>&1
         [ $? -eq 0 ] && exit 0
         if [ $(( $(date +%s) - start )) -gt 30 ]; then tries=0; else tries=$((tries + 1)); fi

@@ -15,7 +15,8 @@ use super::render::{self, Do, W};
 use super::sched::{Ev, Sched, Tx};
 use crate::kit::{self, El};
 use crate::shell::{hypr, overview};
-use crate::theme::{self, LABEL_BOLD, Mode, Palette, UI};
+use crate::theme::Caps;
+use crate::theme::{self, Mode, Palette, label_bold, ui};
 use iced::futures::{SinkExt, StreamExt};
 use iced::widget::{Space, canvas, column, container, mouse_area, pin, row, stack, text};
 use iced::window::Id;
@@ -43,11 +44,17 @@ pub fn run() -> anyhow::Result<()> {
         .style(|h: &Host, _| iced::theme::Style { background_color: Color::TRANSPARENT, text_color: h.p().text })
         .settings(Settings {
             layer_settings: LayerShellSettings { start_mode: StartMode::Background, ..Default::default() },
-            default_font: theme::UI,
+            default_font: theme::ui(),
             ..Default::default()
         })
-        .font(theme::INTER)
-        .font(theme::MONO)
+        .font(theme::INTER_REGULAR)
+        .font(theme::INTER_MEDIUM)
+        .font(theme::INTER_SEMIBOLD)
+        .font(theme::INTER_BOLD)
+        .font(theme::MONO_REGULAR)
+        .font(theme::MONO_MEDIUM)
+        .font(theme::MONO_BOLD)
+        .font(theme::MONO_EXTRABOLD)
         .run()?;
     Ok(())
 }
@@ -107,6 +114,8 @@ struct Arranging {
     panel: bool,
     catalog: Vec<builtins::Entry>,
     confirm: Option<String>,
+    /// Widgets moved or resized since arrange began (saved again on the way out).
+    touched: Vec<String>,
 }
 
 struct Host {
@@ -120,6 +129,16 @@ struct Host {
     legacy: Legacy,
     arranging: Option<Arranging>,
     drag: Option<Drag>,
+    /// How far the canvas is scrolled up, in pixels.
+    scroll: i32,
+    /// How far the wheel went past an end, and the rubber band that shows it springing home.
+    over: f32,
+    band: crate::spring::Spring,
+    over_at: Option<std::time::Instant>,
+    /// The lowest row a web widget (drawn by `tripppin-widgets`) reaches.
+    web_low: i32,
+    /// Windows cover the focused desktop: the widgets are closed until it is empty again.
+    covered: bool,
 }
 
 #[to_layer_message(multi)]
@@ -134,12 +153,20 @@ enum Msg {
     W(String, W),
     Hit(String, chart::Hit),
     Hover(String, bool),
+    Scroll(i32),
+    /// A frame while the rubber band springs home.
+    Band(std::time::Instant),
+    Covered(bool),
     DragStart(String, Zone),
     DragPoll,
     DragEnd,
     Hide(String),
     Ar(Ar),
     Esc,
+}
+
+fn trip_web_scroll_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|r| std::path::Path::new(&r).join("tripppin-widgets-scroll"))
 }
 
 fn cells(w: &WebWidget) -> Cells {
@@ -164,6 +191,12 @@ impl Host {
             legacy: Legacy::default(),
             arranging: None,
             drag: None,
+            scroll: 0,
+            over: 0.0,
+            band: crate::spring::Spring::with(0.0, 0.4, 1.0),
+            over_at: None,
+            web_low: 0,
+            covered: webwidget::desktop_covered(),
         };
         let t = h.sync();
         (h, t)
@@ -174,8 +207,92 @@ impl Host {
     }
 
     fn clamp(&self, c: Cells) -> Cells {
-        let b = self.bounds;
+        let b = self.room();
         c.clamp_in(b.cols as i32, b.top_cell, b.bottom_cell)
+    }
+
+    /// The lowest cell row any widget reaches.
+    fn lowest(&self) -> i32 {
+        let live = self.live.values().map(|l| l.meta.y + l.meta.h as i32);
+        let frames = self.arranging.iter().flat_map(|a| a.frames.iter().map(|f| f.cells.y + f.cells.h as i32));
+        live.chain(frames).chain([self.web_low]).max().unwrap_or(0)
+    }
+
+    /// The screen's bounds, grown to hold the widgets and a few spare rows to drop one lower.
+    fn room(&self) -> Bounds {
+        let b = self.bounds;
+        Bounds { bottom_cell: b.bottom_cell.max(self.lowest() + 8), ..b }
+    }
+
+    /// How far the canvas may scroll: the lowest widget stays on screen with a row of room under it
+    /// (eight while arranging, to drop one lower). Never below 0, so the top stops at the bar.
+    fn max_scroll(&self) -> i32 {
+        let (low, bottom) = (self.lowest(), self.bounds.bottom_cell);
+        let rows = if self.arranging.is_some() {
+            low + 8 - bottom
+        } else if low > bottom {
+            low + 1 - bottom
+        } else {
+            0
+        };
+        rows.max(0) * webwidget::CELL as i32
+    }
+
+    /// Moves the canvas by `dy` pixels (within its length) and puts the widgets where it shows them.
+    fn scroll_by(&mut self, dy: i32) -> Task<Msg> {
+        if self.covered {
+            return Task::none();
+        }
+        let max = self.max_scroll();
+        if dy != 0
+            && let Some(over) = crate::elastic::take(self.over, dy as f32, self.scroll <= 0, self.scroll >= max)
+        {
+            // Past an end: the canvas gives a little, less the further it goes, then springs back.
+            let was = self.shown();
+            self.over = over;
+            let screen = (self.bounds.bottom_cell.max(4) * webwidget::CELL as i32) as f32;
+            self.band.set(crate::spring::rubber(over, screen));
+            self.over_at = Some(std::time::Instant::now());
+            return if self.shown() == was { Task::none() } else { self.replace() };
+        }
+        let to = (self.scroll + dy).clamp(0, max);
+        if to == self.scroll {
+            return Task::none();
+        }
+        self.scroll = to;
+        self.replace()
+    }
+
+    /// A frame of the band springing home.
+    fn band_frame(&mut self, now: std::time::Instant) -> Task<Msg> {
+        let was = self.shown();
+        if self.over != 0.0 && self.over_at.is_some_and(|t| now.duration_since(t) >= Duration::from_millis(110)) {
+            self.over = 0.0;
+            self.band.to(0.0);
+        }
+        self.band.tick(now);
+        if self.shown() == was { Task::none() } else { self.replace() }
+    }
+
+    /// Where the canvas shows: its scroll plus whatever the rubber band adds.
+    fn shown(&self) -> i32 {
+        self.scroll + self.band.value.round() as i32
+    }
+
+    /// Puts every widget where the canvas now shows it.
+    fn replace(&self) -> Task<Msg> {
+        self.tell_web();
+        Task::batch(self.live.values().map(|l| self.place(l.win, cells(&l.meta))))
+    }
+
+    /// Hands the scroll offset to the web widget host, which draws its own surfaces.
+    fn tell_web(&self) {
+        if let Some(p) = trip_web_scroll_file() {
+            let _ = std::fs::write(p, self.shown().to_string());
+        }
+        // Web widgets first, then the shell's background: both just re-place, so they land together.
+        crate::shell::signal_widgets_web("scroll");
+        crate::shell::signal_shell(&format!("desk-scroll {}", self.shown()));
     }
 
     fn layer(&self) -> Layer {
@@ -186,7 +303,10 @@ impl Host {
     fn sync(&mut self) -> Task<Msg> {
         let all = webwidget::load_placed_in(self.bounds);
         self.legacy.want(all.iter().any(|w| w.kind == Kind::Web && !w.hidden));
-        let want: Vec<WebWidget> = all.into_iter().filter(|w| w.kind != Kind::Web && !w.hidden).collect();
+        self.web_low =
+            all.iter().filter(|w| w.kind == Kind::Web && !w.hidden).map(|w| w.y + w.h as i32).max().unwrap_or(0);
+        let shown = !self.covered || self.arranging.is_some();
+        let want: Vec<WebWidget> = all.into_iter().filter(|w| shown && w.kind != Kind::Web && !w.hidden).collect();
         let mut tasks = Vec::new();
         let gone: Vec<String> = self.live.keys().filter(|id| !want.iter().any(|w| &w.id == *id)).cloned().collect();
         for id in gone {
@@ -222,13 +342,14 @@ impl Host {
         if self.arranging.is_some() {
             self.rebuild_frames();
         }
+        tasks.push(self.scroll_by(0));
         Task::batch(tasks)
     }
 
     fn place(&self, win: Id, c: Cells) -> Task<Msg> {
         let (x, y, w, h) = c.px();
         Task::batch([
-            Task::done(Msg::MarginChange { id: win, margin: (y, 0, 0, x) }),
+            Task::done(Msg::MarginChange { id: win, margin: (y - self.shown(), 0, 0, x) }),
             Task::done(Msg::SizeChange { id: win, size: (w as u32, h as u32) }),
         ])
     }
@@ -260,7 +381,7 @@ impl Host {
                 layer: self.layer(),
                 anchor: Anchor::Top | Anchor::Left,
                 exclusive_zone: Some(-1),
-                margin: Some((y, 0, 0, x)),
+                margin: Some((y - self.shown(), 0, 0, x)),
                 keyboard_interactivity: KeyboardInteractivity::OnDemand,
                 namespace: Some("tripppin-widget".into()),
                 ..Default::default()
@@ -293,11 +414,22 @@ impl Host {
     }
 
     fn rebuild_frames(&mut self) {
-        let frames: Vec<Frame> = webwidget::load_placed_in(self.bounds)
+        let all = webwidget::load_placed_in(self.bounds);
+        self.web_low =
+            all.iter().filter(|w| w.kind == Kind::Web && !w.hidden).map(|w| w.y + w.h as i32).max().unwrap_or(0);
+        let shown: Vec<WebWidget> = all.into_iter().filter(|w| !w.hidden).collect();
+        let old = self.arranging.as_mut().map(|a| std::mem::take(&mut a.frames)).unwrap_or_default();
+        // Frames keep their order and the place the pointer left them (the folder watch must not
+        // shuffle them under a drag: a frame is found by index while it is held).
+        let mut frames: Vec<Frame> = old
             .into_iter()
-            .filter(|w| !w.hidden)
-            .map(|w| Frame { id: w.id.clone(), title: w.title.clone(), cells: self.clamp(cells(&w)) })
+            .filter_map(|f| shown.iter().find(|w| w.id == f.id).map(|w| Frame { title: w.title.clone(), ..f }))
             .collect();
+        for w in &shown {
+            if !frames.iter().any(|f| f.id == w.id) {
+                frames.push(Frame { id: w.id.clone(), title: w.title.clone(), cells: self.clamp(cells(w)) });
+            }
+        }
         let catalog = builtins::catalog();
         if let Some(a) = &mut self.arranging {
             a.frames = frames;
@@ -310,8 +442,14 @@ impl Host {
     fn enter_arrange(&mut self) -> Task<Msg> {
         let overlay = Id::unique();
         self.surfaces.insert(overlay, (Kind2::Overlay, String::new()));
-        self.arranging =
-            Some(Arranging { overlay, frames: Vec::new(), panel: false, catalog: Vec::new(), confirm: None });
+        self.arranging = Some(Arranging {
+            overlay,
+            frames: Vec::new(),
+            panel: false,
+            catalog: Vec::new(),
+            confirm: None,
+            touched: Vec::new(),
+        });
         self.rebuild_frames();
         Task::done(Msg::NewLayerShell {
             settings: NewLayerShellSettings {
@@ -329,6 +467,12 @@ impl Host {
 
     fn leave_arrange(&mut self) -> Task<Msg> {
         let Some(a) = self.arranging.take() else { return Task::none() };
+        // Whatever a frame shows is what is kept, even if its drop was never seen.
+        for f in &a.frames {
+            if a.touched.contains(&f.id) && webwidget::read(&f.id).is_some_and(|m| cells(&m) != f.cells) {
+                self.save_cells(&f.id, f.cells);
+            }
+        }
         self.surfaces.remove(&a.overlay);
         window::close(a.overlay)
     }
@@ -349,7 +493,7 @@ impl Host {
     fn pointer_drag(&mut self, cursor: (f64, f64)) -> Task<Msg> {
         let Some(d) = &self.drag else { return Task::none() };
         let (dx, dy) = (cursor.0 - d.from.0, cursor.1 - d.from.1);
-        let b = self.bounds;
+        let b = self.room();
         let target = match d.zone {
             Zone::Corner => trip::widgetgrid::resized_in(d.start, dx, dy, b.cols as i32, b.bottom_cell),
             _ => trip::widgetgrid::moved_in(d.start, dx, dy, b.cols as i32, b.top_cell, b.bottom_cell),
@@ -439,6 +583,12 @@ fn update(h: &mut Host, m: Msg) -> Task<Msg> {
     match m {
         Msg::Bg(ev) => return background(h, ev),
         Msg::Poll => return h.sync(),
+        Msg::Covered(c) => {
+            if c != h.covered {
+                h.covered = c;
+                return h.sync();
+            }
+        }
         Msg::Look => {
             h.mode = Mode::load();
             h.signal = theme::load_signal();
@@ -461,6 +611,8 @@ fn update(h: &mut Host, m: Msg) -> Task<Msg> {
                 return h.leave_arrange();
             }
         }
+        Msg::Scroll(dy) => return h.scroll_by(dy),
+        Msg::Band(now) => return h.band_frame(now),
         Msg::Hover(id, on) => {
             if let Some(l) = h.live.get_mut(&id) {
                 l.hover = on;
@@ -603,11 +755,15 @@ fn on_arrange(h: &mut Host, a: Ar) -> Task<Msg> {
                 ar.confirm = None;
             }
         }
+        Ar::Scroll(dy) => return h.scroll_by(dy),
         Ar::Drag(i, target) => {
             let Some(ar) = &mut h.arranging else { return Task::none() };
             let busy = ar.frames.iter().enumerate().any(|(j, f)| j != i && f.cells.overlaps(target));
             if !busy && let Some(f) = ar.frames.get_mut(i) {
                 f.cells = target;
+                if !ar.touched.contains(&f.id) {
+                    ar.touched.push(f.id.clone());
+                }
             }
         }
         Ar::Drop(i) => {
@@ -695,8 +851,10 @@ fn overlay_view<'a>(h: &'a Host, p: &'static Palette) -> El<'a, Msg> {
         .height(Length::Fill)
         .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() });
     // The live widgets at their (possibly being dragged) places, then the grid and frames over them.
-    let mut layers: Vec<El<'_, Ar>> =
-        vec![ground.into(), canvas(arrange::Grid { p }).width(Length::Fill).height(Length::Fill).into()];
+    let mut layers: Vec<El<'_, Ar>> = vec![
+        ground.into(),
+        canvas(arrange::Grid { p, scroll: h.scroll }).width(Length::Fill).height(Length::Fill).into(),
+    ];
     for f in &a.frames {
         let (x, y, w, hh) = f.cells.px();
         let inner: El<'_, Msg> = match h.live.get(&f.id) {
@@ -713,10 +871,12 @@ fn overlay_view<'a>(h: &'a Host, p: &'static Palette) -> El<'a, Msg> {
                 .into(),
         };
         let inner: El<'_, Ar> = inner.map(|_| Ar::Noop);
-        layers.push(pin(container(inner).width(w as f32).height(hh as f32)).x(x as f32).y(y as f32).into());
+        layers
+            .push(pin(container(inner).width(w as f32).height(hh as f32)).x(x as f32).y((y - h.scroll) as f32).into());
     }
-    let frames =
-        canvas(arrange::Program { frames: &a.frames, bounds: h.bounds, p }).width(Length::Fill).height(Length::Fill);
+    let frames = canvas(arrange::Program { frames: &a.frames, bounds: h.room(), scroll: h.scroll, p })
+        .width(Length::Fill)
+        .height(Length::Fill);
     layers.push(frames.into());
     layers.push(arrange::banner(p));
     if a.panel {
@@ -729,7 +889,7 @@ fn overlay_view<'a>(h: &'a Host, p: &'static Palette) -> El<'a, Msg> {
 fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Container<'a, Msg> {
     let wid = l.meta.id.clone();
     let content: El<'a, Msg> = match &l.body {
-        Body::Bad(e) => text(format!("This widget cannot run: {e}")).font(UI).size(12.0).color(chart::BAD).into(),
+        Body::Bad(e) => text(format!("This widget cannot run: {e}")).font(ui()).size(12.0).color(chart::BAD).into(),
         Body::Tree(d) => {
             let sc = Scope { data: &l.data, state: &l.state, item: None };
             let w2 = wid.clone();
@@ -737,7 +897,7 @@ fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Contain
         }
         Body::Script { out: None } => kit::mono("...", 12.0, p.dim),
         Body::Script { out: Some(Err(e)) } => {
-            text(format!("Script error: {e}")).font(UI).size(12.0).color(chart::BAD).into()
+            text(format!("Script error: {e}")).font(ui()).size(12.0).color(chart::BAD).into()
         }
         Body::Script { out: Some(Ok(Out::Tree(n))) } => {
             let sc = Scope { data: &l.data, state: &l.state, item: None };
@@ -756,7 +916,7 @@ fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Contain
     }
     body = body.push(content);
     if let Some((name, e)) = l.errors.iter().next() {
-        body = body.push(text(format!("{name}: {}", widgetspec::show(e))).font(UI).size(11.0).color(chart::BAD));
+        body = body.push(text(format!("{name}: {}", widgetspec::show(e))).font(ui()).size(11.0).color(chart::BAD));
     }
     container(body).padding(16).width(Length::Fill).height(Length::Fill).style(move |_| container::Style {
         background: Some(Background::Color(p.panel)),
@@ -775,9 +935,9 @@ fn widget_view<'a>(h: &'a Host, l: &'a Live, p: &'static Palette) -> El<'a, Msg>
         let strip = mouse_area(
             container(
                 row![
-                    text(l.meta.title.to_uppercase()).font(LABEL_BOLD).size(10.0).color(p.on_signal),
+                    text(l.meta.title.caps()).font(label_bold()).size(10.0).color(p.on_signal),
                     Space::new().width(Length::Fill),
-                    mouse_area(text("\u{d7}").font(LABEL_BOLD).size(14.0).color(p.on_signal))
+                    mouse_area(text("\u{d7}").font(label_bold()).size(14.0).color(p.on_signal))
                         .on_press(Msg::Hide(id.clone())),
                 ]
                 .align_y(Alignment::Center),
@@ -798,7 +958,11 @@ fn widget_view<'a>(h: &'a Host, l: &'a Live, p: &'static Palette) -> El<'a, Msg>
             column![strip, Space::new().height(Length::Fill), row![Space::new().width(Length::Fill), grip]].into(),
         );
     }
-    mouse_area(stack(layers)).on_enter(Msg::Hover(wid.clone(), true)).on_exit(Msg::Hover(wid, false)).into()
+    mouse_area(stack(layers))
+        .on_enter(Msg::Hover(wid.clone(), true))
+        .on_exit(Msg::Hover(wid, false))
+        .on_scroll(|d| Msg::Scroll(-arrange::scroll_px(d)))
+        .into()
 }
 
 // ---- subscriptions ----------------------------------------------------------------------
@@ -811,11 +975,15 @@ fn subscription(h: &Host) -> Subscription<Msg> {
         Subscription::run(|| {
             iced::futures::StreamExt::map(overview::requests("tripppin-widgets"), |line| match line.as_str() {
                 "look" => Msg::Look,
+                l if l.starts_with("scroll ") => Msg::Scroll(l[7..].trim().parse().unwrap_or(0)),
                 _ => Msg::Arrange,
             })
         }),
         Subscription::run(hypr_events),
     ];
+    if h.over != 0.0 || h.band.moving() {
+        subs.push(iced::time::every(Duration::from_millis(16)).map(Msg::Band));
+    }
     if h.drag.is_some() {
         subs.push(iced::time::every(Duration::from_millis(16)).map(|_| Msg::DragPoll));
         subs.push(event::listen_with(|e, _, _| match e {
@@ -895,10 +1063,17 @@ fn hypr_events() -> impl iced::futures::Stream<Item = Msg> {
     iced::stream::channel(8, async |mut out: iced::futures::channel::mpsc::Sender<Msg>| {
         let (tx, mut rx) = iced::futures::channel::mpsc::unbounded::<Msg>();
         std::thread::spawn(move || {
+            let mut covered = webwidget::desktop_covered();
             hypr::listen_lines(|line| {
                 let t = line.trim();
                 let m = if t == "submap>>arrange" {
                     Some(Msg::Arrange)
+                } else if webwidget::desktop_event(t) {
+                    let now = webwidget::desktop_covered();
+                    (now != covered).then(|| {
+                        covered = now;
+                        Msg::Covered(now)
+                    })
                 } else if t.starts_with("monitor") || t == "configreloaded>>" {
                     Some(Msg::Bounds(webwidget::desktop_bounds()))
                 } else {

@@ -101,7 +101,10 @@ pub fn set_mode(mode: Mode) {
     v["auto"] = false.into();
     let _ = std::fs::create_dir_all(trip::paths::config_dir());
     if let Ok(s) = serde_json::to_string_pretty(&v) {
-        let _ = std::fs::write(path, s);
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, s).is_ok() {
+            let _ = std::fs::rename(tmp, path);
+        }
     }
 }
 

@@ -2,7 +2,8 @@
 //! opens when it's in. A parts list: icon | name and what it does | source | size | key.
 
 use crate::kit::{self, El, Key};
-use crate::theme::{self, Mode, Palette, UI_BOLD};
+use crate::theme::Caps;
+use crate::theme::{self, Mode, Palette, ui_bold};
 use iced::futures::channel::{mpsc, oneshot};
 use iced::widget::{Space, button, column, container, image, row, scrollable, stack, svg, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task};
@@ -210,9 +211,15 @@ pub fn run(query: Option<String>) -> anyhow::Result<()> {
     .title("Apps")
     .theme(|s: &Apps| theme::iced_theme(s.mode))
     .subscription(subscription)
-    .font(theme::INTER)
-    .font(theme::MONO)
-    .default_font(theme::UI)
+    .font(theme::INTER_REGULAR)
+    .font(theme::INTER_MEDIUM)
+    .font(theme::INTER_SEMIBOLD)
+    .font(theme::INTER_BOLD)
+    .font(theme::MONO_REGULAR)
+    .font(theme::MONO_MEDIUM)
+    .font(theme::MONO_BOLD)
+    .font(theme::MONO_EXTRABOLD)
+    .default_font(theme::ui())
     .window_size(crate::shot::size((1280.0, 800.0)))
     .run()?;
     Ok(())
@@ -445,14 +452,14 @@ fn run_job(
             if !apk::valid_name(key) {
                 return Err(format!("\"{key}\" isn't a package name"));
             }
-            let mut words: Vec<&str> = apk::privilege().split_whitespace().collect();
-            words.push("apk");
-            match action {
-                Action::Remove => words.extend(["del", "--no-progress", key]),
-                Action::Update => words.extend(["add", "-u", "--no-progress", key]),
-                _ => words.extend(["add", "--no-progress", key]),
-            }
-            command_of(&words)
+            // Through the root helper: no password, and it takes only package names.
+            let verb = match action {
+                Action::Remove => "del",
+                Action::Update => "update",
+                _ => "add",
+            };
+            trip::rootcmd::parse(&[verb.to_string(), key.to_string()])?;
+            trip::rootcmd::command(&[verb, key])
         }
         Source::Flathub => {
             store::check_id(key)?;
@@ -939,7 +946,7 @@ fn load_installed(cat: &Catalog) -> InstalledData {
             if r.desc.is_empty() {
                 r.desc = if i.version.is_empty() { "Flathub app".into() } else { format!("Version {}", i.version) };
             }
-            r.size = if i.size.is_empty() { dash() } else { i.size.to_uppercase() };
+            r.size = if i.size.is_empty() { dash() } else { i.size.caps() };
             r
         })
         .collect();
@@ -1133,7 +1140,7 @@ fn full_view(s: &Apps) -> El<'_, Msg> {
         };
         column![tabs(s, size.width < 900.0, p), kit::rule(p.line_strong), list, footer(s, p)].into()
     });
-    container(column![kit::title_strip(6, "Apps", s.focused, Msg::Win, p), body])
+    container(body)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
@@ -1176,8 +1183,8 @@ fn tabs<'a>(s: &'a Apps, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
         row![
             button(
                 container(
-                    text(name.to_uppercase())
-                        .font(if on { theme::LABEL_BOLD } else { theme::LABEL })
+                    text(name.caps())
+                        .font(if on { theme::label_bold() } else { theme::label_font() })
                         .size(crate::theme::T_LABEL)
                 )
                 .height(Length::Fill)
@@ -1205,7 +1212,7 @@ fn tabs<'a>(s: &'a Apps, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
         text_input("Search apps", &s.query)
             .id(FIND)
             .on_input(Msg::Find)
-            .font(theme::LABEL)
+            .font(theme::label_font())
             .size(crate::theme::T_LABEL)
             .padding(0)
             .style(move |_, _| text_input::Style {
@@ -1231,7 +1238,8 @@ fn tabs<'a>(s: &'a Apps, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
         for e in extra {
             r = r.push(e);
         }
-        r.height(46)
+        // The window strip slides down over the top right corner.
+        r.push(kit::vrule(p.line_strong)).push(kit::strip_room()).height(46)
     };
     if narrow {
         column![
@@ -1250,12 +1258,14 @@ fn footer<'a>(s: &'a Apps, p: &'static Palette) -> El<'a, Msg> {
         "SOURCES: ALPINE (SIGNED) · FLATHUB (SANDBOXED) · ASK \"INSTALL SOMETHING TO EDIT PHOTOS\" AND IT PICKS, INSTALLS AND OPENS ONE"
             .to_string()
     } else {
-        s.status.to_uppercase()
+        s.status.caps()
     };
-    let mut r =
-        row![container(text(note).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.muted)).width(Length::Fill)]
-            .spacing(12)
-            .align_y(Alignment::Center);
+    let mut r = row![
+        container(text(crate::theme::shown(note)).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.muted))
+            .width(Length::Fill)
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
     if s.tab == Tab::Updates && !s.lists.updates.is_empty() {
         let busy = s.lists.updates.iter().any(|u| s.jobs.contains_key(&u.id()));
         r = r.push(kit::ikey(kit::Icon::Update, "Update all", Key::Signal, (!busy).then_some(Msg::UpdateAll), p));
@@ -1269,7 +1279,7 @@ fn icon_tile<'a>(r: &Row, p: &'static Palette) -> El<'a, Msg> {
         Icon::Raster(h) => image(h.clone()).width(44).height(44).into(),
         Icon::None => {
             let letter = r.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-            container(text(letter).font(UI_BOLD).size(22).color(p.text))
+            container(text(letter).font(ui_bold()).size(22).color(p.text))
                 .width(44)
                 .height(44)
                 .align_x(Alignment::Center)
@@ -1297,11 +1307,12 @@ fn icon_tile<'a>(r: &Row, p: &'static Palette) -> El<'a, Msg> {
 fn remove_button<'a>(s: &Apps, id: &RowId, p: &'static Palette) -> El<'a, Msg> {
     let sure = s.confirm.as_ref() == Some(id);
     let msg = if sure { Msg::Act(id.clone(), Action::Remove) } else { Msg::Confirm(id.clone()) };
-    button(text(if sure { "SURE?" } else { "REMOVE" }).font(theme::LABEL).size(crate::theme::T_LABEL).color(if sure {
-        p.signal
-    } else {
-        p.dim
-    }))
+    button(
+        text(crate::theme::shown(if sure { "SURE?" } else { "REMOVE" }))
+            .font(theme::label_font())
+            .size(crate::theme::T_LABEL)
+            .color(if sure { p.signal } else { p.dim }),
+    )
     .padding(Padding::from([8, 0]))
     .style(|_, _| button::Style::default())
     .on_press(msg)
@@ -1314,14 +1325,14 @@ fn cell<'a>(s: &'a Apps, r: &'a Row, lay: Layout, p: &'static Palette) -> El<'a,
         Some(e) => (kit::ellipsize(e, lay.chars), p.signal),
         None => (kit::ellipsize(&r.desc, lay.chars), p.muted),
     };
-    let line: El<'a, Msg> = text(shown_line.0)
-        .font(theme::LABEL)
+    let line: El<'a, Msg> = text(crate::theme::shown(shown_line.0))
+        .font(theme::label_font())
         .size(crate::theme::T_LABEL)
         .color(shown_line.1)
         .wrapping(text::Wrapping::None)
         .into();
     let name = text(kit::ellipsize(&r.name, (lay.chars * 6 / 5).max(8)))
-        .font(UI_BOLD)
+        .font(ui_bold())
         .size(crate::theme::T_H3)
         .color(p.text)
         .wrapping(text::Wrapping::None);
@@ -1335,14 +1346,19 @@ fn cell<'a>(s: &'a Apps, r: &'a Row, lay: Layout, p: &'static Palette) -> El<'a,
     ];
     if lay.meta {
         let source = column![
-            text(r.source.word().to_uppercase()).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.muted),
-            text(r.source.note().to_uppercase()).font(theme::LABEL).size(11).color(p.dim),
+            text(r.source.word().caps()).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.muted),
+            text(r.source.note().caps()).font(theme::label_font()).size(11).color(p.dim),
         ]
         .spacing(2)
         .width(90);
-        let mut size = column![text(r.size.clone()).font(theme::LABEL).size(crate::theme::T_LABEL).color(p.muted)]
-            .spacing(6)
-            .width(80);
+        let mut size = column![
+            text(crate::theme::shown(r.size.clone()))
+                .font(theme::label_font())
+                .size(crate::theme::T_LABEL)
+                .color(p.muted)
+        ]
+        .spacing(6)
+        .width(80);
         if removable {
             size = size.push(remove_button(s, &id, p));
         }
@@ -1381,8 +1397,8 @@ fn action_key<'a>(s: &'a Apps, r: &Row, p: &'static Palette) -> El<'a, Msg> {
 fn progress_key<'a>(job: &Job, tick: u32, p: &'static Palette) -> El<'a, Msg> {
     let label = match (job.queued, job.progress) {
         (true, _) => "WAITING".to_string(),
-        (false, Some(f)) => format!("{} {}%", job.action.word().to_uppercase(), (f * 100.0).round() as u32),
-        (false, None) => job.action.word().to_uppercase(),
+        (false, Some(f)) => format!("{} {}%", job.action.word().caps(), (f * 100.0).round() as u32),
+        (false, None) => job.action.word().caps(),
     };
     let bar = |fill: u16, rest: u16, offset: u16| -> El<'a, Msg> {
         row![
@@ -1411,11 +1427,12 @@ fn progress_key<'a>(job: &Job, tick: u32, p: &'static Palette) -> El<'a, Msg> {
             bar(30, 70 - offset, offset)
         }
     };
-    let text_el = container(text(label).font(theme::LABEL_BOLD).size(crate::theme::T_LABEL).color(p.text))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
+    let text_el =
+        container(text(crate::theme::shown(label)).font(theme::label_bold()).size(crate::theme::T_LABEL).color(p.text))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center);
     let queued = job.queued;
     container(stack![inside, text_el])
         .width(Length::Fill)

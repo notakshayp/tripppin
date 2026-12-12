@@ -3,7 +3,8 @@
 //! the ADD WIDGET panel that lists hidden and built-in widgets.
 
 use crate::kit::{self, El, Key};
-use crate::theme::{LABEL_BOLD, Palette};
+use crate::theme::Caps;
+use crate::theme::{Palette, label_bold};
 use iced::mouse::{self, Cursor};
 use iced::widget::canvas::{self, Frame as Cv, Path, Stroke, Text};
 use iced::widget::text::Alignment as TextAlign;
@@ -35,12 +36,23 @@ pub enum Ar {
     AskDelete(String),
     CancelDelete,
     Delete(String),
+    /// The wheel moved the canvas by this many pixels.
+    Scroll(i32),
     Noop,
+}
+
+/// The vertical part of a wheel turn, in pixels; a horizontal wheel gives 0 and is ignored.
+pub fn scroll_px(d: mouse::ScrollDelta) -> i32 {
+    match d {
+        mouse::ScrollDelta::Lines { y, .. } => (y * 60.0) as i32,
+        mouse::ScrollDelta::Pixels { y, .. } => y as i32,
+    }
 }
 
 /// The 40 px grid the widgets snap to, drawn under the widgets.
 pub struct Grid {
     pub p: &'static Palette,
+    pub scroll: i32,
 }
 
 impl canvas::Program<Ar> for Grid {
@@ -57,8 +69,9 @@ impl canvas::Program<Ar> for Grid {
                 Stroke::default().with_color(p.grid).with_width(1.0),
             );
         }
-        for j in 0..=(area.height / c) as i32 {
-            let y = j as f32 * c;
+        let off = self.scroll as f32;
+        for j in 0..=((area.height + off) / c) as i32 {
+            let y = j as f32 * c - off;
             f.stroke(
                 &Path::line(Point::new(0.0, y), Point::new(area.width, y)),
                 Stroke::default().with_color(p.grid).with_width(1.0),
@@ -71,6 +84,7 @@ impl canvas::Program<Ar> for Grid {
 pub struct Program<'a> {
     pub frames: &'a [Frame],
     pub bounds: Bounds,
+    pub scroll: i32,
     pub p: &'static Palette,
 }
 
@@ -92,8 +106,11 @@ impl canvas::Program<Ar> for Program<'_> {
         cursor: Cursor,
     ) -> Option<canvas::Action<Ar>> {
         use iced::Event::Mouse;
-        let at = cursor.position_in(area);
+        let at = cursor.position_in(area).map(|a| Point::new(a.x, a.y + self.scroll as f32));
         match event {
+            Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(area) && scroll_px(*delta) != 0 => {
+                Some(canvas::Action::publish(Ar::Scroll(-scroll_px(*delta))).and_capture())
+            }
             Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let at = at?;
                 let rects: Vec<Cells> = self.frames.iter().map(|f| f.cells).collect();
@@ -104,7 +121,7 @@ impl canvas::Program<Ar> for Program<'_> {
             }
             Mouse(mouse::Event::CursorMoved { .. }) => {
                 let (i, z, start, from) = st.held?;
-                let at = cursor.position_in(area).unwrap_or(from);
+                let at = at.unwrap_or(from);
                 let (dx, dy) = (f64::from(at.x - from.x), f64::from(at.y - from.y));
                 if dx.abs() > 3.0 || dy.abs() > 3.0 {
                     st.moved = true;
@@ -136,13 +153,13 @@ impl canvas::Program<Ar> for Program<'_> {
         let p = self.p;
         for (i, fr) in self.frames.iter().enumerate() {
             let (x, y, w, h) = fr.cells.px();
-            let (x, y, w, h) = (x as f32, y as f32, w as f32, h as f32);
+            let (x, y, w, h) = (x as f32, (y - self.scroll) as f32, w as f32, h as f32);
             let held = st.held.is_some_and(|(j, ..)| j == i);
             let rect = Path::rectangle(Point::new(x, y), Size::new(w, h));
             f.fill(&rect, iced::Color { a: if held { 0.10 } else { 0.03 }, ..p.signal });
             f.stroke(&rect, Stroke::default().with_color(p.signal).with_width(2.0));
             // The name tag, the x and the corner grip.
-            let tag = fr.title.to_uppercase();
+            let tag = fr.title.caps();
             let tw = (tag.chars().count() as f32 * 6.6 + 12.0).min(w - HANDLE as f32);
             f.fill_rectangle(Point::new(x, y), Size::new(tw.max(0.0), 18.0), p.signal);
             f.fill_text(Text {
@@ -150,7 +167,7 @@ impl canvas::Program<Ar> for Program<'_> {
                 position: Point::new(x + 6.0, y + 2.0),
                 color: p.on_signal,
                 size: Pixels(11.0),
-                font: LABEL_BOLD,
+                font: label_bold(),
                 ..Text::default()
             });
             f.fill_rectangle(Point::new(x + w - HANDLE as f32, y), Size::new(HANDLE as f32, HANDLE as f32), p.signal);
@@ -159,7 +176,7 @@ impl canvas::Program<Ar> for Program<'_> {
                 position: Point::new(x + w - HANDLE as f32 / 2.0, y + 4.0),
                 color: p.on_signal,
                 size: Pixels(18.0),
-                font: LABEL_BOLD,
+                font: label_bold(),
                 align_x: TextAlign::Center,
                 ..Text::default()
             });
@@ -173,7 +190,10 @@ impl canvas::Program<Ar> for Program<'_> {
             return mouse::Interaction::Grabbing;
         }
         let rects: Vec<Cells> = self.frames.iter().map(|f| f.cells).collect();
-        match cursor.position_in(area).and_then(|c| grid::hit(&rects, f64::from(c.x), f64::from(c.y))) {
+        match cursor
+            .position_in(area)
+            .and_then(|c| grid::hit(&rects, f64::from(c.x), f64::from(c.y) + f64::from(self.scroll)))
+        {
             Some((_, Zone::Body)) => mouse::Interaction::Grab,
             Some((_, Zone::Corner)) => mouse::Interaction::ResizingDiagonallyDown,
             Some((_, Zone::Close)) => mouse::Interaction::Pointer,
@@ -205,7 +225,7 @@ pub fn banner<'a>(p: &'static Palette) -> El<'a, Ar> {
 
 fn thumb<'a>(e: &Entry, p: &'static Palette) -> El<'a, Ar> {
     let (w, h) = (e.w as f32 * 5.0, e.h as f32 * 5.0);
-    let initials: String = e.title.chars().take(2).collect::<String>().to_uppercase();
+    let initials: String = e.title.chars().take(2).collect::<String>().caps();
     container(kit::mono(initials, 11.0, p.muted))
         .width(w)
         .height(h)
@@ -231,8 +251,8 @@ pub fn panel<'a>(entries: &[Entry], confirm: Option<&str>, p: &'static Palette) 
         let mut r = row![
             thumb(e, p),
             column![
-                text(e.title.clone()).font(LABEL_BOLD).size(13.0).color(p.text),
-                kit::mono(what.to_uppercase(), 10.0, p.muted)
+                text(crate::theme::shown(e.title.clone())).font(label_bold()).size(13.0).color(p.text),
+                kit::mono(what.caps(), 10.0, p.muted)
             ]
             .spacing(4)
             .width(Length::Fill),
@@ -261,7 +281,7 @@ pub fn panel<'a>(entries: &[Entry], confirm: Option<&str>, p: &'static Palette) 
     ]
     .align_y(Alignment::Center);
     let body = column![head, kit::rule(p.line), scrollable(list).height(Length::Fill)].spacing(12);
-    let card = kit::floating(container(body).padding(16).width(380).height(Length::Fill), p);
+    let card = kit::panel(container(body).padding(16).width(380).height(Length::Fill), p.inset, p.text);
     // Swallows clicks so they do not start a drag on a frame underneath.
     container(mouse_area(card).on_press(Ar::Noop))
         .width(Length::Fill)

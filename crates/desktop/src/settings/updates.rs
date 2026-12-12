@@ -26,6 +26,8 @@ pub struct State {
     last: Arc<Mutex<String>>,
     channel: String,
     msg: String,
+    /// Install updates automatically (#110); on unless turned off.
+    auto: bool,
 }
 
 impl Default for State {
@@ -35,7 +37,14 @@ impl Default for State {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "nightly".into());
-        State { phase: Phase::Idle, available: None, last: Arc::default(), channel, msg: String::new() }
+        State {
+            phase: Phase::Idle,
+            available: None,
+            last: Arc::default(),
+            channel,
+            msg: String::new(),
+            auto: trip::autoupdate::enabled(),
+        }
     }
 }
 
@@ -47,6 +56,7 @@ pub enum Msg {
     Ran(Result<(), String>),
     Restart,
     Restarted(String),
+    Auto,
 }
 
 impl State {
@@ -66,8 +76,8 @@ fn count_updates() -> Option<usize> {
     if !trip::install::reachable() {
         return None;
     }
-    let refreshed =
-        quiet::run(quiet::root("apk").arg("update"), Duration::from_secs(120)).is_ok_and(|o| o.status.success());
+    let refreshed = quiet::run(&mut trip::rootcmd::command(&["refresh"]), Duration::from_secs(120))
+        .is_ok_and(|o| o.status.success());
     if !refreshed {
         return None;
     }
@@ -79,11 +89,11 @@ fn count_updates() -> Option<usize> {
     Some(count_lines(&String::from_utf8_lossy(&out.stdout)))
 }
 
-/// `doas -n trip-update`, remembering the last line it prints.
-fn run_update(last: &Arc<Mutex<String>>) -> Result<(), String> {
+/// `trip-root upgrade` (trip-update, without a password), remembering the last line it prints.
+pub fn run_update(last: &Arc<Mutex<String>>) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Read};
-    let mut child = quiet::command("doas")
-        .args(["-n", "trip-update"])
+    let before = trip::autoupdate::installed();
+    let mut child = trip::rootcmd::command(&["upgrade"])
         .spawn()
         .map_err(|_| "the updater isn't available here (trip-update)".to_string())?;
     let err = child.stderr.take().map(|mut e| {
@@ -105,7 +115,17 @@ fn run_update(last: &Arc<Mutex<String>>) -> Result<(), String> {
     }
     let status = child.wait().map_err(|e| e.to_string())?;
     let err = err.and_then(|h| h.join().ok()).unwrap_or_default();
-    if status.success() { Ok(()) } else { Err(ui::one_line(err.lines().last().unwrap_or("it failed"))) }
+    if status.success() {
+        let after = trip::autoupdate::installed();
+        if trip::autoupdate::changes_need_restart(&trip::autoupdate::changes(&before, &after)) {
+            let now =
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            crate::shell::notify::append_unique(&crate::shell::restart_note(now));
+        }
+        Ok(())
+    } else {
+        Err(ui::one_line(err.lines().last().unwrap_or("it failed")))
+    }
 }
 
 pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
@@ -146,12 +166,17 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             Task::none()
         }
         Msg::Restart => work(|| {
-            let ok = quiet::root("/sbin/reboot").out().is_ok_and(|o| o.status.success());
+            let ok = trip::rootcmd::command(&["reboot"]).out().is_ok_and(|o| o.status.success());
             if ok { String::new() } else { "couldn't restart; restart from the power menu".into() }
         })
         .map(Msg::Restarted),
         Msg::Restarted(t) => {
             s.msg = t;
+            Task::none()
+        }
+        Msg::Auto => {
+            s.auto = !s.auto;
+            trip::autoupdate::set_enabled(s.auto);
             Task::none()
         }
         Msg::Check | Msg::Run => Task::none(),
@@ -205,6 +230,16 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         vec![
             ui::spec("Packages", check, p),
             ui::spec("Install", go, p),
+            ui::spec(
+                "Install updates automatically",
+                row![
+                    kit::toggle(s.auto, Msg::Auto, p),
+                    ui::muted("daily, on AC power and online · never restarts by itself", p)
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center),
+                p,
+            ),
             ui::spec("State", live, p),
             ui::spec("Channel", ui::value(&s.channel, p), p),
         ],

@@ -113,12 +113,42 @@ pub fn inject(html: &str, head: &str) -> String {
     format!("{head}{html}")
 }
 
+/// Whether labels are in capitals (Letter case is not Normal).
+pub fn upper_of(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v["case"].as_str().map(|c| c != "normal"))
+        .unwrap_or(true)
+}
+
+/// The `--wt`, `--wt-bold` and `--case` style declarations for the saved font weight and case.
+pub fn type_vars(json: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let (wt, bold) = match v["weight"].as_str() {
+        Some("medium") => (500, 700),
+        Some("bold") => (600, 800),
+        _ => (400, 600),
+    };
+    let case = if v["case"].as_str() == Some("normal") { "none" } else { "uppercase" };
+    let sans = "\"Inter\", system-ui, sans-serif";
+    let mono = "\"JetBrains Mono\", ui-monospace, monospace";
+    let (ui, lab) = match v["family"].as_str() {
+        Some("sans") => (sans, sans),
+        Some("mono") => (mono, mono),
+        _ => (sans, mono),
+    };
+    format!(
+        "s.style.setProperty('--wt','{wt}');s.style.setProperty('--wt-bold','{bold}');s.style.setProperty('--case','{case}');s.style.setProperty('--ui',`{ui}`);s.style.setProperty('--lab',`{lab}`);"
+    )
+}
+
 /// What goes at the top of every widget page: the policy, the theme, the design CSS and the bridge.
 pub fn head(net: &[String], theme: &str, signal: usize) -> String {
     let (sig, on_sig) = signal_colors(theme, signal);
+    let tv = type_vars(&std::fs::read_to_string(trip::paths::config_dir().join("appearance.json")).unwrap_or_default());
     format!(
         "<meta http-equiv=\"Content-Security-Policy\" content=\"{}\">\
-<script>(function(){{var s=document.documentElement;s.dataset.theme='{theme}';s.style.setProperty('--signal','{sig}');s.style.setProperty('--on-signal','{on_sig}');}})();</script>\
+<script>(function(){{var s=document.documentElement;s.dataset.theme='{theme}';s.style.setProperty('--signal','{sig}');s.style.setProperty('--on-signal','{on_sig}');{tv}}})();</script>\
 <link rel=\"stylesheet\" href=\"/_/tripppin.css\"><script src=\"/_/bridge.js\"></script>",
         csp(net).replace('"', "&quot;")
     )
@@ -126,15 +156,15 @@ pub fn head(net: &[String], theme: &str, signal: usize) -> String {
 
 pub const CSS: &str = include_str!("../assets/tripppin.css");
 pub const BRIDGE_JS: &str = include_str!("../assets/bridge.js");
-pub const INTER: &[u8] = include_bytes!("../../desktop/fonts/InterTight.ttf");
-pub const MONO: &[u8] = include_bytes!("../../desktop/fonts/JetBrainsMono.ttf");
+pub const INTER: &[u8] = include_bytes!("../assets/Inter.ttf");
+pub const MONO: &[u8] = include_bytes!("../assets/JetBrainsMono.ttf");
 
 /// A built-in asset for `/_/<name>`.
 pub fn asset(name: &str) -> Option<&'static [u8]> {
     match name {
         "tripppin.css" => Some(CSS.as_bytes()),
         "bridge.js" => Some(BRIDGE_JS.as_bytes()),
-        "fonts/InterTight.ttf" => Some(INTER),
+        "fonts/Inter.ttf" => Some(INTER),
         "fonts/JetBrainsMono.ttf" => Some(MONO),
         _ => None,
     }
@@ -191,7 +221,7 @@ mod tests {
 
     #[test]
     fn assets_exist() {
-        for a in ["tripppin.css", "bridge.js", "fonts/InterTight.ttf", "fonts/JetBrainsMono.ttf"] {
+        for a in ["tripppin.css", "bridge.js", "fonts/Inter.ttf", "fonts/JetBrainsMono.ttf"] {
             assert!(asset(a).is_some_and(|b| !b.is_empty()), "{a}");
         }
         assert!(asset("../x").is_none());

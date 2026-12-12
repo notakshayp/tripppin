@@ -55,7 +55,8 @@ About this system:
 - Services run under OpenRC: rc-service <name> start|stop|restart, rc-update add|del <name>, rc-status. There is no systemd.
 - Wi-Fi is iwd (iwctl), addresses come from dhcpcd, Bluetooth is bluez (bluetoothctl), audio is pipewire (wpctl), \
 brightness is brightnessctl. The clock is chrony.
-- doas replaces sudo; the user may be asked for a password. If doas fails or is refused, don't retry: tell them the \
+- doas replaces sudo and needs the person's password, which you can't type: install, remove and update packages and \
+start/stop services with the pkg_* and service tools. If doas fails or is refused, don't retry: tell them the \
 exact command to run themselves.
 - Use non-interactive flags (-y, --no-interactive, --no-cache) and avoid commands that open an editor or a pager.
 - GUI apps the person installs open as tiled windows in Hyprland; start them with open_app (or in the background \
@@ -729,6 +730,8 @@ pub enum Event<'a> {
     Writing,
     /// A piece of the answer.
     Text(&'a str),
+    /// A piece of the model's reasoning (`reasoning_content`), when the server sends it.
+    Thought(&'a str),
     /// The server is busy (`status`, 0 for a dropped connection): trying again in `secs`.
     Retry { secs: u64, status: u16 },
 }
@@ -744,6 +747,8 @@ pub struct ServerInfo {
     pub caps: Capabilities,
     /// It is another server (a cloud key or the person's own), not the model on this computer.
     pub remote: bool,
+    /// Requests the server works on at once (llama.cpp's `total_slots`; 1 when unknown).
+    pub slots: usize,
 }
 
 impl ServerInfo {
@@ -753,14 +758,14 @@ impl ServerInfo {
     }
 
     fn local(loading: bool, caps: Capabilities) -> Self {
-        ServerInfo { loading, context: caps.context, caps, remote: false }
+        ServerInfo { loading, context: caps.context, caps, remote: false, slots: 1 }
     }
 }
 
 /// Another server (a cloud key) is assumed ready, with the chosen model's own abilities.
 pub fn remote_info(e: &Endpoint) -> ServerInfo {
     let caps = e.caps();
-    ServerInfo { loading: false, context: caps.context, caps, remote: true }
+    ServerInfo { loading: false, context: caps.context, caps, remote: true, slots: 4 }
 }
 
 /// The harness mode in use, as a word for the screen ("SMALL" or "LARGE"). For a cloud model
@@ -825,7 +830,9 @@ fn parse_props(props: &serde_json::Value) -> ServerInfo {
         reasoning: false,
         source: if n_ctx.is_some() { Source::Reported } else { Source::Assumed },
     };
-    ServerInfo::local(props.get("is_sleeping").and_then(|v| v.as_bool()).unwrap_or(false), caps)
+    let mut info = ServerInfo::local(props.get("is_sleeping").and_then(|v| v.as_bool()).unwrap_or(false), caps);
+    info.slots = props.get("total_slots").and_then(|n| n.as_u64()).map_or(1, |n| n.max(1) as usize);
+    info
 }
 
 /// Token counts in a streamed chunk: llama.cpp's `timings` (with its own cache count) or the
@@ -1245,6 +1252,9 @@ fn stream_once(
             first = Some(start.elapsed());
             on_event(Event::Writing);
         }
+        if let Some(thought) = delta_reasoning(&chunk) {
+            on_event(Event::Thought(&thought));
+        }
         if let Some(piece) = piece {
             pieces += 1;
             on_event(Event::Text(&piece));
@@ -1362,6 +1372,14 @@ fn delta_text(chunk: &serde_json::Value) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
+/// The reasoning in one streamed chunk, if any: llama.cpp and most OpenAI-style servers call it
+/// `reasoning_content`, OpenRouter `reasoning`.
+fn delta_reasoning(chunk: &serde_json::Value) -> Option<String> {
+    let d = chunk.pointer("/choices/0/delta")?;
+    let s = d.get("reasoning_content").or_else(|| d.get("reasoning"))?.as_str()?;
+    (!s.is_empty()).then(|| s.to_string())
+}
+
 /// Adds the tool-call pieces in one streamed chunk to `calls`. Each call arrives in parts keyed by
 /// `index`: the id and name first, then the arguments a few characters at a time.
 fn merge_tool_calls(chunk: &serde_json::Value, calls: &mut Vec<ToolCall>) -> bool {
@@ -1436,6 +1454,13 @@ mod tests {
         let chunk = serde_json::json!({"choices":[{"delta":{"content":"hel"},"index":0}]});
         assert_eq!(delta_text(&chunk).as_deref(), Some("hel"));
         assert_eq!(delta_text(&serde_json::json!({"choices":[{"delta":{"role":"assistant"}}]})), None);
+        let thought = serde_json::json!({"choices":[{"delta":{"reasoning_content":"hmm"}}]});
+        assert_eq!(delta_reasoning(&thought).as_deref(), Some("hmm"));
+        assert_eq!(
+            delta_reasoning(&serde_json::json!({"choices":[{"delta":{"reasoning":"so"}}]})).as_deref(),
+            Some("so")
+        );
+        assert_eq!(delta_reasoning(&chunk), None);
     }
 
     #[test]

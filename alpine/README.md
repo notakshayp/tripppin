@@ -25,7 +25,7 @@ Session: autologin on tty1 (busybox `getty -l`) logs in the user `trip`; `/etc/p
 
 Fallback (sway) keys: `Super+Tab` next window, `Super+Q` close, `Super+Enter` another terminal. Local sway overrides go in `/etc/tripppin/sway.d/*.conf`.
 
-Default login on the live ISO: user `trip`, password `tripppin`. On an installed system the primary user is whoever the installer created (`/etc/tripppin/user`); `doas` asks for that user's password.
+Default login on the live ISO: user `trip`, password `tripppin`. On an installed system the primary user is whoever the installer created (`/etc/tripppin/user`); `doas` asks for that user's password. The one exception is `/usr/bin/trip-root` (wheel, no password), which only installs or removes packages by name, updates, starts/stops a fixed list of services, and restarts or powers off; the desktop uses it for Apps, Updates and the AI's package and service tools.
 
 ## Build
 
@@ -70,7 +70,7 @@ doas trip-install --disk /dev/vda --user ann --name "Ann Lee" --hostname tripppi
     --keyboard us --timezone UTC --wifi --password-stdin     # password: first line of stdin
 ```
 
-It prints `STEP <partition|format|system|bootloader|account>`, `PROGRESS <0-100>`, `INFO`, `ERROR`, `DONE`; tool output goes to `/tmp/trip-install.log`. It refuses non-UEFI boots, disks under 8 GB, the disk holding the live medium and disks with anything mounted. The password only travels over the pipe into `chpasswd` inside the chroot. It makes an EFI partition and a btrfs partition (`@`, `@snapshots`), installs the packages from the stick (without internet; it falls back to the network for anything missing), sets up GRUB, creates your user (wheel, doas) and removes the live `trip` user. `/etc/tripppin/user` names the primary user; the console autologins that user into `trip home`. Only the live image's apkovl adds `/etc/doas.d/zz-live-installer.conf` (`permit nopass trip as root cmd /usr/bin/trip-install`, plus reboot and poweroff); the installed system has no such rule.
+It prints `STEP <partition|format|system|bootloader|account>`, `PROGRESS <0-100>`, `INFO`, `ERROR`, `DONE`; tool output goes to `/tmp/trip-install.log`. It refuses non-UEFI boots, disks under 8 GB, the disk holding the live medium and disks with anything mounted. The password only travels over the pipe into `chpasswd` inside the chroot; it refuses the live password `tripppin` (except with `--test-login`, used only by the unattended test install) and fails unless root ends up locked. It makes an EFI partition and a btrfs partition (`@`, `@snapshots`), installs the packages from the stick (without internet; it falls back to the network for anything missing), sets up GRUB, creates your user (wheel, doas) and removes the live `trip` user. `/etc/tripppin/user` names the primary user; the console autologins that user into `trip home`. Only the live image's apkovl adds `/etc/doas.d/zz-live-installer.conf` (`permit nopass trip as root cmd /usr/bin/trip-install`, plus reboot and poweroff); the installed system has no such rule.
 
 ## Channels, updates and rollback
 
