@@ -255,16 +255,14 @@ fn frame(
                             return ('│', mix(GREEN, DIM, dy / (reach * 0.6).max(1.0)));
                         }
                     }
-                    Show::Rain => {
-                        // A few columns of falling glyphs, sparse and dim.
-                        if hash(c as u32, seed, 5).is_multiple_of(9) {
-                            let speed = 10.0 + (hash(c as u32, 3, seed) % 8) as f64;
-                            let head = (u * (rows as f64 + 12.0) * speed / 12.0) % (rows as f64 + 12.0);
-                            let k = head - r as f64;
-                            if (0.0..8.0).contains(&k) {
-                                let g = NOISE[(hash(c as u32, r as u32, tick) as usize) % NOISE.len()];
-                                return (g, mix(GREEN, DIM, k / 8.0 + u * 0.4));
-                            }
+                    // A few columns of falling glyphs, sparse and dim.
+                    Show::Rain if hash(c as u32, seed, 5).is_multiple_of(9) => {
+                        let speed = 10.0 + (hash(c as u32, 3, seed) % 8) as f64;
+                        let head = (u * (rows as f64 + 12.0) * speed / 12.0) % (rows as f64 + 12.0);
+                        let k = head - r as f64;
+                        if (0.0..8.0).contains(&k) {
+                            let g = NOISE[(hash(c as u32, r as u32, tick) as usize) % NOISE.len()];
+                            return (g, mix(GREEN, DIM, k / 8.0 + u * 0.4));
                         }
                     }
                     _ => {}
