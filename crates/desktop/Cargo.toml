@@ -29,7 +29,7 @@ iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-s
 # winit and softbuffer need a display backend picked on Linux.
 iced = { version = "0.14", default-features = false, features = ["wayland"] }
 iced_layershell = "0.19"
-zbus = "6"
+zbus = "5"
 iced_sessionlock = "0.19"
 pam-client = "0.5"
 
