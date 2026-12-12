@@ -493,6 +493,8 @@ pub fn verify(call: &ToolCall) -> Result<Action, String> {
                     return Err(format!("\"background\" must be true or false, but you sent {}.", kind(other)));
                 }
             };
+            // Restart, shut down and sleep need no password: they go through the root helper.
+            let command = crate::rootcmd::power_line(&command).unwrap_or(command);
             Ok(Action::Exec { command, wait_secs, background })
         }
         "job_wait" => Ok(Action::JobWait { job: job()?, wait_secs: seconds("wait_secs", DEFAULT_JOB_WAIT_SECS)? }),

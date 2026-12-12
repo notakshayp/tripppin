@@ -153,9 +153,47 @@ pub fn shell(args: &[&str]) -> String {
     format!("{prefix}{HELPER} {}", args.join(" "))
 }
 
+/// A plain power command the AI might type (`sudo reboot`, `doas poweroff`, `shutdown -r now`,
+/// `systemctl suspend`, `zzz`...) as the helper line that runs it without a password pop-up.
+pub fn power_line(command: &str) -> Option<String> {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let mut w = words.as_slice();
+    while let Some((first, rest)) = w.split_first() {
+        match *first {
+            "sudo" | "doas" | "-n" => w = rest,
+            _ => break,
+        }
+    }
+    let name = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+    let verb = match w.iter().map(|s| name(s)).collect::<Vec<_>>().join(" ").as_str() {
+        "reboot" | "shutdown -r now" | "systemctl reboot" | "loginctl reboot" => "reboot",
+        "poweroff" | "halt" | "shutdown -h now" | "shutdown now" | "systemctl poweroff" | "loginctl poweroff" => {
+            "poweroff"
+        }
+        "zzz" | "systemctl suspend" | "loginctl suspend" => "suspend",
+        _ => return None,
+    };
+    Some(shell(&[verb]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn power_commands_go_through_the_helper() {
+        for (c, v) in [
+            ("sudo reboot", "reboot"),
+            ("sudo /sbin/reboot", "reboot"),
+            ("shutdown -h now", "poweroff"),
+            ("systemctl suspend", "suspend"),
+        ] {
+            assert!(power_line(c).is_some_and(|l| l.ends_with(&format!("{HELPER} {v}"))), "{c}");
+        }
+        for c in ["reboot; rm -rf /", "sudo reboot now please", "echo reboot", "apk add x"] {
+            assert_eq!(power_line(c), None, "{c}");
+        }
+    }
 
     fn p(s: &str) -> Result<Request, String> {
         parse(&s.split(' ').filter(|w| !w.is_empty()).map(String::from).collect::<Vec<_>>())
