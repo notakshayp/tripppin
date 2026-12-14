@@ -2,6 +2,14 @@
 
 The full picture, with diagrams, is in `site/roadmap.html`. This file is the working checklist: what's done, what's next and what's blocked. Update it in the same PR as the work.
 
+## Desktop refresh preview · window controls and navigation
+
+- [x] Give Ask, Files, Apps, Trippers and Settings a persistent drag area with minimise, maximise and close actions. Keep the shell fallback for external clients.
+- [x] Preserve numeric workspace positions across gaps, remove bar hover overlays and remove duplicate host headings from widgets and previews.
+- [x] Refresh Quick settings, Settings rows and the searchable Super+D launcher. Keep Enter to open the selected app.
+- [x] Remove model and placeholder state from the lock screen. Check PAM off the UI thread, reject overlapping submissions and restore keyboard focus on failure.
+- [ ] Confirm pointer drop zones, multi-monitor workspace changes and password retry timing on the physical session before release.
+
 ## Decisions in force
 
 | Area | Decision |

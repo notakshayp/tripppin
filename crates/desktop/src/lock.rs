@@ -104,38 +104,10 @@ struct Lock {
     /// The field's sideways offset in sheet pixels, and the swings it still has to make.
     shake: Spring,
     swings: Vec<f32>,
-    readout: Readout,
     /// Caps lock looks to be on (guessed from the letters typed).
     caps: bool,
     /// Short name of the active keyboard layout, e.g. "US".
     layout: String,
-}
-
-/// The four rows under the clock.
-#[derive(Clone, Debug)]
-struct Readout {
-    system: String,
-    model: String,
-    next: String,
-    power: String,
-}
-
-fn readout() -> Readout {
-    let (model, local) = trip::models::model_label();
-    let model = format!("{} · {}", model.caps(), if local { "LOCAL" } else { "CLOUD" });
-    let power = match trip::sysx::battery() {
-        Some((pct, charging, hours)) => {
-            let rest = match (charging, hours) {
-                (true, _) => " · CHARGING".to_string(),
-                (false, Some(h)) => format!(" · {}H {:02}M", h as u32, ((h.fract()) * 60.0) as u32),
-                _ => String::new(),
-            };
-            format!("BAT {pct}{rest}")
-        }
-        None => "MAINS".into(),
-    };
-    // No calendar is connected yet, so there is never a next event to show.
-    Readout { system: "NOMINAL · 0 ERRORS".into(), model, next: "NOTHING SCHEDULED".into(), power }
 }
 
 #[cfg_attr(target_os = "linux", iced_sessionlock::to_session_message)]
@@ -158,6 +130,16 @@ impl Lock {
     fn new() -> (Self, Task<Msg>) {
         let mut clock = Clock::new();
         let now = clock.now();
+        #[cfg(target_os = "linux")]
+        let user = std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|u| u.trim().to_owned())
+            .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
         let user = std::env::var("USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| "trip".into());
         let lock = Lock {
             mode: Mode::load(),
@@ -168,7 +150,6 @@ impl Lock {
             phase: Phase::Typing,
             shake: Spring::new(0.0),
             swings: Vec::new(),
-            readout: readout(),
             caps: false,
             layout: layout_name(),
         };
@@ -180,7 +161,6 @@ fn update(s: &mut Lock, m: Msg) -> Task<Msg> {
     match m {
         Msg::Tick => {
             s.now = s.clock.now();
-            s.readout = readout();
         }
         Msg::Frame(now) => {
             s.shake.tick(now);
@@ -213,13 +193,14 @@ fn update(s: &mut Lock, m: Msg) -> Task<Msg> {
         Msg::Focus => return iced::widget::operation::focus(field_id()),
         Msg::Key(_) => {}
         Msg::Submit => {
-            if s.password.is_empty() || s.phase == Phase::Checking {
+            if s.user.is_empty() || s.password.is_empty() || s.phase == Phase::Checking {
                 return Task::none();
             }
             s.phase = Phase::Checking;
-            let (user, pw) = (s.user.clone(), s.password.clone());
-            return Task::perform(async move { check(&user, &pw) }, Msg::Checked);
+            let (user, pw) = (s.user.clone(), std::mem::take(&mut s.password));
+            return crate::picker::work(move || check(&user, &pw)).map(Msg::Checked);
         }
+        Msg::Checked(_) if s.phase != Phase::Checking => return Task::none(),
         Msg::Checked(true) => {
             s.password.clear();
             unmark();
@@ -234,6 +215,7 @@ fn update(s: &mut Lock, m: Msg) -> Task<Msg> {
             // Left, right, left, right, settling: each swing starts when the last one is nearly there.
             s.shake.to(-26.0);
             s.swings = vec![20.0, -12.0, 6.0, 0.0];
+            return iced::widget::operation::focus(field_id());
         }
         Msg::Run(cmd) => {
             std::thread::spawn(move || {
@@ -373,7 +355,6 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
         iced::widget::column![
             clock,
             text(date).font(label_font()).size(18).color(p.text),
-            text(format!("{} · {}", s.readout.system, s.readout.power)).size(14).color(p.muted),
             Space::new().height((size.height * 0.085).min(100.)),
             container(
                 iced::widget::column![
@@ -383,14 +364,20 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
-                    text(format!("{} · {} · {}", s.readout.model, s.readout.next, s.layout)).size(13).color(p.muted),
+                    (s.layout != "--").then(|| text(format!("Keyboard · {}", s.layout)).size(13).color(p.muted)),
                     iced::widget::row![
                         container(field).width(Length::Fill).padding(Padding {
                             left: shake.max(0.0),
                             right: (-shake).max(0.0),
                             ..Padding::ZERO
                         }),
-                        kit::ikey(kit::Icon::Forward, "Unlock", Key::Solid, Some(Msg::Submit), p)
+                        kit::ikey(
+                            kit::Icon::Forward,
+                            "Unlock",
+                            Key::Solid,
+                            (s.phase != Phase::Checking).then_some(Msg::Submit),
+                            p
+                        )
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
@@ -432,14 +419,16 @@ mod tests {
         let _ = update(&mut s, Msg::Pw("a".into()));
         let _ = update(&mut s, Msg::Pw("ab".into()));
         assert_eq!(s.password, "ab");
+        s.phase = Phase::Checking;
         let _ = update(&mut s, Msg::Checked(false));
         assert!(s.phase == Phase::Wrong && s.password.is_empty());
         assert!(s.shake.moving() && !s.swings.is_empty());
     }
 
     #[test]
-    fn the_readout_has_four_rows_of_text() {
-        let r = readout();
-        assert!(r.model.contains('·') && !r.power.is_empty() && !r.next.is_empty());
+    fn ignores_unexpected_auth_results() {
+        let (mut s, _) = Lock::new();
+        let _ = update(&mut s, Msg::Checked(false));
+        assert!(s.phase == Phase::Typing);
     }
 }

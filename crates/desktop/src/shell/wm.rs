@@ -19,6 +19,7 @@ pub const MINIMISED: &str = "special:minimized";
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Win {
     pub addr: String,
+    pub pid: u32,
     pub class: String,
     pub title: String,
     pub at: (i32, i32),
@@ -69,6 +70,7 @@ fn pair(v: &Value) -> (i32, i32) {
 fn win_of(c: &Value) -> Option<Win> {
     let w = Win {
         addr: c["address"].as_str().unwrap_or_default().to_string(),
+        pid: c["pid"].as_u64().unwrap_or_default() as u32,
         class: hypr::canon_class(c["class"].as_str().unwrap_or_default(), c["title"].as_str().unwrap_or_default()),
         title: c["title"].as_str().unwrap_or_default().to_string(),
         at: pair(&c["at"]),
@@ -222,9 +224,16 @@ fn is_popup(title: &str) -> bool {
     title == "Ask quick" || title.starts_with("Install")
 }
 
-/// A window the controls strip is for (ours and others alike): on a real desktop, not fullscreen.
+pub fn framed(w: &Win) -> bool {
+    matches!(
+        w.class.as_str(),
+        "tripppin-ask" | "tripppin-files" | "tripppin-settings" | "tripppin-trippers" | "tripppin-apps"
+    )
+}
+
+/// Clients without native controls retain the shell fallback.
 pub fn wants_controls(w: &Win) -> bool {
-    w.ws > 0 && w.fullscreen != 2 && !is_popup(&w.title)
+    !framed(w) && w.ws > 0 && w.fullscreen != 2 && !is_popup(&w.title)
 }
 
 /// The tile under a point, other than `src`, on `ws`.
@@ -427,6 +436,8 @@ pub enum Ev {
     Poll,
     Pointer(Option<((f32, f32), Option<Win>)>),
     Press(Act),
+    Native(u32, Act),
+    NativeDrop(u32),
     /// A double click on the strip.
     Double,
     Hover(Option<Act>),
@@ -925,6 +936,7 @@ mod tests {
 
     #[test]
     fn controls_for_every_app_but_popups() {
+        assert!(!wants_controls(&Win { class: "tripppin-ask".into(), ws: 1, ..Default::default() }));
         assert!(wants_controls(&Win { class: "tripppin-desktop".into(), ws: 1, ..Default::default() }));
         assert!(!wants_controls(&Win { title: "Ask quick".into(), ws: 1, ..Default::default() }));
         assert!(wants_controls(&win("0x1", 1, (0, 0), (1, 1))));

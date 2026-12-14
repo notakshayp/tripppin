@@ -167,8 +167,13 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
 
 pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let c = s.cfg;
-    let on = |b: bool, word: &'static str, m: Msg| {
-        row![kit::toggle(b, m, p), ui::value(word, p)].spacing(14).align_y(Alignment::Center)
+    let on = |b: bool, label: &'static str, m: Msg| {
+        row![
+            kit::toggle(b, m, p),
+            iced::widget::text(label).font(crate::theme::ui()).size(crate::theme::T_BODY).color(p.text)
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center)
     };
     let mode = if !c.auto_tile {
         2
@@ -204,8 +209,8 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             ui::spec("New windows", placement, p),
             ui::spec("Snap zones", snap, p),
             ui::spec("Gaps", gaps, p),
-            ui::spec("Focus", on(c.focus_follows_mouse, "focus follows the pointer", Msg::Focus), p),
-            ui::spec("Dock", on(c.dock, "shown at the bottom", Msg::Dock), p),
+            ui::spec("Focus follows pointer", on(c.focus_follows_mouse, "Move pointer to focus", Msg::Focus), p),
+            ui::spec("Desktop dock", on(c.dock, "Show at the bottom of the screen", Msg::Dock), p),
         ],
         p,
     )

@@ -19,7 +19,7 @@ mod widgets;
 pub(crate) mod wifi;
 pub(crate) mod windows;
 
-use crate::kit::{self, El, Key};
+use crate::kit::{self, El};
 use crate::theme::{self, Mode, Palette, ui_bold};
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
@@ -435,6 +435,11 @@ const RAIL: f32 = 52.0;
 
 fn view(s: &Settings) -> El<'_, Msg> {
     let p = s.look.mode.palette_for(s.look.signal);
+    kit::frame("Settings", kit::Icon::Settings, app_content(s), Msg::Win, p)
+}
+
+fn app_content(s: &Settings) -> El<'_, Msg> {
+    let p = s.look.mode.palette_for(s.look.signal);
     iced::widget::responsive(move |size| {
         if kit::is_tiny(size) { kit::tiny(kit::Icon::Settings, "Settings", Msg::Win, p) } else { full_view(s) }
     })
@@ -498,14 +503,7 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
     .align_y(Alignment::Center)
     .padding(Padding::from([16, 16]));
     let q = s.find.clone();
-    let brand = row![
-        iced::widget::svg(kit::logo(p)).width(22).height(26),
-        text("Settings").font(ui_bold()).size(15).color(p.text)
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center)
-    .padding(Padding { top: 18.0, bottom: 12.0, left: 18.0, right: 16.0 });
-    let mut list = column![brand, find, kit::rule(p.line)];
+    let mut list = column![find, kit::rule(p.line)];
     for (i, name) in PAGES.iter().enumerate() {
         if !find::matches(i, &q) {
             continue;
@@ -573,12 +571,32 @@ fn nav_rail<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
 }
 
 fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
-    let head = row![text(PAGES[s.page]).font(ui_bold()).size(if narrow { 22 } else { 28 }).color(p.text),]
-        .spacing(16)
-        .align_y(Alignment::End)
-        .padding(if narrow { Padding::from([16, 16]) } else { Padding::from([24, 32]) });
+    let descriptions = [
+        "Connect to a network and manage saved Wi-Fi.",
+        "Pair nearby devices and manage Bluetooth.",
+        "Set a comfortable brightness and display scale.",
+        "Choose your output and volume.",
+        "Make your desktop feel like yours.",
+        "Shape how windows move and fit.",
+        "Choose what appears on your desktop.",
+        "Choose a model or connect a provider.",
+        "Set up speech and voice input.",
+        "Choose what apps and services can access.",
+        "Tune your keyboard and pointer.",
+        "See power use and battery options.",
+        "Keep Tripppin up to date.",
+        "Version and system information.",
+    ];
+    let head = column![
+        text("PERSONALISE").font(theme::label_font()).size(10).color(p.signal),
+        text(PAGES[s.page]).font(ui_bold()).size(if narrow { 25 } else { 30 }).color(p.text),
+        text(descriptions[s.page]).font(theme::ui()).size(crate::theme::T_LABEL).color(p.muted),
+    ]
+    .spacing(6)
+    .width(Length::Fill)
+    .padding(if narrow { Padding::from([18, 16]) } else { Padding::from([24, 32]) });
     if let Some(r) = &s.run {
-        return column![head, kit::rule(p.line), find::view(r, p).map(Msg::Ask)].width(Length::Fill).into();
+        return column![head, find::view(r, p).map(Msg::Ask)].spacing(8).width(Length::Fill).into();
     }
     let content: El<'a, Msg> = match s.page {
         0 => wifi::view(&s.wifi, p).map(Msg::Wifi),
@@ -599,13 +617,9 @@ fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
     // A new page rises into place.
     let rise = 16.0 * (1.0 - s.page_in.value);
     let content = container(content).padding(Padding { top: rise.max(0.0), ..Padding::ZERO });
-    column![
-        head,
-        kit::rule(p.line),
-        crate::elastic::elastic(scrollable(content).width(Length::Fill).height(Length::Fill))
-    ]
-    .width(Length::Fill)
-    .into()
+    column![head, crate::elastic::elastic(scrollable(content).width(Length::Fill).height(Length::Fill))]
+        .width(Length::Fill)
+        .into()
 }
 
 fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
@@ -688,20 +702,24 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
 
     let grid = row![
         kit::toggle(look.grid, Msg::Grid, p),
-        kit::mono(if look.grid { "Snap to 40 px grid" } else { "OFF" }, crate::theme::T_LABEL, p.text)
+        text(if look.grid { "Snap to a 40 px grid" } else { "Snap to grid" })
+            .font(theme::ui())
+            .size(crate::theme::T_BODY)
+            .color(p.text)
     ]
     .spacing(14)
     .align_y(Alignment::Center);
     column![
-        kit::spec_row("Theme", themes, p),
-        kit::spec_row("Signal colour", swatches, p),
-        kit::spec_row("Motion", motion, p),
-        kit::spec_row("Font weight", weight, p),
-        kit::spec_row("Font", family, p),
-        kit::spec_row("Letter case", case, p),
-        kit::spec_row("Grid", grid, p),
-        kit::spec_row("Desk background", desk, p),
-        container(kit::key("Done", Key::Ghost, Some(Msg::Win(kit::Win::Close)), p)).padding(32),
+        ui::spec("Theme", themes, p),
+        ui::spec("Signal colour", swatches, p),
+        ui::spec("Motion", motion, p),
+        ui::spec("Font weight", weight, p),
+        ui::spec("Font", family, p),
+        ui::spec("Letter case", case, p),
+        ui::spec("Grid", grid, p),
+        ui::spec("Desk background", desk, p),
     ]
+    .spacing(8)
+    .padding(Padding::from([4, if kit::stacked() { 16 } else { 32 }]))
     .into()
 }

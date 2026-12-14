@@ -9,7 +9,6 @@ use super::dock::{self, Pin};
 use super::hypr;
 use crate::kit::{self, El};
 use crate::spring::Spring;
-use crate::theme::Caps;
 use crate::theme::{Mode, Palette, label_bold, label_font, ui_bold};
 use iced::widget::{Space, button, column, container, image, mouse_area, row, scrollable, svg, text};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, event, keyboard};
@@ -18,8 +17,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const COLS: usize = 1;
-const TILE_W: f32 = 560.0;
-const TILE_H: f32 = 48.0;
+const TILE_W: f32 = 480.0;
+const TILE_H: f32 = 58.0;
 const GAP: f32 = 0.0;
 const LABEL_H: f32 = 26.0;
 const GRID_W: f32 = COLS as f32 * TILE_W + (COLS as f32 - 1.0) * GAP;
@@ -27,12 +26,12 @@ const OURS_LABEL: &str = "TRIPPPIN";
 
 /// Our own apps, always first: name, command, window class, dock label, glyph.
 const OURS: [(&str, &str, &str, &str, &str); 6] = [
-    ("Ask", "tripppin-desktop ask", "tripppin-ask", "ASK", "AI"),
-    ("Trippers", "tripppin-desktop trippers", "tripppin-trippers", "TRIPRS", "[:]"),
-    ("Files", "tripppin-desktop files", "tripppin-files", "FILES", "[=]"),
-    ("Apps", "tripppin-desktop apps", "tripppin-apps", "STORE", "[+]"),
-    ("Settings", "tripppin-desktop settings", "tripppin-settings", "SET", "(*)"),
-    ("Terminal", "kitty", "kitty", "TERM", ">_"),
+    ("Ask", "tripppin-desktop ask", "tripppin-ask", "ASK", "ask"),
+    ("Trippers", "tripppin-desktop trippers", "tripppin-trippers", "TRIPRS", "trippers"),
+    ("Files", "tripppin-desktop files", "tripppin-files", "FILES", "files"),
+    ("Apps", "tripppin-desktop apps", "tripppin-apps", "STORE", "apps"),
+    ("Settings", "tripppin-desktop settings", "tripppin-settings", "SET", "settings"),
+    ("Terminal", "kitty", "kitty", "TERM", "terminal"),
 ];
 
 // ---- the list of apps -------------------------------------------------------------------
@@ -632,14 +631,57 @@ fn outline(c: Color) -> Border {
 }
 
 fn art<'a>(a: &App, p: &'static Palette, t: f32) -> El<'a, Ev> {
-    let size = 28.0;
-    if let Some(g) = &a.glyph {
-        let c = fade(p.text, t);
-        return container(text(crate::theme::shown(g.clone())).font(label_bold()).size(18).color(c))
-            .width(size)
-            .height(size)
-            .center(Length::Shrink)
-            .into();
+    let size = 38.0;
+    let key = a.glyph.as_deref().unwrap_or(&a.name).to_lowercase();
+    if key == "ask" {
+        return container(svg(kit::logo(p)).width(25).height(30).opacity(t)).center(size).into();
+    }
+    if key == "trippers" {
+        return container(kit::icon(kit::Icon::Trippers, 27., fade(p.text, t))).center(size).into();
+    }
+    let art = match key.as_str() {
+        "files" | "org.gnome.nautilus" | "org.xfce.thunar" => Some((
+            "#eaf1f7",
+            "#4b7da9",
+            "<path d=\"M10 15h11l3 3h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V17a2 2 0 0 1 2-2\" fill=\"#74a9d2\"/><path d=\"M8 21h32l-3 12a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2z\" fill=\"#94c1e2\"/>",
+        )),
+        "settings" => Some((
+            "#eeeff4",
+            "#666e8a",
+            "<path d=\"m24 9 3 1 3-2 4 4-2 3 1 3 3 2v6l-3 1-1 3 2 3-4 4-3-2-3 1-2 3h-6l-1-3-3-1-3 2-4-4 2-3-1-3-3-2v-6l3-1 1-3-2-3 4-4 3 2 3-1 2-3h6z\" fill=\"#8891ab\" transform=\"translate(3 0) scale(.88)\"/><circle cx=\"24\" cy=\"24\" r=\"6\" fill=\"#f7f7fa\"/>",
+        )),
+        "terminal" | "kitty" | "org.gnome.terminal" => Some((
+            "#272c31",
+            "#f4f5f1",
+            "<path d=\"m13 16 7 6-7 6m10 0h9\" fill=\"none\" stroke=\"#9cdbb5\" stroke-width=\"3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>",
+        )),
+        _ if key.contains("chrom") || key.contains("chrome") => Some((
+            "#f5f5f3",
+            "#507fca",
+            "<circle cx=\"24\" cy=\"24\" r=\"17\" fill=\"#e75d52\"/><path d=\"M9 15h18l9 15H19z\" fill=\"#e7c84d\"/><path d=\"M9 15a17 17 0 0 0 15 26l9-11-6-10H18z\" fill=\"#54a66b\"/><circle cx=\"24\" cy=\"24\" r=\"8\" fill=\"#5689d6\" stroke=\"white\" stroke-width=\"3\"/>",
+        )),
+        _ if key.contains("firefox") => Some((
+            "#fff0e6",
+            "#d96734",
+            "<path d=\"M37 13c-2 4-5 5-8 5 3-4 3-8 0-12 0 5-5 6-7 10-2-3-2-6-1-9-8 6-13 13-11 22 2 9 12 13 21 8 8-5 10-16 6-24z\" fill=\"#ef8b42\"/><path d=\"M16 29c3-7 10-8 15-5 3 2 4 6 2 9-4 7-15 6-17-4z\" fill=\"#8b5bbb\"/>",
+        )),
+        _ if key.contains("code") || key.contains("vscode") => Some((
+            "#e9f1f8",
+            "#407cac",
+            "<path d=\"m31 9 9 4v22l-9 4-16-12-5 4-4-3 8-8-8-8 4-3 5 4z\" fill=\"#397fb2\"/><path d=\"m31 15-12 9 12 9z\" fill=\"#75b8e2\"/>",
+        )),
+        "apps" => Some((
+            "#eef3ee",
+            "#527d5e",
+            "<rect x=\"10\" y=\"10\" width=\"12\" height=\"12\" rx=\"3\" fill=\"#76a584\"/><rect x=\"26\" y=\"10\" width=\"12\" height=\"12\" rx=\"3\" fill=\"#a9c3a9\"/><rect x=\"10\" y=\"26\" width=\"12\" height=\"12\" rx=\"3\" fill=\"#a9c3a9\"/><rect x=\"26\" y=\"26\" width=\"12\" height=\"12\" rx=\"3\" fill=\"#76a584\"/>",
+        )),
+        _ => None,
+    };
+    if let Some((bg, _, shape)) = art {
+        let markup = format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 48 48\"><rect x=\"1\" y=\"1\" width=\"46\" height=\"46\" rx=\"14\" fill=\"{bg}\"/>{shape}</svg>"
+        );
+        return svg(svg::Handle::from_memory(markup.into_bytes())).width(size).height(size).opacity(t).into();
     }
     match &a.icon {
         Some(path) if path.extension().is_some_and(|e| e == "svg") => {
@@ -662,31 +704,28 @@ fn art<'a>(a: &App, p: &'static Palette, t: f32) -> El<'a, Ev> {
 fn tile<'a>(l: &'a Launcher, p: &'static Palette, i: usize, selected: bool, t: f32) -> El<'a, Ev> {
     let a = &l.apps[i];
     let body: El<'a, Ev> = if l.menu == Some(i) {
-        let pin = if l.is_pinned(a) { "UNPIN" } else { "PIN TO DOCK" };
+        let pin = if l.is_pinned(a) { "Unpin" } else { "Pin to dock" };
         let mut col = row![action(pin, p, Ev::Pin(i), p.text), kit::vrule(p.line)];
         if !a.ours {
             col = col
-                .push(action(if a.hidden { "UNHIDE" } else { "HIDE FROM APPS" }, p, Ev::Hide(i), p.muted))
+                .push(action(if a.hidden { "Unhide" } else { "Hide from apps" }, p, Ev::Hide(i), p.muted))
                 .push(kit::vrule(p.line));
         }
-        col.push(action("OPEN", p, Ev::Launch(i), p.muted)).into()
+        col.push(action("Open", p, Ev::Launch(i), p.muted)).into()
     } else {
         let pinned = l.is_pinned(a);
         button(
             container(
                 row![
-                    art(a, p, t),
-                    text(crate::theme::shown(a.name.clone()))
-                        .font(label_font())
-                        .size(14.0)
-                        .color(fade(if selected { p.text } else { p.muted }, t)),
+                    container(art(a, p, t)).width(42).height(42).center(Length::Shrink),
+                    text(crate::theme::shown(a.name.clone())).font(ui_bold()).size(15.0).color(fade(p.text, t)),
                     Space::new().width(Length::Fill),
-                    kit::mono(if pinned { "PINNED" } else { "" }, 9.0, fade(p.dim, t))
+                    text(if pinned { "Pinned" } else { "" }).font(label_font()).size(11.0).color(fade(p.dim, t))
                 ]
-                .spacing(14)
+                .spacing(13)
                 .align_y(Alignment::Center),
             )
-            .padding(Padding::from([0.0, 10.0]))
+            .padding(Padding::from([7.0, 11.0]))
             .center_y(Length::Fill),
         )
         .width(Length::Fill)
@@ -697,9 +736,15 @@ fn tile<'a>(l: &'a Launcher, p: &'static Palette, i: usize, selected: bool, t: f
                 .then_some(Background::Color(fade(p.raised, t))),
             text_color: p.text,
             border: Border {
-                color: if selected { fade(p.signal, t) } else { Color::TRANSPARENT },
-                width: if selected { 2.0 } else { 0.0 },
-                radius: 0.0.into(),
+                color: if selected {
+                    fade(p.signal, t)
+                } else if matches!(st, button::Status::Hovered | button::Status::Pressed) {
+                    fade(p.line, t)
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if selected { 1.5 } else { 1.0 },
+                radius: 15.0.into(),
             },
             ..Default::default()
         })
@@ -710,7 +755,7 @@ fn tile<'a>(l: &'a Launcher, p: &'static Palette, i: usize, selected: bool, t: f
 }
 
 fn action<'a>(label: &str, p: &'static Palette, on: Ev, c: Color) -> El<'a, Ev> {
-    button(container(kit::mono(label, 10.0, c)).center(Length::Fill))
+    button(container(text(label.to_owned()).font(label_font()).size(12.0).color(c)).center(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(0)
@@ -735,15 +780,23 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
     for it in items {
         match it {
             Item::Label(s) => {
-                grid = grid
-                    .push(container(kit::mono(s, 11.0, fade(p.dim, t))).height(LABEL_H - GAP).align_y(Alignment::End));
+                grid = grid.push(
+                    container(
+                        text(if s == OURS_LABEL { "Tripppin".to_owned() } else { s })
+                            .font(ui_bold())
+                            .size(11.0)
+                            .color(fade(p.dim, t)),
+                    )
+                    .height(LABEL_H - GAP)
+                    .align_y(Alignment::End),
+                );
             }
             Item::Headers(segs) => {
                 let mut hdrs = row![].spacing(GAP);
                 for (s, span) in segs {
                     let w = span as f32 * TILE_W + span.saturating_sub(1) as f32 * GAP;
                     hdrs = hdrs.push(
-                        container(kit::mono(s, 11.0, fade(p.dim, t)))
+                        container(text(s).font(ui_bold()).size(11.0).color(fade(p.dim, t)))
                             .width(w)
                             .height(LABEL_H - GAP)
                             .align_y(Alignment::End),
@@ -768,12 +821,9 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
     };
 
     let head = row![
-        text("Apps").font(ui_bold()).size(30).color(fade(p.text, t)),
+        text("All apps").font(ui_bold()).size(28).color(fade(p.text, t)),
         Space::new().width(Length::Fill),
-        text(crate::theme::shown("TYPE TO SEARCH · ENTER TO OPEN · ESC TO CLOSE"))
-            .font(label_font())
-            .size(11)
-            .color(fade(p.dim, t)),
+        text(crate::theme::shown("Type to search · Enter to open")).font(label_font()).size(12).color(fade(p.dim, t)),
     ]
     .align_y(Alignment::End);
 
@@ -781,34 +831,33 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
     let find = container(
         row![
             kit::icon(crate::kit::Icon::Search, 17.0, fade(p.muted, t)),
-            kit::mono(
-                if l.query.is_empty() { "Find an app".to_string() } else { format!("{}{caret}", l.query) },
-                14.0,
-                fade(p.text, t)
-            ),
+            text(if l.query.is_empty() { "Find an app".to_string() } else { format!("{}{caret}", l.query) },)
+                .font(label_font())
+                .size(14.0)
+                .color(fade(if l.query.is_empty() { p.dim } else { p.text }, t)),
             Space::new().width(Length::Fill),
-            kit::mono(shown.len().to_string(), 11.0, fade(p.dim, t)),
+            text(shown.len().to_string()).font(label_font()).size(12.0).color(fade(p.dim, t)),
         ]
         .spacing(16)
         .align_y(Alignment::Center),
     )
     .padding(Padding::from([0.0, 14.0]))
-    .height(42)
+    .height(48)
     .align_y(Alignment::Center)
     .width(Length::Fill)
     .style(move |_| container::Style {
-        background: Some(Background::Color(fade(p.panel, t))),
-        border: Border { color: fade(p.line, t), width: 0.0, radius: 0.0.into() },
+        background: Some(Background::Color(fade(p.inset, t))),
+        border: Border { color: fade(p.line, t), width: 1.0, radius: 14.0.into() },
         ..Default::default()
     });
 
     let store_label = if searching {
-        format!("NOT INSTALLED? FIND \"{}\" IN APPS →", l.query.trim().caps())
+        format!("Search more apps for ‘{}’ →", l.query.trim())
     } else {
-        "NOT INSTALLED? FIND IT IN APPS →".to_string()
+        "Browse more apps →".to_string()
     };
     let store = button(
-        container(kit::mono(store_label, 11.0, fade(p.text, t)))
+        container(text(store_label).font(label_font()).size(12.0).color(fade(p.text, t)))
             .padding(Padding::from([0.0, 14.0]))
             .center_y(Length::Fill),
     )
@@ -822,18 +871,19 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
             fade(p.panel, t)
         })),
         text_color: p.text,
-        border: outline(fade(p.line_strong, t)),
+        border: Border { color: fade(p.line, t), width: 1.0, radius: 13.0.into() },
         ..Default::default()
     })
     .on_press(Ev::Store);
 
     let hidden_n = l.hidden_count();
     let toggle = button(
-        container(kit::mono(
-            if l.show_hidden { "HIDE THE HIDDEN APPS".to_string() } else { format!("SHOW HIDDEN ({hidden_n})") },
-            10.5,
-            fade(p.muted, t),
-        ))
+        container(
+            text(if l.show_hidden { "Hide hidden apps".to_string() } else { format!("Show hidden ({hidden_n})") })
+                .font(label_font())
+                .size(11.0)
+                .color(fade(p.muted, t)),
+        )
         .padding(Padding::from([0.0, 14.0]))
         .center_y(Length::Fill),
     )
@@ -850,18 +900,23 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
 
     // It settles in: the content rises a little as it fades up.
     let rise = (1.0 - l.enter.value).clamp(0.0, 1.0) * 28.0;
-    let content = column![head, find, body, bottom].spacing(10).width(GRID_W + 16.0);
+    let content = column![head, find, body, bottom].spacing(12).width(GRID_W);
     mouse_area(
-        container(container(content).padding(Padding {
-            top: 36.0 + rise,
-            bottom: 40.0 - rise.min(28.0),
-            ..Padding::ZERO
-        }))
+        container(
+            container(content)
+                .padding(Padding { top: 24.0 + rise, bottom: 24.0 - rise.min(20.0), left: 24.0, right: 24.0 })
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(fade(p.panel, t))),
+                    border: Border { color: fade(p.line, t), width: 1.0, radius: 24.0.into() },
+                    ..Default::default()
+                }),
+        )
         .width(Length::Fill)
         .height(Length::Fill)
         .center_x(Length::Fill)
+        .center_y(Length::Fill)
         .style(move |_| container::Style {
-            background: Some(Background::Color(fade(p.inset, 0.97 * t))),
+            background: Some(Background::Color(fade(p.inset, 0.72 * t))),
             ..Default::default()
         }),
     )

@@ -800,7 +800,7 @@ fn overlay_view<'a>(h: &'a Host, p: &'static Palette) -> El<'a, Msg> {
     for f in &a.frames {
         let (x, y, w, hh) = f.cells.px();
         let inner: El<'_, Msg> = match h.live.get(&f.id) {
-            Some(l) => card(l, p, false).into(),
+            Some(l) => card(l, p).into(),
             None => container(kit::label(format!("{} (web)", f.title), p))
                 .padding(16)
                 .width(Length::Fill)
@@ -827,8 +827,8 @@ fn overlay_view<'a>(h: &'a Host, p: &'static Palette) -> El<'a, Msg> {
     El::from(stack(layers)).map(Msg::Ar)
 }
 
-/// The widget's card: title, content and the last source errors, directly on the desktop.
-fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Container<'a, Msg> {
+/// The widget's card: content and the last source errors, directly on the desktop.
+fn card<'a>(l: &'a Live, p: &'static Palette) -> container::Container<'a, Msg> {
     let wid = l.meta.id.clone();
     let content: El<'a, Msg> = match &l.body {
         Body::Bad(e) => text(format!("This widget cannot run: {e}")).font(ui()).size(12.0).color(p.danger).into(),
@@ -853,9 +853,6 @@ fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Contain
         }
     };
     let mut body = column![].spacing(12);
-    if title && l.meta.id != "clock" {
-        body = body.push(kit::label(&l.meta.title, p));
-    }
     body = body.push(content);
     if let Some((name, e)) = l.errors.iter().next() {
         body = body.push(text(format!("{name}: {}", widgetspec::show(e))).font(ui()).size(11.0).color(p.danger));
@@ -865,7 +862,7 @@ fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Contain
 
 fn widget_view<'a>(l: &'a Live, p: &'static Palette) -> El<'a, Msg> {
     // Let the clock sit on the wallpaper. Keep a gutter even when tiles touch.
-    let tile = card(l, p, true).style(move |_| container::Style {
+    let tile = card(l, p).style(move |_| container::Style {
         background: (l.meta.id != "clock").then_some(Background::Color(p.panel)),
         border: iced::border::rounded(14),
         ..Default::default()

@@ -254,6 +254,7 @@ pub enum Icon {
     Palette,
     Windows,
     Widgets,
+    Trippers,
     Spark,
     Mic,
     Lock,
@@ -283,7 +284,7 @@ pub enum Icon {
     Up,
 }
 
-const ICONS: [Icon; 41] = [
+const ICONS: [Icon; 42] = [
     Icon::Close,
     Icon::Maximise,
     Icon::Restore,
@@ -298,6 +299,7 @@ const ICONS: [Icon; 41] = [
     Icon::Palette,
     Icon::Windows,
     Icon::Widgets,
+    Icon::Trippers,
     Icon::Spark,
     Icon::Mic,
     Icon::Lock,
@@ -347,6 +349,7 @@ impl Icon {
             }
             Icon::Windows => "M3 4H21V20H3ZM3 9H21",
             Icon::Widgets => "M4 4H10V10H4ZM14 4H20V10H14ZM4 14H10V20H4ZM14 14H20V20H14Z",
+            Icon::Trippers => "M4 10H8V14H4ZM16 3H20V7H16ZM16 17H20V21H16ZM8 12H12V5H16M12 12V19H16",
             Icon::Spark => "M12 3L14 10L21 12L14 14L12 21L10 14L3 12L10 10Z",
             Icon::Mic => "M9 3H15V13a3 3 0 0 1-6 0ZM5 11a7 7 0 0 0 14 0M12 18V21",
             Icon::Lock => "M5 11H19V21H5ZM8 11V7a4 4 0 0 1 8 0V11",
@@ -446,9 +449,12 @@ pub fn icon_button<'a, M: Clone + 'a>(i: Icon, label: impl ToString, on: Option<
 
 // --- windows ---
 
-/// What an app asks of its window (the shell's strip does the rest: move, minimise, full screen).
+/// What an app asks of its window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Win {
+    Drag,
+    Minimise,
+    Toggle,
     Close,
     /// Esc.
     Escape,
@@ -476,6 +482,31 @@ fn hypr(args: &[&str]) {
 pub fn win_task<M: Send + 'static>(w: Win) -> Task<M> {
     match w {
         Win::Close => iced::exit(),
+        Win::Drag => {
+            let pid = std::process::id();
+            // Wayland moves floating windows directly. Tiled windows use the shell's
+            // split/swap preview, addressed to the app that received the press.
+            let tiled = crate::shell::hypr::request("j/activewindow")
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .is_some_and(|w| w["pid"].as_u64() == Some(pid.into()) && w["floating"] == false);
+            if tiled && crate::shell::signal_shell(&format!("grip {pid}")) {
+                DRAGGING.store(true, Ordering::Relaxed);
+                Task::none()
+            } else {
+                window::latest().and_then(window::drag)
+            }
+        }
+        Win::Minimise | Win::Toggle => {
+            let action = if w == Win::Toggle { "zoom" } else { "minimise" };
+            if crate::shell::signal_shell(&format!("{action} {}", std::process::id())) {
+                Task::none()
+            } else if w == Win::Toggle {
+                window::latest().and_then(window::toggle_maximize)
+            } else {
+                window::latest().and_then(|id| window::minimize(id, true))
+            }
+        }
         Win::Expand => {
             hypr(&["fullscreenstate", "1", "0"]);
             Task::none()
@@ -493,6 +524,12 @@ pub enum WinEvent {
 
 pub fn win_events() -> Subscription<WinEvent> {
     iced::event::listen_with(|e, status, _| match e {
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
+            if DRAGGING.swap(false, Ordering::Relaxed) =>
+        {
+            crate::shell::signal_shell(&format!("drop {}", std::process::id()));
+            None
+        }
         iced::Event::Window(window::Event::Focused) => Some(WinEvent::Focus(true)),
         iced::Event::Window(window::Event::Unfocused) => Some(WinEvent::Focus(false)),
         iced::Event::Keyboard(keyboard::Event::KeyPressed {
@@ -503,16 +540,68 @@ pub fn win_events() -> Subscription<WinEvent> {
     })
 }
 
-/// How much of an app's top bar the shell's window strip covers: it slides down over the top
-/// right corner, 6 px in from the edge and inside a 40 px bar.
-pub const STRIP_ROOM: f32 = STRIP_W as f32 + 12.0;
-/// The window strip's width (the shell draws it; apps keep room for it).
+static DRAGGING: AtomicBool = AtomicBool::new(false);
+/// Fallback controls for clients without a Tripppin frame.
 pub const STRIP_W: u32 = 244;
 
-/// The end of an app's top bar, kept clear for the window strip so no control sits under it.
-/// It draws nothing: the bar's own background shows through.
-pub fn strip_room<'a, M: 'a>() -> El<'a, M> {
-    iced::widget::Space::new().width(STRIP_ROOM).into()
+pub fn frame<'a, M: Clone + 'a>(
+    title: &'static str,
+    glyph: Icon,
+    content: El<'a, M>,
+    on: fn(Win) -> M,
+    p: &'static Palette,
+) -> El<'a, M> {
+    let control = |i, action| {
+        button(container(icon(i, 15., p.text)).center(Length::Fill))
+            .width(36)
+            .height(32)
+            .padding(0)
+            .on_press(on(action))
+            .style(move |_, state| button::Style {
+                background: matches!(state, button::Status::Hovered | button::Status::Pressed).then_some(
+                    Background::Color(if action == Win::Close { mix(p.panel, p.danger, 0.32) } else { p.line_strong }),
+                ),
+                border: iced::border::rounded(9),
+                ..Default::default()
+            })
+    };
+    let mark: El<'a, M> =
+        if title == "Ask" { svg(logo(p)).width(16).height(18).into() } else { icon(glyph, 16., p.muted) };
+    let grip = container(Space::new()).width(38).height(4).style(move |_| container::Style {
+        background: Some(Background::Color(p.line_strong)),
+        border: iced::border::rounded(2),
+        ..Default::default()
+    });
+    let titlebar = mouse_area(
+        container(
+            row![
+                mark,
+                text(title).font(ui_bold()).size(14).color(p.text),
+                Space::new().width(Length::Fill),
+                grip,
+                Space::new().width(Length::Fill)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([0, 12])
+        .width(Length::Fill)
+        .center_y(38),
+    )
+    .interaction(iced::mouse::Interaction::Grab)
+    .on_press(on(Win::Drag));
+    let bar = container(
+        row![
+            titlebar,
+            control(Icon::Minimise, Win::Minimise),
+            control(Icon::Maximise, Win::Toggle),
+            control(Icon::Close, Win::Close)
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding([1, 5])
+    .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() });
+    column![bar, container(content).width(Length::Fill).height(Length::Fill)].into()
 }
 
 /// Below this the window shows only its tile (see `tiny`).

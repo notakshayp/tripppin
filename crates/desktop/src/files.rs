@@ -1589,6 +1589,11 @@ fn flat(
 
 fn view(s: &Files) -> El<'_, Msg> {
     let p = s.mode.palette();
+    kit::frame("Files", kit::Icon::Folder, app_content(s), Msg::Win, p)
+}
+
+fn app_content(s: &Files) -> El<'_, Msg> {
+    let p = s.mode.palette();
     let base: El<'_, Msg> = iced::widget::responsive(move |size| {
         if kit::is_tiny(size) { kit::tiny(kit::Icon::Folder, "Files", Msg::Win, p) } else { full_view(s) }
     })
@@ -1829,8 +1834,7 @@ fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         s.list_view,
         1,
     ));
-    // The window strip slides down over the top right corner.
-    let top = top.push(Space::new().width(4)).push(kit::strip_room()).height(44).align_y(Alignment::Center);
+    let top = top.push(Space::new().width(4)).height(44).align_y(Alignment::Center);
     match below {
         Some(find) => {
             column![top, kit::rule(p.line), container(find).height(36).width(Length::Fill).center_y(36)].into()

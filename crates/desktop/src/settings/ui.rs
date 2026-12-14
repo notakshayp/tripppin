@@ -49,33 +49,36 @@ pub fn reload() -> Result<(), String> {
 
 /// A definition-list row whose value spans the page: LABEL | controls.
 pub fn spec<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
-    if kit::stacked() {
-        return kit::spec_row(k, v, p);
-    }
-    column![
-        row![
-            container(kit::label(k, p)).width(220).padding(Padding { top: 21.0, bottom: 20.0, left: 32.0, right: 0.0 }),
-            container(v).width(Length::Fill).padding(Padding { top: 14.0, bottom: 14.0, left: 0.0, right: 32.0 }),
-        ]
-        .align_y(Alignment::Start),
-        kit::rule(p.line),
-    ]
-    .into()
+    let body: El<'a, M> = if kit::stacked() {
+        column![kit::label(k, p), v.into()].spacing(10).width(Length::Fill).into()
+    } else {
+        row![container(kit::label(k, p)).width(190), container(v).width(Length::Fill),]
+            .spacing(20)
+            .align_y(Alignment::Center)
+            .into()
+    };
+    container(body)
+        .width(Length::Fill)
+        .padding(Padding::from(if kit::stacked() { [16, 16] } else { [18, 22] }))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(p.panel)),
+            border: Border { color: p.line, width: 1.0, radius: 16.0.into() },
+            ..Default::default()
+        })
+        .into()
 }
 
 /// A full-width section: its label on top, the content under it across the whole page.
 pub fn block<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
-    let side = if kit::stacked() { 16.0 } else { 32.0 };
-    column![
-        column![kit::label(k, p), v.into()].spacing(12).width(Length::Fill).padding(Padding {
-            top: 18.0,
-            bottom: 18.0,
-            left: side,
-            right: side
-        }),
-        kit::rule(p.line),
-    ]
-    .into()
+    container(column![kit::label(k, p), v.into()].spacing(12).width(Length::Fill))
+        .width(Length::Fill)
+        .padding(Padding::from(if kit::stacked() { [16, 16] } else { [18, 22] }))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(p.panel)),
+            border: Border { color: p.line, width: 1.0, radius: 16.0.into() },
+            ..Default::default()
+        })
+        .into()
 }
 
 /// Controls side by side that wrap onto the next line when there is no room.
@@ -96,14 +99,16 @@ pub fn line<'a, M: 'a>(cells: Vec<El<'a, M>>) -> El<'a, M> {
 /// Lines with hairlines between.
 pub fn table<'a, M: 'a>(lines: Vec<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
     let mut c = column![].width(Length::Fill);
-    let n = lines.len();
-    for (i, l) in lines.into_iter().enumerate() {
-        c = c.push(container(l).padding(Padding::from([10, 0])));
-        if i + 1 < n {
-            c = c.push(kit::rule(p.line));
-        }
+    for l in lines {
+        c = c.push(container(l).width(Length::Fill).padding(Padding::from([12, 14])).style(move |_| {
+            container::Style {
+                background: Some(Background::Color(p.panel)),
+                border: Border { color: p.line, width: 1.0, radius: 14.0.into() },
+                ..Default::default()
+            }
+        }));
     }
-    c.into()
+    column![c].spacing(8).into()
 }
 
 /// A cell of a given width.
@@ -122,29 +127,30 @@ pub fn name<'a, M: 'a>(title: &str, sub: &str, p: &'static Palette) -> El<'a, M>
 
 /// A plain mono value in the text colour.
 pub fn value<'a, M: 'a>(s: impl ToString, p: &'static Palette) -> El<'a, M> {
-    kit::mono(s.to_string().caps(), crate::theme::T_LABEL, p.text)
+    text(crate::theme::shown(s.to_string())).font(theme::ui()).size(crate::theme::T_LABEL).color(p.text).into()
 }
 
 pub fn muted<'a, M: 'a>(s: impl ToString, p: &'static Palette) -> El<'a, M> {
-    kit::mono(s.to_string().caps(), crate::theme::T_LABEL, p.muted)
+    text(crate::theme::shown(s.to_string())).font(theme::ui()).size(crate::theme::T_LABEL).color(p.muted).into()
 }
 
 /// A square light and a word: "● CONNECTED".
 pub fn status<'a, M: 'a>(on: bool, word: &str, p: &'static Palette) -> El<'a, M> {
-    row![kit::led(if on { p.spark } else { p.dim }, 8.0), kit::mono(word.caps(), crate::theme::T_LABEL, p.text)]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into()
+    row![
+        kit::led(if on { p.spark } else { p.dim }, 8.0),
+        text(word.to_owned()).font(theme::ui()).size(crate::theme::T_LABEL).color(p.text)
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// The whole page body: an optional status line on top, then the rows.
 pub fn page<'a, M: 'a>(msg: &str, rows: Vec<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
-    let mut c = column![].width(Length::Fill);
+    let mut c = column![].width(Length::Fill).spacing(8);
     if !msg.is_empty() {
         let side = if kit::stacked() { 16.0 } else { 32.0 };
-        c = c
-            .push(container(note(msg, p)).padding(Padding { top: 14.0, bottom: 14.0, left: side, right: side }))
-            .push(kit::rule(p.line));
+        c = c.push(container(note(msg, p)).padding(Padding { top: 8.0, bottom: 8.0, left: side, right: side }));
     }
     for r in rows {
         c = c.push(r);

@@ -660,12 +660,7 @@ fn real(c: &Win, d: &Data) -> R {
 
 /// The desktops shown as cards: every one that exists and the current one, then a new one.
 fn card_ids(d: &Data) -> Vec<i64> {
-    let mut ids = d.workspaces.clone();
-    if !ids.contains(&d.current) {
-        ids.push(d.current);
-    }
-    ids.sort_unstable();
-    ids.dedup();
+    let mut ids = hypr::visible_desktops(d.workspaces.clone(), d.current);
     ids.push(ids.last().copied().unwrap_or(0) + 1);
     ids
 }

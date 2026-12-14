@@ -1852,6 +1852,11 @@ const COMPACT_AT: f32 = 640.0;
 
 fn view(a: &Ask) -> El<'_, Msg> {
     let p = a.mode.palette();
+    kit::frame("Ask", kit::Icon::Spark, app_content(a), Msg::Win, p)
+}
+
+fn app_content(a: &Ask) -> El<'_, Msg> {
+    let p = a.mode.palette();
     iced::widget::responsive(move |size| {
         if kit::is_tiny(size) { kit::tiny(kit::Icon::Spark, "Ask", Msg::Win, p) } else { full_view(a) }
     })
@@ -1894,7 +1899,6 @@ fn focus_view(a: &Ask) -> El<'_, Msg> {
                 .padding(Padding::from([0, 14]))
                 .center_y(Length::Fill),
             Space::new().width(Length::Fill),
-            kit::strip_room(),
         ]
         .height(Length::Fill),
     )
@@ -1959,15 +1963,7 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
         } else {
             main
         };
-        let mut layout = column![];
-        if size.width < 740.0 {
-            layout = layout.push(container(kit::label("Ask", p)).padding(Padding::from([9, 12])));
-        }
-        layout
-            .push(tab_bar(a, narrow, size.width, p))
-            .push(kit::rule(p.line))
-            .push(container(inner).height(Length::Fill))
-            .into()
+        column![].push(tab_bar(a, narrow, p)).push(kit::rule(p.line)).push(container(inner).height(Length::Fill)).into()
     });
     let base = container(body)
         .width(Length::Fill)
@@ -2218,7 +2214,7 @@ fn history<'a>(a: &'a Ask, h: &'a Hist, p: &'static Palette) -> El<'a, Msg> {
     container(kit::floating(c.padding(14), p)).max_width(560).into()
 }
 
-fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> El<'a, Msg> {
+fn tab_bar<'a>(a: &'a Ask, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
     let mut r = row![].spacing(4).height(40).align_y(Alignment::Center);
     for (i, t) in a.tabs.iter().enumerate() {
         let on = i == a.active;
@@ -2337,12 +2333,7 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
         })
         .on_press(Msg::HistOpen);
     let hist = kit::tip(hist, "History: past chats (Ctrl H)", p);
-    // Keep New visible when the tab list scrolls. A second line clears the floating
-    // window strip on a narrow tile, where reserving its full width would hide the tabs.
-    let mut bar = row![tabs, plus, focus, hist].extend(end).spacing(3).height(40);
-    if total_w >= 740.0 {
-        bar = bar.push(kit::strip_room());
-    }
+    let bar = row![tabs, plus, focus, hist].extend(end).spacing(3).height(40);
     container(bar)
         .height(40)
         .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })

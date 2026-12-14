@@ -38,16 +38,15 @@ const KEY_W: f32 = 64.0;
 const DESK_KEY: f32 = 27.0;
 
 const PANEL_W: f32 = 440.0;
-const PANEL_H: u32 = 340;
-/// The row POWER opens under the panel (a rule and a 40 px row).
-const POWER_ROW: u32 = 41;
+const PANEL_H: u32 = 376;
+/// The row POWER opens under the panel.
+const POWER_ROW: u32 = 48;
 /// Room on the right of a panel for the gap to the screen edge, and the hard shadow.
 const GAP: u32 = 8;
 const SHADOW: u32 = 10;
 const PANEL_TOP: i32 = 48;
-const FADER_CELLS: usize = 30;
-/// The fader bar's width: the panel less its border, padding, name, number and gaps.
-const FADER_W: f32 = PANEL_W - 2.0 - 32.0 - 54.0 - 36.0 - 20.0;
+/// The slider track's width: panel less the icon, percentage, padding and gaps.
+const FADER_W: f32 = PANEL_W - 2.0 - 40.0 - 28.0 - 36.0 - 20.0;
 const NOTE_H: f32 = 128.0;
 const MENU_W: u32 = 200;
 const MENU_ROW: u32 = 36;
@@ -342,18 +341,6 @@ impl Shell {
                 dock::find_icon(&name)
             });
         }
-    }
-
-    fn app_name(&self) -> String {
-        match &self.snap.active {
-            Some((class, _)) => self
-                .keys
-                .iter()
-                .find(|k| k.class.eq_ignore_ascii_case(class))
-                .map_or_else(|| class.clone(), |k| k.name.clone()),
-            None => "Desktop".into(),
-        }
-        .caps()
     }
 
     fn is_panel(k: &Kind) -> bool {
@@ -1020,8 +1007,7 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
         }
         Msg::WsAdd => {
             let cur = s.snap.workspace;
-            let n =
-                (1..).find(|n| !s.snap.workspaces.contains(n) && !s.pinned_ws.contains(n) && *n != cur).unwrap_or(1);
+            let n = cur.max(s.snap.workspaces.iter().chain(&s.pinned_ws).copied().max().unwrap_or(0)).saturating_add(1);
             diag::log("shell", "WS", "add", &format!("cur={cur} new={n}"));
             if !s.pinned_ws.contains(&cur) {
                 s.pinned_ws.push(cur);
@@ -1231,6 +1217,7 @@ fn tick(s: &mut Shell) -> Task<Msg> {
     }
 
     if s.ticks.is_multiple_of(STATUS_EVERY) {
+        tasks.push(Task::done(Msg::HyprEvent));
         let prev = s.st.clone();
         tasks.push(Task::perform(async move { status::read(&prev, false) }, Msg::Status));
     }
@@ -1326,6 +1313,14 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
         Subscription::run(wm_events),
         Subscription::run(|| {
             iced::futures::StreamExt::map(overview::requests("tripppin-shell"), |line| match line.as_str() {
+                l if l.starts_with("grip ") => Msg::Wm(WmEv::Native(l[5..].trim().parse().unwrap_or(0), wm::Act::Grip)),
+                l if l.starts_with("minimise ") => {
+                    Msg::Wm(WmEv::Native(l[9..].trim().parse().unwrap_or(0), wm::Act::Minimise))
+                }
+                l if l.starts_with("zoom ") => {
+                    Msg::Wm(WmEv::Native(l[5..].trim().parse().unwrap_or(0), wm::Act::Maximise))
+                }
+                l if l.starts_with("drop ") => Msg::Wm(WmEv::NativeDrop(l[5..].trim().parse().unwrap_or(0))),
                 "apps" => Msg::AppsToggle,
                 "focus" => Msg::Wm(WmEv::FocusToggle),
                 "dock-on" => Msg::DockSet(true),
@@ -1626,8 +1621,20 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
             s.wm.hover = h;
             Task::none()
         }
-        WmEv::Press(act) => {
-            let Some(w) = s.wm.cand_win().cloned() else { return Task::none() };
+        WmEv::NativeDrop(pid) => {
+            if pid != 0 && s.wm.drag.as_ref().and_then(|d| s.wm.win(&d.src)).is_some_and(|w| w.pid == pid) {
+                return wm_update(s, WmEv::DragEnd);
+            }
+            Task::none()
+        }
+        WmEv::Press(act) | WmEv::Native(_, act) => {
+            let source = match ev {
+                WmEv::Native(pid, _) => {
+                    s.wm.f.wins.iter().find(|w| pid != 0 && w.pid == pid && w.ws == s.wm.f.ws && wm::framed(w))
+                }
+                _ => s.wm.cand_win(),
+            };
+            let Some(w) = source.cloned() else { return Task::none() };
             let focus = format!("focuswindow address:{}", w.addr);
             match act {
                 wm::Act::Minimise => {
@@ -1855,7 +1862,11 @@ fn panel_view<'a>(s: &'a Shell) -> El<'a, Msg> {
         PanelKind::QuickLog => responsive(move |size| {
             let max_log_h =
                 (size.height - PANEL_TOP as f32 - s.quick_height() as f32 - SHADOW as f32 - 8.0).max(NOTE_H + 44.0);
-            container(absorb(column![quick(s), log(s, max_log_h)].align_x(Alignment::End).into()))
+            let mut panels = column![quick(s)].align_x(Alignment::End);
+            if !s.notes.is_empty() {
+                panels = panels.push(log(s, max_log_h));
+            }
+            container(absorb(panels.into()))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Alignment::End)
@@ -1954,25 +1965,12 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     let p = s.p();
 
     // Just the mark, centred in a square cell.
-    let menu = kit::tip(
-        flat(container(svg(kit::logo(p)).width(16).height(19)).center(Length::Fill), p, Some(Msg::OpenMenu))
-            .width(BAR_H as f32 - 1.0)
-            .height(Length::Fill),
-        format!("System menu · {}", s.app_name()),
-        p,
-    );
-
+    let menu = flat(container(svg(kit::logo(p)).width(16).height(19)).center(Length::Fill), p, Some(Msg::OpenMenu))
+        .width(BAR_H as f32 - 1.)
+        .height(Length::Fill);
     let mut ids = s.snap.workspaces.clone();
-    for &w in &s.pinned_ws {
-        if !ids.contains(&w) {
-            ids.push(w);
-        }
-    }
-    if !ids.contains(&s.snap.workspace) {
-        ids.push(s.snap.workspace);
-    }
-    ids.sort_unstable();
-    ids.dedup();
+    ids.extend_from_slice(&s.pinned_ws);
+    let ids = hypr::visible_desktops(ids, s.snap.workspace);
     let key = |label: String, on: bool, bold: bool, msg: Msg, right: Option<Msg>| -> El<'_, Msg> {
         let (fg, bg) = if on { (p.on_signal, p.signal) } else { (p.muted, Color::TRANSPARENT) };
         let sq = container(
@@ -2004,8 +2002,6 @@ fn bar(s: &Shell) -> El<'_, Msg> {
             })
             .on_press(msg);
         let b: El<'_, Msg> = b.into();
-        let title = if label == "+" { "Add desktop".to_string() } else { format!("Desktop {label}") };
-        let b = kit::tip(b, title, p);
         match right {
             Some(r) => mouse_area(b).on_right_press(r).into(),
             None => b,
@@ -2023,12 +2019,14 @@ fn bar(s: &Shell) -> El<'_, Msg> {
         squares = squares.push(kit::mono(n.caps(), 10.5, p.dim));
     }
 
-    let tool = |icon, label: &'static str, msg| kit::icon_button(icon, label, Some(msg), p);
+    let tool = |icon, _label: &'static str, msg| {
+        flat(container(kit::icon(icon, 17., p.text)).center(Length::Fill), p, Some(msg)).width(36).height(36)
+    };
     let tools = row![
         tool(kit::Icon::Apps, "Apps", Msg::AppsToggle),
         tool(kit::Icon::Widgets, "Arrange widgets · Super+W", Msg::Desk(desk::Msg::Edit)),
         tool(kit::Icon::Windows, "Window overview", Msg::OvToggle),
-        tool(kit::Icon::Spark, "Ask · Super+Space", Msg::Desk(desk::Msg::Ask))
+        tool(kit::Icon::Search, "Ask · Super+Space", Msg::Desk(desk::Msg::Ask))
     ]
     .align_y(Alignment::Center);
     let mut status_row = row![].height(Length::Fill);
@@ -2041,51 +2039,24 @@ fn bar(s: &Shell) -> El<'_, Msg> {
             p,
         ));
     }
-    status_row = status_row.push(cell(
-        kit::tip(
-            kit::icon(kit::Icon::Wifi, 16., if s.st.net.is_some() { p.text } else { p.dim }),
-            s.st.net.as_deref().map_or_else(|| "Wi-Fi disconnected".to_string(), |n| format!("Wi-Fi · {n}")),
-            p,
-        ),
-        5.,
-        p,
-    ));
-    if let Some((v, muted)) = s.st.vol {
-        status_row = status_row.push(cell(
-            kit::tip(
-                kit::icon(kit::Icon::Sound, 16., p.text),
-                if muted { "Sound muted".into() } else { format!("Volume · {v}%") },
-                p,
-            ),
-            5.,
-            p,
-        ));
+    status_row =
+        status_row.push(cell(kit::icon(kit::Icon::Wifi, 16., if s.st.net.is_some() { p.text } else { p.dim }), 5., p));
+    if let Some((_, muted)) = s.st.vol {
+        status_row = status_row.push(cell(kit::icon(kit::Icon::Sound, 16., if muted { p.dim } else { p.text }), 5., p));
     }
     if let Some(b) = s.st.bat {
         status_row = status_row.push(cell(
-            kit::tip(
-                row![
-                    kit::icon(kit::Icon::Battery, 17., p.text),
-                    text(format!("{b}%")).font(label_font()).size(13).color(p.text)
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-                format!("Battery · {b}%"),
-                p,
-            ),
+            row![
+                kit::icon(kit::Icon::Battery, 17., p.text),
+                text(format!("{b}%")).font(label_font()).size(13).color(p.text)
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
             5.,
             p,
         ));
     }
-    status_row = status_row.push(cell(
-        kit::tip(
-            row![text(crate::theme::shown(s.now.hhmm())).font(label_bold()).size(14.0).color(p.text)].spacing(6),
-            format!("{} · {}", s.now.hhmm(), short_date(&s.now)),
-            p,
-        ),
-        10.0,
-        p,
-    ));
+    status_row = status_row.push(cell(text(s.now.hhmm()).font(label_bold()).size(14.).color(p.text), 10., p));
     let status_btn = flat(status_row, p, Some(Msg::OpenQuick)).height(Length::Fill);
 
     let content = row![
@@ -2310,72 +2281,92 @@ fn quick(s: &Shell) -> El<'_, Msg> {
     let p = s.p();
     let st = &s.st;
     let net = st.net.as_deref().map_or("OFF".to_string(), |n| kit::ellipsize(&n.caps(), 14));
-    let keys: [(&str, String, bool, Option<Msg>); 8] = [
+    let keys: [(kit::Icon, &str, String, bool, Option<Msg>); 6] = [
         (
-            "WI-FI",
-            if st.wifi_on || st.net.is_some() { net } else { "OFF".into() },
+            kit::Icon::Wifi,
+            "Wi-Fi",
+            if st.wifi_on || st.net.is_some() { net } else { "Off".into() },
             st.wifi_on || st.net.is_some(),
             Some(Msg::Toggle(Switch::Wifi)),
         ),
-        ("BT", if st.bt_on { "ON" } else { "OFF" }.into(), st.bt_on, Some(Msg::Toggle(Switch::Bluetooth))),
-        ("FOCUS", "—".into(), false, None),
         (
-            "DARK",
-            if s.mode == Mode::Dark { "ON" } else { "OFF" }.into(),
+            kit::Icon::Bluetooth,
+            "Bluetooth",
+            if st.bt_on { "On" } else { "Off" }.into(),
+            st.bt_on,
+            Some(Msg::Toggle(Switch::Bluetooth)),
+        ),
+        (kit::Icon::Windows, "Overview", "Windows".into(), false, Some(Msg::OvToggle)),
+        (
+            kit::Icon::Palette,
+            "Dark theme",
+            if s.mode == Mode::Dark { "On" } else { "Off" }.into(),
             s.mode == Mode::Dark,
             Some(Msg::Toggle(Switch::Dark)),
         ),
-        ("MIC", if st.mic_muted { "MUTED" } else { "LIVE" }.into(), !st.mic_muted, Some(Msg::Toggle(Switch::Mic))),
-        ("SAVER", if st.saver { "ON" } else { "OFF" }.into(), st.saver, Some(Msg::Toggle(Switch::Saver))),
-        ("VPN", "—".into(), false, None),
-        ("CAST", "—".into(), false, None),
+        (
+            kit::Icon::Mic,
+            "Microphone",
+            if st.mic_muted { "Muted" } else { "Live" }.into(),
+            !st.mic_muted,
+            Some(Msg::Toggle(Switch::Mic)),
+        ),
+        (
+            kit::Icon::Battery,
+            "Battery saver",
+            if st.saver { "On" } else { "Off" }.into(),
+            st.saver,
+            Some(Msg::Toggle(Switch::Saver)),
+        ),
     ];
-    let mut grid = column![];
-    for (r, chunk) in keys.chunks(4).enumerate() {
-        let mut line_row = row![].height(52);
-        for (i, (name, state, on, msg)) in chunk.iter().enumerate() {
-            if i > 0 {
-                line_row = line_row.push(kit::vrule(p.line));
-            }
-            line_row = line_row.push(toggle_key(name, state, *on, msg.clone(), p));
+    let mut grid = column![].spacing(8);
+    for chunk in keys.chunks(3) {
+        let mut tiles = row![].spacing(8).height(54);
+        for (icon, name, state, on, msg) in chunk {
+            tiles = tiles.push(toggle_key(*icon, name, state, *on, msg.clone(), p));
         }
-        grid = grid.push(line_row);
-        if r == 0 {
-            grid = grid.push(kit::rule(p.line));
-        }
+        grid = grid.push(tiles);
     }
+    let grid = container(grid).padding(Padding::from([4.0, 16.0]));
 
-    // One hit area over the whole bar: a press or a drag anywhere sets the value from where
-    // the pointer is (the old per-cell areas left 2 px gaps that swallowed clicks).
-    let fader = |k: usize, name: &str, value: Option<u8>| {
-        let lit = value.map_or(0, |v| (usize::from(v).min(100) * FADER_CELLS).div_ceil(100));
-        let mut cells = row![].spacing(2).width(FADER_W);
-        for i in 0..FADER_CELLS {
-            let c = if i < lit { p.text } else { p.line };
-            cells = cells.push(container(Space::new().width(Length::Fill).height(18)).style(move |_| fill(c)));
+    // A single hit area lets a press or drag anywhere on the track set its value.
+    let fader = |k: usize, icon: kit::Icon, value: Option<u8>| {
+        let pct = usize::from(value.unwrap_or(0).min(100));
+        let mut track = row![].width(FADER_W).height(20).align_y(Alignment::Center);
+        let filled = container(Space::new().width(Length::Fill).height(5)).style(move |_| rounded_fill(p.text, 4.0));
+        let empty = container(Space::new().width(Length::Fill).height(5)).style(move |_| rounded_fill(p.line, 4.0));
+        if pct == 0 {
+            track = track.push(empty);
+        } else if pct == 100 {
+            track = track.push(filled);
+        } else {
+            track = track.push(container(filled).width(Length::FillPortion(pct as u16)));
+            track = track.push(container(empty).width(Length::FillPortion((100 - pct) as u16)));
         }
         let bar: El<'_, Msg> = if value.is_some() {
-            mouse_area(container(cells).padding(Padding::from([2.0, 0.0])))
+            mouse_area(container(track).width(FADER_W).center_y(24))
                 .on_move(move |pt| Msg::FaderAt(k, pt.x))
                 .on_press(Msg::FaderPress(k))
                 .on_release(Msg::FaderRelease)
                 .on_exit(Msg::FaderRelease)
                 .into()
         } else {
-            cells.into()
+            track.into()
         };
         row![
-            container(kit::mono(name, 10.5, p.muted)).width(54),
+            container(kit::icon(icon, 18.0, p.muted)).width(28).center_y(28),
             bar,
-            container(kit::mono(value.map_or("—".to_string(), |v| v.to_string()), 10.5, p.text))
+            container(kit::mono(value.map_or("—".into(), |v| format!("{v}%")), 10.5, p.muted))
                 .width(36)
                 .align_x(Alignment::End)
         ]
         .spacing(10)
         .align_y(Alignment::Center)
     };
-    let faders = container(column![fader(0, "DISPLAY", st.bright), fader(1, "SOUND", st.vol.map(|v| v.0))].spacing(6))
-        .padding(16);
+    let faders = container(
+        column![fader(1, kit::Icon::Sound, st.vol.map(|v| v.0)), fader(0, kit::Icon::Display, st.bright)].spacing(8),
+    )
+    .padding(Padding::from([10.0, 20.0]));
 
     let (model, ready) = &st.model;
     let model_row = container(
@@ -2392,11 +2383,18 @@ fn quick(s: &Shell) -> El<'_, Msg> {
             ),
             match &s.qerr {
                 Some(e) => kit::mono(e.clone(), 10.5, p.signal),
-                None =>
-                    kit::mono(format!("MODEL {}", if model.is_empty() { "—" } else { model }).caps(), 11.0, p.text,),
+                None => text(kit::ellipsize(if model.is_empty() { "Choose a model" } else { model }, 28))
+                    .font(label_font())
+                    .size(13)
+                    .color(p.text)
+                    .into(),
             },
             Space::new().width(Length::Fill),
-            flat(kit::mono("CHANGE ›", 10.5, p.dim), p, Some(Msg::Run("tripppin-desktop settings ai".into())))
+            flat(
+                text("Change ›").font(label_font()).size(13).color(p.muted),
+                p,
+                Some(Msg::Run("tripppin-desktop settings ai".into()))
+            )
         ]
         .spacing(10)
         .align_y(Alignment::Center),
@@ -2405,51 +2403,73 @@ fn quick(s: &Shell) -> El<'_, Msg> {
     .height(40);
 
     let action = |name: &str, c: Color, msg: Msg| {
-        flat(container(kit::mono(name, 10.5, c)).center(Length::Fill), p, Some(msg)).width(Length::Fill).height(40)
+        button(container(text(name.to_owned()).font(label_bold()).size(13).color(c)).center(Length::Fill))
+            .width(Length::Fill)
+            .height(40)
+            .padding(0)
+            .style(move |_, state| button::Style {
+                background: Some(Background::Color(
+                    if matches!(state, button::Status::Hovered | button::Status::Pressed) { p.raised } else { p.inset },
+                )),
+                text_color: c,
+                border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 9.0.into() },
+                ..Default::default()
+            })
+            .on_press(msg)
     };
     let actions = row![
-        action("LOCK", p.muted, Msg::Run("tripppin-desktop lock || loginctl lock-session".into())),
-        kit::vrule(p.line),
-        action("SETTINGS", p.muted, Msg::Run("tripppin-desktop settings".into())),
-        kit::vrule(p.line),
-        action("POWER", p.signal, Msg::PowerRow),
+        action("Settings", p.muted, Msg::Run("tripppin-desktop settings".into())),
+        action("Lock", p.text, Msg::Run("tripppin-desktop lock || loginctl lock-session".into())),
+        action("Power", p.signal, Msg::PowerRow),
     ]
+    .spacing(8)
     .height(40);
 
-    let mut all = column![
-        grid,
-        kit::rule(p.line_strong),
-        faders,
-        kit::rule(p.line_strong),
-        model_row,
-        kit::rule(p.line_strong),
-        actions
-    ];
+    let heading = container(
+        row![
+            text("Quick settings").font(label_bold()).size(17).color(p.text),
+            Space::new().width(Length::Fill),
+            text(short_date(&s.now)).font(label_font()).size(12).color(p.dim)
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding(Padding::from([0.0, 20.0]))
+    .height(40);
+    let mut all = column![heading, grid, faders, model_row, actions].spacing(4);
     if s.power {
-        all = all.push(kit::rule(p.line_strong)).push(
+        all = all.push(
             row![
                 action("RESTART", p.signal, Msg::Power("doas -n /usr/bin/trip-root reboot", "RESTART")),
-                kit::vrule(p.line),
                 action("SHUT DOWN", p.signal, Msg::Power("doas -n /usr/bin/trip-root poweroff", "SHUT DOWN")),
             ]
+            .spacing(8)
             .height(40),
         );
     }
-    panel_frame(container(all).height(Length::Fixed(s.quick_height() as f32 - 2.0)), p, true)
+    panel_frame(
+        container(all).padding(Padding::from([12.0, 0.0])).height(Length::Fixed(s.quick_height() as f32 - 2.0)),
+        p,
+        true,
+    )
 }
 
-fn toggle_key<'a>(name: &str, state: &str, on: bool, msg: Option<Msg>, p: &'static Palette) -> El<'a, Msg> {
-    let (bg, fg, led) = if on { (p.text, p.inset, p.signal) } else { (Color::TRANSPARENT, p.text, p.line_strong) };
+fn toggle_key<'a>(
+    icon: kit::Icon,
+    name: &str,
+    state: &str,
+    on: bool,
+    msg: Option<Msg>,
+    p: &'static Palette,
+) -> El<'a, Msg> {
+    let (bg, fg) = if on { (p.raised, p.text) } else { (p.inset, p.text) };
     let inert = msg.is_none();
     let body = row![
-        kit::led(led, 6.0),
-        text(crate::theme::shown(name)).font(label_bold()).size(10.5).color(fg),
-        Space::new().width(Length::Fill),
-        text(crate::theme::shown(state))
-            .font(label_font())
-            .size(10.5)
-            .color(Color { a: 0.65, ..fg })
-            .wrapping(text::Wrapping::None),
+        container(kit::icon(icon, 17.0, if on { p.spark } else { fg })).width(18),
+        column![
+            text(name.to_owned()).font(label_bold()).size(12.0).color(if inert { p.dim } else { fg }),
+            text(kit::ellipsize(state, 11)).font(label_font()).size(11.).color(p.muted).wrapping(text::Wrapping::None),
+        ]
+        .spacing(2),
     ]
     .width(Length::Fill)
     .height(Length::Fill)
@@ -2458,18 +2478,27 @@ fn toggle_key<'a>(name: &str, state: &str, on: bool, msg: Option<Msg>, p: &'stat
     button(body)
         .width(Length::Fill)
         .height(Length::Fill)
-        .padding(Padding::from([0.0, 12.0]))
+        .padding(Padding::from([0.0, 10.0]))
         .style(move |_, st| button::Style {
-            background: Some(Background::Color(if !on && !inert && matches!(st, button::Status::Hovered) {
+            background: Some(Background::Color(if matches!(st, button::Status::Hovered | button::Status::Pressed) {
                 p.raised
             } else {
                 bg
             })),
-            text_color: if inert { p.dim } else { fg },
+            text_color: fg,
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 9.0.into() },
             ..Default::default()
         })
         .on_press_maybe(msg)
         .into()
+}
+
+fn rounded_fill(color: Color, radius: f32) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(color)),
+        border: Border { color: Color::TRANSPARENT, width: 0.0, radius: radius.into() },
+        ..Default::default()
+    }
 }
 
 fn log(s: &Shell, max_h: f32) -> El<'_, Msg> {
@@ -2477,20 +2506,16 @@ fn log(s: &Shell, max_h: f32) -> El<'_, Msg> {
     let n = s.notes.len();
     let head = container(
         row![
-            kit::mono(format!("LOG · {n}"), 10.5, p.text),
+            text(format!("Notifications · {n}")).font(label_bold()).size(14).color(p.text),
             Space::new().width(Length::Fill),
-            flat(kit::mono("CLEAR", 10.5, p.dim), p, (n > 0).then_some(Msg::ClearLog))
+            flat(text("Clear").font(label_font()).size(13).color(p.muted), p, (n > 0).then_some(Msg::ClearLog))
         ]
         .align_y(Alignment::Center),
     )
     .padding(Padding::from([0.0, 14.0]))
     .center_y(40);
     let mut col = column![head, kit::rule(p.line_strong)];
-    if n == 0 {
-        col = col.push(
-            container(kit::mono("NO NOTIFICATIONS", 10.5, p.dim)).padding(Padding::from([0.0, 14.0])).center_y(NOTE_H),
-        );
-    } else {
+    {
         let mut entries = column![];
         for note in &s.notes {
             let tone = match note.tone.as_deref() {

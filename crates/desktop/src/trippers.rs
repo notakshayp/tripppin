@@ -520,20 +520,16 @@ fn header<'a>(title: &str, count: String, back: bool, a: &App, p: &'static Palet
     if !back && !a.cards.is_empty() {
         r = r.push(kit::ikey(kit::Icon::Plus, "New", Key::Solid, Some(Msg::New), p));
     }
-    // The window strip slides down over the top right corner: keep it clear.
-    if !kit::compact() {
-        r = r.push(kit::strip_room());
-    }
     container(r).padding(Padding::from([20, 24])).into()
 }
 
 fn grid<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     let n = a.cards.len();
     let scheduled = a.cards.iter().filter(|c| !matches!(c.t.schedule(), trippers::Schedule::Manual)).count();
-    let head = header("Trippers", format!("{n} total · {scheduled} scheduled"), false, a, p);
+    let head = header("Agents", format!("{n} total · {scheduled} scheduled"), false, a, p);
     if a.cards.is_empty() {
         let empty = column![
-            kit::icon(kit::Icon::Widgets, 36., p.signal),
+            kit::icon(kit::Icon::Trippers, 36., p.signal),
             kit::heading("Create your first Tripper", 24., p),
             text("Give it a task to run on demand or on a schedule.")
                 .font(theme::ui())
@@ -544,6 +540,9 @@ fn grid<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
         ]
         .spacing(18)
         .align_x(Alignment::Center);
+        if a.status.is_empty() {
+            return container(empty).padding(24).center(Length::Fill).into();
+        }
         return column![head, container(empty).padding(24).center(Length::Fill)].into();
     }
     let body = iced::widget::responsive(move |size| {
@@ -776,20 +775,20 @@ fn form<'a>(a: &'a App, d: &'a Draft, p: &'static Palette) -> El<'a, Msg> {
 
 fn view(a: &App) -> El<'_, Msg> {
     let p = a.mode.palette();
+    kit::frame("Trippers", kit::Icon::Trippers, app_content(a), Msg::Win, p)
+}
+
+fn app_content(a: &App) -> El<'_, Msg> {
+    let p = a.mode.palette();
     let body = iced::widget::responsive(move |size| {
         if kit::is_tiny(size) {
-            return kit::tiny(kit::Icon::Spark, "Trippers", Msg::Win, p);
+            return kit::tiny(kit::Icon::Trippers, "Trippers", Msg::Win, p);
         }
         kit::set_layout(size.width < 940.0, size.width < 940.0);
-        let inner = match (&a.draft, &a.page) {
+        match (&a.draft, &a.page) {
             (Some(d), _) => form(a, d, p),
             (None, Some(pg)) => page(a, pg, p),
             _ => grid(a, p),
-        };
-        if kit::compact() {
-            column![container(kit::label("Trippers", p)).padding(Padding::from([9, 12])), inner].into()
-        } else {
-            inner
         }
     });
     container(body)

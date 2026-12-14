@@ -1098,6 +1098,11 @@ fn layout(w: f32) -> Layout {
 
 fn view(s: &Apps) -> El<'_, Msg> {
     let p = s.mode.palette();
+    kit::frame("Apps", kit::Icon::Apps, app_content(s), Msg::Win, p)
+}
+
+fn app_content(s: &Apps) -> El<'_, Msg> {
+    let p = s.mode.palette();
     iced::widget::responsive(move |size| {
         if kit::is_tiny(size) { kit::tiny(kit::Icon::Apps, "Apps", Msg::Win, p) } else { full_view(s) }
     })
@@ -1239,8 +1244,7 @@ fn tabs<'a>(s: &'a Apps, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
         for e in extra {
             r = r.push(e);
         }
-        // The window strip slides down over the top right corner.
-        r.push(kit::vrule(p.line_strong)).push(kit::strip_room()).height(46)
+        r.height(46)
     };
     if narrow {
         column![

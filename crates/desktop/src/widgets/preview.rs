@@ -3,10 +3,10 @@
 
 use super::chart;
 use super::render;
-use crate::kit::{self, El};
+use crate::kit::El;
 use crate::shot;
 use crate::theme::{self, Palette, ui};
-use iced::widget::{canvas, column, container, text};
+use iced::widget::{canvas, container, text};
 use iced::{Background, Length, Task};
 use serde_json::{Map, Value};
 use trip::webwidget::{Kind, WebWidget};
@@ -20,7 +20,6 @@ enum Content {
 }
 
 struct Preview {
-    title: String,
     /// The card's size in logical pixels; a tiling compositor may give the window more.
     card: (f32, f32),
     data: Map<String, Value>,
@@ -60,7 +59,7 @@ pub fn run(file: &std::path::Path) -> anyhow::Result<()> {
     let mode = theme::Mode::load();
     let p = mode.palette_for(theme::load_signal());
     let size = shot::size((w.w as f32 * 40.0, w.h as f32 * 40.0));
-    let pv = std::cell::RefCell::new(Some(Preview { title: w.title.clone(), card: size, data, state, content, p }));
+    let pv = std::cell::RefCell::new(Some(Preview { card: size, data, state, content, p }));
     iced::application(move || (pv.borrow_mut().take().expect("booted once"), shot::take(Msg::Shot)), update, view)
         .theme(move |_: &Preview| theme::iced_theme_for(mode, theme::load_signal()))
         .font(theme::INTER_REGULAR)
@@ -98,8 +97,7 @@ fn view(v: &Preview) -> El<'_, Msg> {
         Content::Canvas(c) => El::from(canvas(chart::Script { canvas: c, p }).width(Length::Fill).height(Length::Fill))
             .map(|_| Msg::Nothing),
     };
-    let body = column![kit::label(&v.title, p), content].spacing(12);
-    container(body)
+    container(content)
         .padding([12, 16])
         .width(v.card.0)
         .height(v.card.1)
