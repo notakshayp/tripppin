@@ -10,7 +10,7 @@
 use crate::kit::{self, El, Key};
 use crate::spring::Spring;
 use crate::theme::Caps;
-use crate::theme::{self, Mode, Palette, label_bold, label_font, ui, ui_bold};
+use crate::theme::{self, Mode, Palette, label_bold, label_font, ui_bold};
 use iced::futures::channel::{mpsc, oneshot};
 use iced::widget::{Space, button, column, container, row, scrollable, svg, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, keyboard, window};
@@ -1145,23 +1145,6 @@ fn demo_install(tx: &mpsc::UnboundedSender<Msg>) {
 
 // ---------------------------------------------------------------- drawing
 
-fn hex(c: Color) -> String {
-    let [r, g, b, _] = c.into_rgba8();
-    format!("#{r:02x}{g:02x}{b:02x}")
-}
-
-fn logo(p: &Palette) -> svg::Handle {
-    svg::Handle::from_memory(
-        format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="27 12 146 175"><path d="M58.32 70.84 A60 60 0 1 0 141.68 70.84" fill="none" stroke="{}" stroke-width="22"/><path d="M100 14 106.11 43.89 136 50 106.11 56.11 100 86 93.89 56.11 64 50 93.89 43.89Z" fill="{}"/><path d="M58.32 70.84 A60 60 0 1 0 141.68 70.84" fill="none" stroke="{}" stroke-width=".6" stroke-dasharray="1 2"/></svg>"##,
-            hex(p.text),
-            hex(p.spark),
-            hex(p.ground)
-        )
-        .into_bytes(),
-    )
-}
-
 fn view(a: &App) -> El<'_, Msg> {
     let p = a.mode.palette();
     let w = &a.w;
@@ -1191,8 +1174,8 @@ fn top_bar<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     let boot = if a.w.uefi { "UEFI" } else { "BIOS" };
     container(
         row![
-            svg(logo(p)).width(14).height(17),
-            kit::label_c("TRIPPPIN — INSTALL", p.text),
+            svg(kit::logo(p)).width(14).height(17),
+            kit::label_c("Tripppin", p.text),
             Space::new().width(Length::Fill),
             kit::label(format!("LIVE · {boot} · {}", std::env::consts::ARCH), p),
         ]
@@ -1209,6 +1192,7 @@ fn spec<'a>(k: &str, v: impl ToString, c: Color, p: &'static Palette) -> El<'a, 
 
 fn big_key<'a>(s: &str, kind: Key, on: Option<Msg>, p: &'static Palette) -> El<'a, Msg> {
     let (bg, fg, line) = match kind {
+        _ if matches!(on, Some(Msg::Erase)) => (p.danger, p.ground, p.danger),
         Key::Solid => (p.text, p.inset, p.text),
         Key::Signal => (p.signal, p.on_signal, p.signal),
         Key::Ghost => (Color::TRANSPARENT, p.text, p.line_strong),
@@ -1220,7 +1204,7 @@ fn big_key<'a>(s: &str, kind: Key, on: Option<Msg>, p: &'static Palette) -> El<'
             button::Style {
                 background: Some(Background::Color(if hover && kind == Key::Ghost { p.raised } else { bg })),
                 text_color: fg,
-                border: Border { color: if hover { p.text } else { line }, width: 1.0, radius: 0.0.into() },
+                border: Border { color: if hover { p.text } else { line }, width: 1.0, radius: 7.0.into() },
                 ..Default::default()
             }
         })
@@ -1230,61 +1214,27 @@ fn big_key<'a>(s: &str, kind: Key, on: Option<Msg>, p: &'static Palette) -> El<'
 
 fn welcome<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     let w = &a.w;
-    let mark = column![
-        kit::label("FIG. 01 — POWER, WITH INTELLIGENCE INSIDE", p),
-        container(svg(logo(p)).height(Length::Fill).width(Length::Fill).content_fit(iced::ContentFit::Contain))
-            .padding(40)
-            .height(Length::Fill)
-            .style(move |_| container::Style {
-                border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
-                ..Default::default()
-            }),
-        kit::label("R60 · STROKE 22 · GAP 44° · SPARK 4PT", p),
+    let mut welcome = column![
+        svg(kit::logo(p)).width(68).height(82),
+        text("Welcome to Tripppin").font(ui_bold()).size(36).color(p.text),
+        text(format!("Live session · {} disks found · Nothing installed yet", w.disks.len())).size(15).color(p.muted)
     ]
-    .spacing(12);
-
-    let light = iced::Font { weight: iced::font::Weight::Light, ..ui() };
-    let line = |k: &str, v: String, c: Color| -> El<'a, Msg> {
-        column![
-            row![container(kit::label(k, p)).width(120), kit::mono(v.caps(), 12.5, c)].padding(Padding::from([10, 0])),
-            kit::rule(p.line)
-        ]
-        .into()
-    };
-    let mut readout = column![
-        kit::rule(p.line),
-        line("System", "Live · nothing is installed yet".into(), p.text),
-        line("Disks", format!("{} found", w.disks.len()), p.text),
-        line("Boot", if w.uefi { "UEFI" } else { "Legacy BIOS" }.into(), if w.uefi { p.text } else { p.signal }),
-    ];
+    .align_x(Alignment::Center)
+    .spacing(18);
     if !w.uefi {
-        readout = readout.push(
-            text("This computer started in legacy (BIOS) mode. Tripppin needs UEFI to start from its disk. Restart, open the boot menu (often F12, F10 or Esc), pick the UEFI entry for this USB stick, then come back.")
-                .size(crate::theme::T_SMALL)
-                .color(p.signal),
-        );
+        welcome = welcome.push(text("This computer started in legacy BIOS mode. Tripppin needs UEFI to start from its disk. Restart, open the boot menu (often F12, F10 or Esc) and select the UEFI entry for this USB stick.").size(15).color(p.warning));
     }
-    let right = column![
-        kit::label_c("Welcome to tripppin", p.spark),
-        text("Tell your computer what you want. It does it.").font(light).size(52).color(p.text),
-        readout,
-        row![
-            big_key("Install tripppin", Key::Signal, Some(Msg::Start), p),
-            big_key("Try it first", Key::Ghost, Some(Msg::Try), p),
-        ]
-        .spacing(0),
-        kit::label("ENTER OR I TO INSTALL · T TO TRY WITHOUT INSTALLING", p),
-    ]
-    .spacing(28)
-    .align_x(Alignment::Start);
-
-    row![
-        container(mark).width(Length::FillPortion(5)),
-        container(right).width(Length::FillPortion(6)).center_y(Length::Fill)
-    ]
-    .spacing(64)
-    .padding(Padding::from([32, 56]))
-    .into()
+    welcome = welcome
+        .push(
+            row![
+                big_key("Install Tripppin", Key::Signal, Some(Msg::Start), p),
+                big_key("Try it first", Key::Ghost, Some(Msg::Try), p),
+            ]
+            .spacing(12)
+            .wrap(),
+        )
+        .push(kit::label("Enter to install · T to try without installing", p));
+    container(welcome.max_width(560)).padding(24).center(Length::Fill).into()
 }
 
 fn rail<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
@@ -1351,22 +1301,26 @@ fn titles(s: Step) -> (&'static str, &'static str) {
 }
 
 fn stepped<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
+    iced::widget::responsive(move |size| {
+        let body = step_body(a, p);
+        if size.width < 840.0 {
+            body
+        } else {
+            row![rail(&a.w, p), kit::vrule(p.line), body].height(Length::Fill).into()
+        }
+    })
+    .into()
+}
+
+fn step_body<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     let w = &a.w;
     let (title, sub) = titles(w.step);
-    let head = row![
-        text(crate::theme::shown(format!("{:02}", w.step.number().unwrap_or(0))))
-            .font(label_font())
-            .size(12)
-            .color(p.dim),
-        column![
-            text(title).font(ui_bold()).size(32).color(p.text),
-            text(sub).size(crate::theme::T_BODY).color(p.muted)
-        ]
-        .spacing(4),
+    let head = column![
+        text(title).font(ui_bold()).size(28).color(p.text),
+        text(sub).size(crate::theme::T_BODY).color(p.muted)
     ]
-    .spacing(16)
-    .align_y(Alignment::End)
-    .padding(Padding::from([22, 32]));
+    .spacing(5)
+    .padding(Padding::from([18, 24]));
     let content: El<'a, Msg> = match w.step {
         Step::Disk => disk_page(w, p),
         Step::Wifi => wifi_page(w, p),
@@ -1382,7 +1336,7 @@ fn stepped<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
         kit::rule(p.line),
         footer(w, p)
     ];
-    row![rail(w, p), kit::vrule(p.line), main.width(Length::Fill)].height(Length::Fill).into()
+    main.width(Length::Fill).height(Length::Fill).into()
 }
 
 fn footer<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
@@ -1403,20 +1357,20 @@ fn footer<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
 fn choice<'a>(on: bool, msg: Msg, inner: impl Into<El<'a, Msg>>, p: &'static Palette) -> El<'a, Msg> {
     let box_ = container(Space::new().width(10).height(10)).style(move |_| container::Style {
         background: Some(Background::Color(if on { p.signal } else { Color::TRANSPARENT })),
-        border: Border { color: if on { p.signal } else { p.line_strong }, width: 1.0, radius: 0.0.into() },
+        border: Border { color: if on { p.signal } else { p.line_strong }, width: 1.0, radius: 7.0.into() },
         ..Default::default()
     });
     button(row![box_, inner.into()].spacing(18).align_y(Alignment::Center))
         .width(Length::Fill)
-        .padding(Padding::from([18, 20]))
+        .padding(Padding::from([14, 8]))
         .style(move |_, st| button::Style {
-            background: Some(Background::Color(if on || matches!(st, button::Status::Hovered) {
+            background: Some(Background::Color(if matches!(st, button::Status::Hovered) {
                 p.raised
             } else {
-                p.panel
+                Color::TRANSPARENT
             })),
             text_color: p.text,
-            border: Border { color: if on { p.signal } else { p.line }, width: 1.0, radius: 0.0.into() },
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 7.0.into() },
             ..Default::default()
         })
         .on_press(msg)
@@ -1441,7 +1395,7 @@ fn disk_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
         let info = column![
             text(d.model.clone()).font(ui_bold()).size(20).color(p.text),
             kit::label(format!("/dev/{} · holds: {}", d.name, d.contents), p),
-            if on { kit::label_c("Everything on it is erased", p.signal) } else { kit::label("", p) },
+            if on { kit::label_c("Everything on it is erased", p.danger) } else { kit::label("", p) },
         ]
         .spacing(4)
         .width(Length::Fill);
@@ -1484,7 +1438,7 @@ fn field<'a>(
         });
     let boxed = container(input).height(44).align_y(Alignment::Center).style(move |_| container::Style {
         background: Some(Background::Color(p.inset)),
-        border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
+        border: Border { color: p.line_strong, width: 1.0, radius: 7.0.into() },
         ..Default::default()
     });
     let note = match note {
@@ -1498,10 +1452,10 @@ fn field<'a>(
 }
 
 fn you_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
-    let bad = |s: Option<&'static str>, show: bool| if show { s.map(|t| (t.to_string(), p.signal)) } else { None };
+    let bad = |s: Option<&'static str>, show: bool| if show { s.map(|t| (t.to_string(), p.danger)) } else { None };
     let (score, word) = install::password_strength(&w.pass);
     let strength = row![
-        container(kit::cells(4, score as usize, if score >= 3 { p.spark } else { p.signal }, p)).width(160),
+        container(kit::cells(4, score as usize, if score >= 3 { p.spark } else { p.warning }, p)).width(160),
         kit::label(word, p)
     ]
     .spacing(12)
@@ -1511,7 +1465,7 @@ fn you_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
     } else if w.pass == w.pass2 {
         Some(("matches".to_string(), p.spark))
     } else {
-        Some(("not the same yet".to_string(), p.signal))
+        Some(("not the same yet".to_string(), p.danger))
     };
     let col = column![
         row![
@@ -1551,7 +1505,7 @@ fn wifi_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
     let (status, c) = match &w.net {
         NetState::Connected(s) => (format!("Connected to {s}; the installed system will remember it"), p.spark),
         NetState::Connecting(s) => (format!("Connecting to {s}…"), p.signal),
-        NetState::Failed(e) => (e.clone(), p.signal),
+        NetState::Failed(e) => (e.clone(), p.danger),
         NetState::Idle => ("You can skip this: tripppin installs without internet".to_string(), p.muted),
     };
     let scan =
@@ -1636,7 +1590,7 @@ fn region_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
         container(scrollable(c).id(id))
             .height(Length::Fill)
             .style(move |_| container::Style {
-                border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
+                border: Border { color: p.line, width: 1.0, radius: 7.0.into() },
                 background: Some(Background::Color(p.panel)),
                 ..Default::default()
             })
@@ -1691,7 +1645,7 @@ fn confirm_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
                     text(format!("Everything on {} {} GB will be erased.", d.model, d.gb()))
                         .font(ui_bold())
                         .size(24)
-                        .color(p.signal),
+                        .color(p.danger),
                     kit::label(format!("It holds: {}", d.contents), p),
                 ]
                 .spacing(6),
@@ -1699,7 +1653,7 @@ fn confirm_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
             .padding(20)
             .width(Length::Fill)
             .style(move |_| container::Style {
-                border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
+                border: Border { color: p.danger, width: 1.0, radius: 7.0.into() },
                 background: Some(Background::Color(p.panel)),
                 ..Default::default()
             }),
@@ -1724,7 +1678,7 @@ fn install_page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     let Some(r) = &a.w.run else { return Space::new().into() };
     if let Some(e) = &r.error {
         let panel = column![
-            text(format!("Something went wrong: {e}")).font(ui_bold()).size(20).color(p.signal),
+            text(format!("Something went wrong: {e}")).font(ui_bold()).size(20).color(p.danger),
             kit::label("Your disk may be half written; nothing else was touched", p),
             kit::label(format!("Details: {LOG_PATH}"), p),
             row![big_key("Back and try again", Key::Signal, Some(Msg::Back), p)],
@@ -1790,7 +1744,7 @@ fn install_page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
         col = col.push(container(scrollable(lines.padding(12)).anchor_bottom().height(200).width(Length::Fill)).style(
             move |_| container::Style {
                 background: Some(Background::Color(p.inset)),
-                border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
+                border: Border { color: p.line, width: 1.0, radius: 7.0.into() },
                 ..Default::default()
             },
         ));
@@ -1800,7 +1754,7 @@ fn install_page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
 
 fn done<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
     let c = column![
-        svg(logo(p)).width(90).height(108),
+        svg(kit::logo(p)).width(90).height(108),
         kit::label_c("06 — Done", p.spark),
         text("Tripppin is installed").font(ui_bold()).size(44).color(p.text),
         text("Take out the USB stick, then restart.").size(20).color(p.text),

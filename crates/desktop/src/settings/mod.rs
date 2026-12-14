@@ -1,4 +1,4 @@
-//! Settings: numbered pages down the left, the chosen page on the right.
+//! Settings: icon navigation on the left, the chosen page on the right.
 
 mod about;
 mod ai;
@@ -47,7 +47,7 @@ const MOTION: [&str; 3] = ["Fluid", "Quick", "Off"];
 const WEIGHTS: [&str; 3] = ["Regular", "Medium", "Bold"];
 const FAMILIES: [&str; 3] = ["Mixed", "Sans", "Mono"];
 const CASES: [&str; 2] = ["UPPERCASE", "Normal"];
-const DESKS: [&str; 2] = ["Dots", "Topography"];
+const DESKS: [&str; 3] = ["Plain", "Dots", "Topography"];
 
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -92,7 +92,7 @@ struct Appearance {
     /// `None`: follow the time of day.
     #[serde(default)]
     auto: bool,
-    #[serde(default)]
+    #[serde(default = "default_signal")]
     signal: usize,
     #[serde(default)]
     motion: usize,
@@ -108,6 +108,10 @@ struct Appearance {
     desk: theme::Desk,
 }
 
+fn default_signal() -> usize {
+    theme::DEFAULT_SIGNAL
+}
+
 fn yes() -> bool {
     true
 }
@@ -120,7 +124,7 @@ impl Appearance {
         let mut a: Self = std::fs::read_to_string(Self::path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(Appearance { grid: true, ..Default::default() });
+            .unwrap_or(Appearance { grid: true, signal: theme::DEFAULT_SIGNAL, ..Default::default() });
         a.motion = a.motion.min(2);
         crate::spring::set_motion(a.motion);
         theme::set_type(a.weight, a.case, a.family);
@@ -396,7 +400,7 @@ fn update_page(s: &mut Settings, m: Msg) -> Task<Msg> {
             .map(|()| Msg::Tick);
         }
         Msg::Desk(i) => {
-            s.look.desk = if i == 0 { theme::Desk::Dots } else { theme::Desk::Topography };
+            s.look.desk = [theme::Desk::Plain, theme::Desk::Dots, theme::Desk::Topography][i.min(2)];
             s.look.save();
             crate::shell::signal_look();
         }
@@ -449,7 +453,7 @@ fn full_view(s: &Settings) -> El<'_, Msg> {
     container(body)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
+        .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })
         .into()
 }
 
@@ -475,8 +479,8 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
         return nav_rail(s, p);
     }
     let find = row![
-        kit::label_c("Find", p.spark),
-        text_input("or say what to change", &s.find)
+        kit::icon(kit::Icon::Search, 17.0, p.muted),
+        text_input("Find a setting or ask…", &s.find)
             .on_input(Msg::Find)
             .on_submit(Msg::FindGo)
             .font(theme::label_font())
@@ -503,12 +507,7 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
         let on = i == s.page;
         let item = button(
             row![
-                text(crate::theme::shown(format!("{:02}", i + 1)))
-                    .font(theme::label_font())
-                    .size(crate::theme::T_LABEL)
-                    .color(p.dim)
-                    .width(30),
-                container(kit::icon(PAGE_ICONS[i], 14.0, if on { p.text } else { p.muted }))
+                container(kit::icon(PAGE_ICONS[i], 17.0, if on { p.text } else { p.muted }))
                     .padding(Padding { right: 10.0, ..Padding::ZERO }),
                 text(name.caps()).font(theme::label_font()).size(crate::theme::T_LABEL).color(if on {
                     p.text
@@ -536,7 +535,7 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
                 background: Some(Background::Color(if on { p.signal } else { Color::TRANSPARENT })),
                 ..Default::default()
             });
-        list = list.push(column![row![marker, item].height(40), kit::rule(p.line)]);
+        list = list.push(row![marker, item].height(40));
     }
     container(crate::elastic::elastic(scrollable(list))).width(280).height(Length::Fill).into()
 }
@@ -570,13 +569,10 @@ fn nav_rail<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
 }
 
 fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
-    let head = row![
-        text(crate::theme::shown(format!("{:02}", s.page + 1))).font(theme::label_font()).size(12).color(p.dim),
-        text(PAGES[s.page]).font(ui_bold()).size(if narrow { 22 } else { 32 }).color(p.text),
-    ]
-    .spacing(16)
-    .align_y(Alignment::End)
-    .padding(if narrow { Padding::from([16, 16]) } else { Padding::from([24, 32]) });
+    let head = row![text(PAGES[s.page]).font(ui_bold()).size(if narrow { 22 } else { 32 }).color(p.text),]
+        .spacing(16)
+        .align_y(Alignment::End)
+        .padding(if narrow { Padding::from([16, 16]) } else { Padding::from([24, 32]) });
     if let Some(r) = &s.run {
         return column![head, kit::rule(p.line), find::view(r, p).map(Msg::Ask)].width(Length::Fill).into();
     }
@@ -610,61 +606,47 @@ fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
 
 fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
     let look = s.look;
-    let theme_card = |name: &'static str, mode: Option<Mode>| {
+    let theme_choice = |name: &'static str, mode: Option<Mode>| {
         let chosen = if look.auto { mode.is_none() } else { mode == Some(look.mode) };
-        let swatch: El<'a, Msg> = match mode {
-            Some(m) => container(Space::new().width(134).height(80))
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(m.palette().ground)),
-                    border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-                    ..Default::default()
-                })
-                .into(),
-            None => row![
-                container(Space::new().width(67).height(80)).style(|_| container::Style {
-                    background: Some(Background::Color(theme::LIGHT.ground)),
-                    ..Default::default()
-                }),
-                container(Space::new().width(67).height(80)).style(|_| container::Style {
-                    background: Some(Background::Color(theme::DARK.ground)),
-                    ..Default::default()
-                }),
-            ]
-            .into(),
-        };
-        let framed = container(swatch).padding(3).style(move |_| container::Style {
-            border: Border {
-                color: if chosen { p.signal } else { Color::TRANSPARENT },
-                width: 1.0,
-                radius: 0.0.into(),
-            },
-            ..Default::default()
-        });
-        button(column![framed, kit::label_c(name, p.text)].spacing(8))
-            .padding(0)
-            .style(|_, _| button::Style::default())
+        button(text(name).font(theme::ui()).size(crate::theme::T_BODY).color(if chosen { p.text } else { p.muted }))
+            .padding(Padding::from([9, 12]))
+            .style(move |_, st| button::Style {
+                background: Some(Background::Color(if chosen {
+                    p.line
+                } else if matches!(st, button::Status::Hovered) {
+                    p.raised
+                } else {
+                    Color::TRANSPARENT
+                })),
+                border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 0.0.into() },
+                ..Default::default()
+            })
             .on_press(Msg::Theme(mode))
     };
-    let themes =
-        row![theme_card("Graphite", Some(Mode::Dark)), theme_card("Bone", Some(Mode::Light)), theme_card("Auto", None)]
-            .spacing(16)
-            .wrap();
+    let themes = row![
+        theme_choice("Dark", Some(Mode::Dark)),
+        theme_choice("Light", Some(Mode::Light)),
+        theme_choice("Auto", None)
+    ]
+    .spacing(4)
+    .wrap();
 
     let mut swatches = row![].spacing(10).align_y(Alignment::Center);
-    for (i, (_, rgb)) in theme::SIGNALS.iter().enumerate() {
-        let c = Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, *rgb as u8);
+    for i in 0..theme::SIGNALS.len() {
+        let c = look.mode.palette_for(i).signal;
         let chosen = i == look.signal;
         swatches = swatches.push(
-            button(
-                container(Space::new().width(30).height(30))
-                    .style(move |_| container::Style { background: Some(Background::Color(c)), ..Default::default() }),
-            )
+            button(container(Space::new().width(24).height(24)).style(move |_| container::Style {
+                background: Some(Background::Color(c)),
+                border: iced::border::rounded(12),
+                ..Default::default()
+            }))
             .padding(3)
             .style(move |_, _| button::Style {
                 border: Border {
                     color: if chosen { p.text } else { Color::TRANSPARENT },
                     width: 1.0,
-                    radius: 0.0.into(),
+                    radius: 16.0.into(),
                 },
                 ..Default::default()
             })
@@ -672,7 +654,7 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
         );
     }
     let swatches =
-        column![swatches, kit::label(theme::SIGNALS[look.signal.min(theme::SIGNALS.len() - 1)].0, p)].spacing(8);
+        column![swatches.wrap(), kit::label(theme::SIGNALS[look.signal.min(theme::SIGNALS.len() - 1)].0, p)].spacing(8);
 
     let motion = row![
         kit::segmented(&MOTION, look.motion, Msg::Motion, p),
@@ -690,8 +672,9 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
         Space::new().width(16),
         kit::label(
             match look.desk {
-                theme::Desk::Dots => "dots on the 40 px grid · still",
-                theme::Desk::Topography => "moving contour lines · pauses when covered or locked",
+                theme::Desk::Plain => "Solid colour",
+                theme::Desk::Dots => "40 px grid",
+                theme::Desk::Topography => "Pauses when covered or locked",
             },
             p,
         ),
@@ -701,13 +684,10 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
 
     let grid = row![
         kit::toggle(look.grid, Msg::Grid, p),
-        kit::mono(if look.grid { "ON · 40 PX · WIDGETS SNAP TO IT" } else { "OFF" }, crate::theme::T_LABEL, p.text)
+        kit::mono(if look.grid { "Snap to 40 px grid" } else { "OFF" }, crate::theme::T_LABEL, p.text)
     ]
     .spacing(14)
     .align_y(Alignment::Center);
-    let corners = kit::mono("SHARP · 0 PX", crate::theme::T_LABEL, p.text);
-    let lock = kit::mono("THE MARK, LARGE · READOUT ON", crate::theme::T_LABEL, p.text);
-
     column![
         kit::spec_row("Theme", themes, p),
         kit::spec_row("Signal colour", swatches, p),
@@ -717,8 +697,6 @@ fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
         kit::spec_row("Letter case", case, p),
         kit::spec_row("Grid", grid, p),
         kit::spec_row("Desk background", desk, p),
-        kit::spec_row("Corners", corners, p),
-        kit::spec_row("Lock screen", lock, p),
         container(kit::key("Done", Key::Ghost, Some(Msg::Win(kit::Win::Close)), p)).padding(32),
     ]
     .into()

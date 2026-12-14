@@ -315,7 +315,7 @@ mod tests {
         d.on(Event::Pill(Pill::Listening(0.1)), now);
         assert_eq!(d.label(), "● REC");
         d.on(Event::Pill(Pill::Failed("no voice model yet".into())), now);
-        assert_eq!(d.label(), "NO VOICE MODEL YET");
+        assert_eq!(d.label(), "no voice model yet");
         assert!(clip(&"word ".repeat(40), 20).chars().count() <= 20);
     }
 

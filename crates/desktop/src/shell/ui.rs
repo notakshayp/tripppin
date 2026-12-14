@@ -29,11 +29,11 @@ use trip::diag;
 use trip::timex::{Clock, Local};
 
 const BAR_H: u32 = 40;
-const DOCK_W: u32 = 720;
-const DOCK_H: u32 = 92;
+const DOCK_W: u32 = 640;
+const DOCK_H: u32 = 72;
 /// The dock's surface: the keys, a 4 px frame, room below.
-const DOCK_SURFACE: (u32, u32) = (DOCK_W + 16, 104);
-const KEY_W: f32 = 78.0;
+const DOCK_SURFACE: (u32, u32) = (DOCK_W + 16, DOCK_H + 12);
+const KEY_W: f32 = 64.0;
 /// A desktop key in the bar: a square.
 const DESK_KEY: f32 = 27.0;
 
@@ -1891,8 +1891,7 @@ fn view(s: &Shell, id: Id) -> El<'_, Msg> {
         None => bar(s),
         Some(Kind::Dock) => dock_view(s),
         Some(Kind::Desk) => {
-            let topo = (s.desk_style == theme::Desk::Topography).then_some(s.desk_secs);
-            desk::view(s.p(), s.desk_scroll, s.desk_covered(), &s.desk_cache, topo).map(Msg::Desk)
+            desk::view(s.p(), s.desk_scroll, s.desk_covered(), &s.desk_cache, s.desk_style, s.desk_secs).map(Msg::Desk)
         }
         Some(Kind::Panel) => panel_view(s),
         Some(Kind::Dictate) => dictate::view(&s.dict, s.p()),
@@ -1939,26 +1938,9 @@ fn flat<'a>(content: impl Into<El<'a, Msg>>, p: &'static Palette, on: Option<Msg
         .on_press_maybe(on)
 }
 
-/// A bar cell: its content centred, a hairline on the left.
-fn cell<'a>(content: impl Into<El<'a, Msg>>, pad: f32, p: &'static Palette) -> El<'a, Msg> {
-    row![kit::vrule(p.line), container(content).padding(Padding::from([0.0, pad])).center_y(Length::Fill)]
-        .height(Length::Fill)
-        .into()
-}
-
-fn logo_svg(p: &Palette) -> svg::Handle {
-    let hex = |c: Color| {
-        let [r, g, b, _] = c.into_rgba8();
-        format!("#{r:02x}{g:02x}{b:02x}")
-    };
-    svg::Handle::from_memory(
-        format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="27 12 146 175"><path d="M58.32 70.84 A60 60 0 1 0 141.68 70.84" fill="none" stroke="{}" stroke-width="22"/><path d="M100 14 106.11 43.89 136 50 106.11 56.11 100 86 93.89 56.11 64 50 93.89 43.89Z" fill="{}"/></svg>"#,
-        hex(p.text),
-        hex(p.spark)
-        )
-        .into_bytes(),
-    )
+/// A compact bar cell with hover help supplied by callers where needed.
+fn cell<'a>(content: impl Into<El<'a, Msg>>, pad: f32, _p: &'static Palette) -> El<'a, Msg> {
+    container(content).padding(Padding::from([0.0, pad])).center_y(Length::Fill).into()
 }
 
 fn bar(s: &Shell) -> El<'_, Msg> {
@@ -1966,9 +1948,13 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     let t = |x: String| kit::mono(x, 11.5, p.text);
 
     // Just the mark, centred in a square cell.
-    let menu = flat(container(svg(logo_svg(p)).width(16).height(19)).center(Length::Fill), p, Some(Msg::OpenMenu))
-        .width(BAR_H as f32 - 1.0)
-        .height(Length::Fill);
+    let menu = kit::tip(
+        flat(container(svg(kit::logo(p)).width(16).height(19)).center(Length::Fill), p, Some(Msg::OpenMenu))
+            .width(BAR_H as f32 - 1.0)
+            .height(Length::Fill),
+        "System menu",
+        p,
+    );
 
     let mut ids = s.snap.workspaces.clone();
     for &w in &s.pinned_ws {
@@ -1982,23 +1968,36 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     ids.sort_unstable();
     ids.dedup();
     let key = |label: String, on: bool, bold: bool, msg: Msg, right: Option<Msg>| -> El<'_, Msg> {
-        let (fg, bg, bd) = if on { (p.inset, p.text, p.text) } else { (p.muted, Color::TRANSPARENT, p.line_strong) };
+        let (fg, bg) = if on { (p.text, p.raised) } else { (p.muted, Color::TRANSPARENT) };
         let sq = container(
-            text(crate::theme::shown(label)).font(if bold { label_bold() } else { label_font() }).size(12.5).color(fg),
+            text(crate::theme::shown(label.clone()))
+                .font(if bold { label_bold() } else { label_font() })
+                .size(12.5)
+                .color(fg),
         )
         .width(DESK_KEY)
         .height(DESK_KEY)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(bg)),
-            border: line(bd),
-            ..Default::default()
-        });
-        let b = button(sq).padding(0).style(|_, _| button::Style::default()).on_press(msg);
+        .style(move |_| container::Style { background: Some(Background::Color(bg)), ..Default::default() });
+        let b = button(sq)
+            .padding(0)
+            .style(move |_, st| button::Style {
+                background: if on || matches!(st, button::Status::Hovered | button::Status::Pressed) {
+                    Some(Background::Color(bg))
+                } else {
+                    None
+                },
+                text_color: fg,
+                ..Default::default()
+            })
+            .on_press(msg);
+        let b: El<'_, Msg> = b.into();
+        let title = if label == "+" { "Add desktop".to_string() } else { format!("Desktop {label}") };
+        let b = kit::tip(b, title, p);
         match right {
             Some(r) => mouse_area(b).on_right_press(r).into(),
-            None => b.into(),
+            None => b,
         }
     };
     let mut squares = row![].spacing(4).align_y(Alignment::Center);
@@ -2013,19 +2012,15 @@ fn bar(s: &Shell) -> El<'_, Msg> {
         squares = squares.push(kit::mono(n.caps(), 10.5, p.dim));
     }
 
-    let ask = button(
-        row![kit::icon(kit::Icon::Spark, 15., p.spark), text("Ask").font(label_font()).size(13.).color(p.text)]
-            .spacing(10)
-            .align_y(Alignment::Center),
-    )
-    .padding(Padding::from([0.0, 12.0]))
-    .style(move |_, st| button::Style {
-        background: Some(Background::Color(if matches!(st, button::Status::Hovered) { p.panel } else { p.raised })),
-        text_color: p.text,
-        border: line(p.line_strong),
-        ..Default::default()
-    })
-    .on_press(Msg::Run("tripppin-desktop ask --quick".into()));
+    let ask = kit::tip(
+        flat(
+            container(kit::icon(kit::Icon::Spark, 17., p.spark)).width(36).height(Length::Fill).center(Length::Fill),
+            p,
+            Some(Msg::Run("tripppin-desktop ask --quick".into())),
+        ),
+        "Ask  ·  Super+Space",
+        p,
+    );
 
     let mut status_row = row![].height(Length::Fill);
     if s.updates > 0 {
@@ -2037,31 +2032,44 @@ fn bar(s: &Shell) -> El<'_, Msg> {
             p,
         ));
     }
-    status_row =
-        status_row.push(cell(kit::icon(kit::Icon::Wifi, 16., if s.st.net.is_some() { p.text } else { p.dim }), 10., p));
+    status_row = status_row.push(cell(
+        kit::tip(
+            kit::icon(kit::Icon::Wifi, 16., if s.st.net.is_some() { p.text } else { p.dim }),
+            s.st.net.as_deref().map_or_else(|| "Wi-Fi disconnected".to_string(), |n| format!("Wi-Fi · {n}")),
+            p,
+        ),
+        5.,
+        p,
+    ));
     if let Some((v, muted)) = s.st.vol {
         status_row = status_row.push(cell(
-            row![kit::icon(kit::Icon::Sound, 16., p.text), t(if muted { "Mute".into() } else { format!("{v}%") })]
-                .align_y(Alignment::Center)
-                .spacing(6),
-            10.,
+            kit::tip(
+                kit::icon(kit::Icon::Sound, 16., p.text),
+                if muted { "Sound muted".into() } else { format!("Volume · {v}%") },
+                p,
+            ),
+            5.,
             p,
         ));
     }
     if let Some(b) = s.st.bat {
         status_row = status_row.push(cell(
-            row![kit::icon(kit::Icon::Battery, 16., p.text), t(format!("{b}%"))].align_y(Alignment::Center).spacing(6),
-            10.,
+            kit::tip(kit::icon(kit::Icon::Battery, 16., p.text), format!("Battery · {b}%"), p),
+            5.,
             p,
         ));
     }
     status_row = status_row.push(cell(
-        row![
-            text(crate::theme::shown(s.now.hhmm())).font(label_bold()).size(11.5).color(p.text),
-            kit::mono(short_date(&s.now), 11.5, p.muted)
-        ]
-        .spacing(8),
-        16.0,
+        kit::tip(
+            row![
+                text(crate::theme::shown(s.now.hhmm())).font(label_bold()).size(12.0).color(p.text),
+                kit::mono(short_date(&s.now), 10.0, p.muted)
+            ]
+            .spacing(6),
+            format!("{} · {}", s.now.hhmm(), short_date(&s.now)),
+            p,
+        ),
+        10.0,
         p,
     ));
     let status_btn = flat(status_row, p, Some(Msg::OpenQuick)).height(Length::Fill);
@@ -2310,7 +2318,7 @@ fn quick(s: &Shell) -> El<'_, Msg> {
     ];
     let mut grid = column![];
     for (r, chunk) in keys.chunks(4).enumerate() {
-        let mut line_row = row![].height(86);
+        let mut line_row = row![].height(52);
         for (i, (name, state, on, msg)) in chunk.iter().enumerate() {
             if i > 0 {
                 line_row = line_row.push(kit::vrule(p.line));
@@ -2419,10 +2427,10 @@ fn quick(s: &Shell) -> El<'_, Msg> {
 fn toggle_key<'a>(name: &str, state: &str, on: bool, msg: Option<Msg>, p: &'static Palette) -> El<'a, Msg> {
     let (bg, fg, led) = if on { (p.text, p.inset, p.signal) } else { (Color::TRANSPARENT, p.text, p.line_strong) };
     let inert = msg.is_none();
-    let body = column![
+    let body = row![
         kit::led(led, 6.0),
-        Space::new().height(Length::Fill),
         text(crate::theme::shown(name)).font(label_bold()).size(10.5).color(fg),
+        Space::new().width(Length::Fill),
         text(crate::theme::shown(state))
             .font(label_font())
             .size(10.5)
@@ -2430,11 +2438,13 @@ fn toggle_key<'a>(name: &str, state: &str, on: bool, msg: Option<Msg>, p: &'stat
             .wrapping(text::Wrapping::None),
     ]
     .width(Length::Fill)
-    .height(Length::Fill);
+    .height(Length::Fill)
+    .align_y(Alignment::Center)
+    .spacing(7);
     button(body)
         .width(Length::Fill)
         .height(Length::Fill)
-        .padding(10)
+        .padding(Padding::from([0.0, 12.0]))
         .style(move |_, st| button::Style {
             background: Some(Background::Color(if !on && !inert && matches!(st, button::Status::Hovered) {
                 p.raised

@@ -106,17 +106,14 @@ impl Kind {
             Kind::Other => "File",
         }
     }
-    /// The block drawn where a thumbnail would be.
-    fn glyph(self) -> &'static str {
+    /// A flat fallback when there is no thumbnail.
+    fn glyph(self) -> kit::Icon {
         match self {
-            Kind::Folder => "DIR",
-            Kind::Image => "IMG",
-            Kind::Document => "DOC",
-            Kind::Audio => "AUD",
-            Kind::Video => "VID",
-            Kind::Archive => "ZIP",
-            Kind::Code => "SRC",
-            Kind::Other => "FILE",
+            Kind::Folder => kit::Icon::Folder,
+            Kind::Image | Kind::Video => kit::Icon::Image,
+            Kind::Audio => kit::Icon::Music,
+            Kind::Code => kit::Icon::Terminal,
+            Kind::Archive | Kind::Document | Kind::Other => kit::Icon::File,
         }
     }
     /// Words a search can use for this kind ("photos", "music").
@@ -1691,10 +1688,7 @@ fn tabs<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
                 p
             ),
         ];
-        let cell = container(cell).style(move |_| container::Style {
-            background: on.then_some(Background::Color(p.panel)),
-            ..Default::default()
-        });
+        let cell = container(cell).style(move |_| container::Style { background: None, ..Default::default() });
         r = r.push(cell).push(kit::vrule(p.line));
     }
     let plus = flat(
@@ -1705,9 +1699,7 @@ fn tabs<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     );
     r = r.push(kit::tip(plus, "New tab", p));
     column![
-        container(r.height(38))
-            .width(Length::Fill)
-            .style(move |_| container::Style { background: Some(Background::Color(p.inset)), ..Default::default() }),
+        container(r.height(38)).width(Length::Fill).style(move |_| container::Style { ..Default::default() }),
         kit::rule(p.line)
     ]
     .into()
@@ -1985,24 +1977,12 @@ fn sidebar_rail<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
 }
 
 fn glyph_block(kind: Kind, ext: &str, size: f32, big: bool, p: &'static Palette) -> El<'static, Msg> {
-    let g = text(crate::theme::shown(kind.glyph()))
-        .font(theme::label_bold())
-        .size(if big { 40 } else { 22 })
-        .color(if kind == Kind::Folder { p.signal } else { p.muted });
+    let g = kit::icon(kind.glyph(), if big { 44.0 } else { 28.0 }, if kind == Kind::Folder { p.spark } else { p.text });
     let mut c = column![g].align_x(Alignment::Center).spacing(6);
     if !ext.is_empty() {
         c = c.push(kit::mono(ext.caps(), if big { 12.0 } else { 10.5 }, p.dim));
     }
-    container(c)
-        .center(Length::Fill)
-        .width(size)
-        .height(size * 0.75)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.inset)),
-            border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
-            ..Default::default()
-        })
-        .into()
+    container(c).center(Length::Fill).width(size).height(size * 0.75).into()
 }
 
 fn thumb_or_glyph<'a>(s: &Files, e: &Entry, w: f32, h: f32, big: bool, p: &'static Palette) -> El<'a, Msg> {
@@ -2409,7 +2389,7 @@ mod tests {
     fn crumbs() {
         let c = breadcrumb(Path::new("/home/ann/Photos"));
         let names: Vec<&str> = c.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["/HOME", "/ANN", "/PHOTOS"]);
+        assert_eq!(names, ["/home", "/ann", "/Photos"]);
         assert_eq!(c[1].1, PathBuf::from("/home/ann"));
         assert_eq!(breadcrumb(Path::new("/"))[0].0, "/");
     }

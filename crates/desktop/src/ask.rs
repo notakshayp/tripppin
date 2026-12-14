@@ -52,7 +52,7 @@ value, max), cells (value, max, count), spark (values), line_chart (values, heig
 $source or $source.field (inside a list: $item, $index; $state.key for state). Actions: {do: refresh|run|open|set_state, ...}. \
 Use kind script ONLY for custom logic or drawing: script is JavaScript defining render(state, data) that returns a ui tree or \
 {canvas: {w, h, cmds}} (rect, circle, line, path, text) and optionally update(state, event); no DOM, no network, 50 ms and 8 MB \
-limits. The Tripppin look (graphite or bone, hairlines, one signal colour, square corners) is applied for you and follows \
+limits. The Tripppin look (Inter, flat widgets, fine separators, one accent) is applied for you and follows \
 light and dark, so never set colours except by tone. If widget_create returns an error, it names what to fix: fix and call again. \
 Call widget_create once it works, then reply with one short line about what the widget shows. ";
 
@@ -1932,16 +1932,25 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
         };
         let show_side = a.show_side(narrow, t);
         let main_w = if show_side && !narrow { size.width - 300.0 } else { size.width };
-        let main = column![conversation(t, a.now, !show_side, p), notice_and_composer(a, main_w, p)]
-            .spacing(16)
-            .padding(pad)
-            .width(Length::Fill);
+        // Keep the first prompt within reach. Active conversations still scroll independently.
+        let main: El<'_, Msg> = if t.items.is_empty() && !t.running && !show_side {
+            container(container(notice_and_composer(a, main_w.min(FOCUS_W), p)).max_width(FOCUS_W))
+                .padding(pad)
+                .center(Length::Fill)
+                .into()
+        } else {
+            column![conversation(t, a.now, !show_side, p), notice_and_composer(a, main_w, p)]
+                .spacing(16)
+                .padding(pad)
+                .width(Length::Fill)
+                .into()
+        };
         let inner: El<'_, Msg> = if narrow {
-            if show_side { sidebar(t, Length::Fill, p) } else { main.into() }
+            if show_side { sidebar(t, Length::Fill, p) } else { main }
         } else if show_side {
             row![main, kit::vrule(p.line_strong), sidebar(t, Length::Fixed(300.0), p)].into()
         } else {
-            main.into()
+            main
         };
         let mut layout = column![];
         if size.width < 740.0 {
@@ -2212,12 +2221,7 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
             .on_press(Msg::Close(i));
         let close = kit::tip(close, "Close chat", p);
         let face: El<'a, Msg> = if t.title.is_empty() { face.into() } else { kit::tip(face, t.title.trim(), p) };
-        let cell = container(row![face, close].align_y(Alignment::Center)).height(Length::Fill).style(move |_| {
-            container::Style {
-                background: Some(Background::Color(if on { p.panel } else { Color::TRANSPARENT })),
-                ..Default::default()
-            }
-        });
+        let cell = container(row![face, close].align_y(Alignment::Center)).height(Length::Fill);
         r = r.push(cell).push(kit::vrule(p.line_strong));
     }
     let plus = button(container(kit::icon(kit::Icon::Plus, 14.0, p.text)).center(Length::Fill))
@@ -2541,9 +2545,6 @@ fn state_label(s: Status) -> &'static str {
 
 fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Palette) -> El<'a, Msg> {
     let mut col = column![].spacing(16).width(Length::Fill);
-    if t.items.is_empty() && !t.running {
-        col = col.push(text("What would you like to do?").font(ui()).size(crate::theme::T_H2).color(p.text));
-    }
     // "TRIP" labels the first thing after a request; later pieces line up under it.
     let mut after_you = false;
     let mut i = 0;
@@ -2949,17 +2950,21 @@ fn message<'a>(item: &'a Item, i: usize, p: &'static Palette) -> El<'a, Msg> {
 }
 
 fn who<'a>(name: &'static str, c: Color, body: El<'a, Msg>, shift: f32, v: f32) -> El<'a, Msg> {
-    if kit::compact() {
-        if name.is_empty() {
-            return body;
-        }
-        return column![kit::label_c(name, c), body].spacing(5).into();
+    if name.is_empty() {
+        return body;
     }
-    let tag =
-        container(text(crate::theme::shown(name)).font(label_font()).size(crate::theme::T_LABEL).color(fade(c, v)))
-            .width(if kit::compact() { 34 } else { 40 })
-            .padding(Padding { top: 3.0, ..Padding::ZERO });
-    row![tag, body].spacing(14).padding(Padding { left: shift, ..Padding::ZERO }).into()
+    if kit::compact() {
+        return column![kit::label_c(name, fade(c, v)), body].spacing(4).into();
+    }
+    let tag = container(
+        text(crate::theme::shown(if name == "YOU" { "You" } else { "Tripppin" }))
+            .font(label_font())
+            .size(crate::theme::T_LABEL)
+            .color(fade(c, v)),
+    )
+    .width(62)
+    .padding(Padding { top: 3.0, ..Padding::ZERO });
+    row![tag, body].spacing(12).padding(Padding { left: shift, ..Padding::ZERO }).into()
 }
 
 /// Which agent a step belongs to: `Some((n, true))` for agent n's own row ("agent 2"),
@@ -3200,10 +3205,8 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
     let cm = composer_metrics(main_w);
     let mut col = column![].spacing(12);
     if !a.has_model {
-        let words = text("Download one or connect a cloud to start asking.")
-            .font(ui())
-            .size(crate::theme::T_SMALL)
-            .color(p.muted);
+        let words =
+            text("Choose a local model or connect a provider.").font(ui()).size(crate::theme::T_SMALL).color(p.muted);
         col = col.push(
             container(
                 row![
@@ -3222,13 +3225,12 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
         );
     }
     let hover = move |s: button::Status| matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised));
-    let prompt = container(kit::mono(">", crate::theme::T_LABEL, p.spark))
+    let prompt = container(kit::icon(kit::Icon::Spark, 17.0, p.spark))
         .padding(Padding::from([0, cm.model_pad]))
         .center_y(Length::Fill);
     let hint = match (t.items.is_empty(), cm.short_hint) {
-        (true, true) => "Ask anything…",
+        (true, _) => "Ask anything…",
         (false, true) => "Reply…",
-        (true, false) => "Ask anything, or / for commands",
         (false, false) => "Reply, or / for commands",
     };
     let hint = if t.running { "Guide this task…" } else { hint };
@@ -3250,9 +3252,11 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
     let label = if a.has_model {
         format!("{} · {}", if a.model.1 { "Local" } else { "Cloud" }, a.model.0)
     } else {
-        "NO MODEL".into()
+        "No model".into()
     };
-    let model_face: El<'a, Msg> = if kit::compact() {
+    let model_face: El<'a, Msg> = if !a.has_model {
+        kit::icon(kit::Icon::Settings, 16.0, p.muted)
+    } else if kit::compact() {
         kit::mono(if a.model.1 { "Local" } else { "Cloud" }, crate::theme::T_LABEL, p.muted)
     } else {
         kit::mono(kit::ellipsize(&label, cm.model_chars), crate::theme::T_LABEL, p.muted)
@@ -3298,37 +3302,22 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
     }
     let (glyph, msg, word) =
         if t.running { (kit::Icon::Stop, Msg::Stop, "Stop") } else { (kit::Icon::Send, Msg::Send, "Send") };
-    let send = button(container(kit::icon(glyph, 18.0, p.on_signal)).center(Length::Fill))
-        .width(cm.btn_w)
-        .height(Length::Fill)
-        .padding(0)
-        .style(move |_, s| button::Style {
-            background: Some(Background::Color(if matches!(s, button::Status::Hovered) { p.text } else { p.signal })),
-            text_color: p.on_signal,
-            ..Default::default()
-        })
-        .on_press(msg);
+    let send =
+        button(container(kit::icon(glyph, 19.0, if t.running { p.danger } else { p.spark })).center(Length::Fill))
+            .width(cm.btn_w)
+            .height(Length::Fill)
+            .padding(0)
+            .style(move |_, s| button::Style {
+                background: hover(s),
+                border: iced::border::rounded(7),
+                ..Default::default()
+            })
+            .on_press(msg);
     let send = kit::tip(send, word, p);
-    let composer = container(
-        row![
-            prompt,
-            kit::vrule(p.line_strong),
-            input,
-            kit::vrule(p.line_strong),
-            model,
-            kit::vrule(p.line_strong),
-            mic,
-            talk,
-            send,
-        ]
-        .align_y(Alignment::Center),
-    )
-    .height(56)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(p.inset)),
-        border: Border { color: p.text, width: 1.0, radius: 0.0.into() },
-        ..Default::default()
-    });
+    let composer = column![
+        row![prompt, input, model, mic, talk, send].height(54).align_y(Alignment::Center),
+        kit::rule(p.line_strong)
+    ];
     if t.widget {
         col = col.push(
             text(crate::theme::shown("DESCRIBE A WIDGET · e.g. 'CPU graph with refresh', 'bitcoin price', 'pomodoro timer', 'battery and Wi-Fi'"))
@@ -3418,8 +3407,8 @@ mod tests {
     }
 
     #[test]
-    fn titles_are_short_and_upper() {
-        assert_eq!(short_title("fix  wi-fi"), "FIX WI-FI");
+    fn titles_are_short_and_keep_normal_case() {
+        assert_eq!(short_title("fix  wi-fi"), "fix wi-fi");
         assert!(short_title("install bitwarden and chrome please").ends_with('…'));
     }
 

@@ -1133,7 +1133,7 @@ fn full_view(s: &Apps) -> El<'_, Msg> {
                 if lay.cols == 2 && group.len() == 1 {
                     r = r.push(kit::vrule(p.line)).push(Space::new().width(Length::Fill));
                 }
-                col = col.push(r.height(96));
+                col = col.push(r.height(76));
                 col = col.push(kit::rule(p.line));
             }
             scrollable(col).width(Length::Fill).height(Length::Fill).into()
@@ -1173,12 +1173,13 @@ fn is_installed(s: &Apps, r: &Row) -> bool {
 fn tabs<'a>(s: &'a Apps, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
     let tab = |t: Tab, name: String, accent: bool| {
         let on = s.tab == t;
-        let (bg, fg) = if on {
-            (p.text, p.inset)
-        } else if accent {
-            (Color::TRANSPARENT, p.signal)
+        let bg = Color::TRANSPARENT;
+        let fg = if accent && !on {
+            p.signal
+        } else if on {
+            p.text
         } else {
-            (Color::TRANSPARENT, p.muted)
+            p.muted
         };
         row![
             button(
@@ -1285,8 +1286,8 @@ fn icon_tile<'a>(r: &Row, p: &'static Palette) -> El<'a, Msg> {
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(p.raised)),
-                    border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
+                    background: Some(Background::Color(Color::TRANSPARENT)),
+                    border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 0.0.into() },
                     ..Default::default()
                 })
                 .into()
@@ -1298,7 +1299,7 @@ fn icon_tile<'a>(r: &Row, p: &'static Palette) -> El<'a, Msg> {
             .height(Length::Fill)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
-            .style(move |_| container::Style { background: Some(Background::Color(p.inset)), ..Default::default() }),
+            .style(move |_| container::Style { ..Default::default() }),
         kit::vrule(p.line),
     ]
     .into()

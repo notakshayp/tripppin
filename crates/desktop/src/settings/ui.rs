@@ -152,7 +152,7 @@ pub fn page<'a, M: 'a>(msg: &str, rows: Vec<El<'a, M>>, p: &'static Palette) -> 
     c.into()
 }
 
-/// A text field in the Industrial style.
+/// A plain text field with a quiet underline.
 pub fn field<'a, M: Clone + 'a>(
     hint: &str,
     v: &str,
@@ -165,11 +165,11 @@ pub fn field<'a, M: Clone + 'a>(
         .on_input(on_input)
         .font(theme::label_font())
         .size(12)
-        .padding(Padding::from([11, 12]))
+        .padding(Padding::from([10, 2]))
         .secure(secure)
         .style(move |_, _| text_input::Style {
-            background: Background::Color(p.inset),
-            border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
+            background: Background::Color(Color::TRANSPARENT),
+            border: Border { color: p.line, width: 0.0, radius: 0.0.into() },
             icon: p.muted,
             placeholder: p.dim,
             value: p.text,

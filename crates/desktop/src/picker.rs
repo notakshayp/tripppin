@@ -232,7 +232,7 @@ fn search_field<'a, M: Clone + 'a>(query: &str, on_query: impl Fn(String) -> M +
         .padding(Padding::from([11, 12]))
         .style(move |_, _| text_input::Style {
             background: Background::Color(p.inset),
-            border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
+            border: Border { color: p.line_strong, width: 1.0, radius: 7.0.into() },
             icon: p.muted,
             placeholder: p.dim,
             value: p.text,
@@ -322,7 +322,7 @@ pub fn list<'a, M: Clone + 'a>(
         filter_bar(&prefs, &on_pref, p),
         container(scrollable(body)).height(height).width(Length::Fill).style(move |_| container::Style {
             background: Some(Background::Color(p.inset)),
-            border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
+            border: Border { color: p.line, width: 1.0, radius: 7.0.into() },
             ..Default::default()
         })
     ]

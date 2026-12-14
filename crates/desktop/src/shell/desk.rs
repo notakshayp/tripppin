@@ -4,11 +4,11 @@
 //! and Settings trigger); this shell only needs to open Ask in widget mode.
 
 use crate::kit::{self, El};
-use crate::theme::Palette;
+use crate::theme::{Desk, Palette};
 use iced::mouse;
 use iced::widget::canvas::{self, Path, Stroke};
 use iced::widget::container;
-use iced::{Alignment, Background, Border, Color, Length, Padding, Point, Rectangle, Size};
+use iced::{Alignment, Background, Color, Length, Padding, Point, Rectangle, Size};
 
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -19,7 +19,7 @@ pub enum Msg {
     Scroll(i32),
 }
 
-/// The widget screen: the chosen ground (a still dot grid, or the topography at `topo` seconds)
+/// The widget screen: the chosen ground (plain, dots, or topography)
 /// that scrolls with the widgets, and the + key. Empty while windows cover the desktop, so the
 /// wallpaper shows around them.
 pub fn view<'a>(
@@ -27,14 +27,24 @@ pub fn view<'a>(
     scroll: i32,
     covered: bool,
     cache: &'a canvas::Cache,
-    topo: Option<f32>,
+    style: Desk,
+    secs: f32,
 ) -> El<'a, Msg> {
     if covered {
         return iced::widget::Space::new().into();
     }
-    let ground: El<'a, Msg> = match topo {
-        Some(secs) => iced::widget::canvas(Topo { p, scroll, secs }).width(Length::Fill).height(Length::Fill).into(),
-        None => iced::widget::canvas(Blueprint { p, scroll, cache }).width(Length::Fill).height(Length::Fill).into(),
+    let ground: El<'a, Msg> = match style {
+        Desk::Plain => container(iced::widget::Space::new())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })
+            .into(),
+        Desk::Dots => {
+            iced::widget::canvas(Blueprint { p, scroll, cache }).width(Length::Fill).height(Length::Fill).into()
+        }
+        Desk::Topography => {
+            iced::widget::canvas(Topo { p, scroll, secs }).width(Length::Fill).height(Length::Fill).into()
+        }
     };
     let top = iced::widget::stack![ground, add_key(p)];
     iced::widget::mouse_area(top)
@@ -242,26 +252,8 @@ impl canvas::Program<Msg> for Topo {
 
 /// The + key at the top right of the widget area: asks for a new widget.
 fn add_key<'a>(p: &'static Palette) -> El<'a, Msg> {
-    let key = iced::widget::button(
-        container(kit::mono("+", 18.0, p.text))
-            .width(30)
-            .height(30)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
-    )
-    .padding(0)
-    .style(move |_, st| iced::widget::button::Style {
-        background: Some(Background::Color(if matches!(st, iced::widget::button::Status::Hovered) {
-            p.raised
-        } else {
-            p.panel
-        })),
-        text_color: p.text,
-        border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-        ..Default::default()
-    })
-    .on_press(Msg::Add);
-    let edit = kit::key("Edit widgets", kit::Key::Ghost, Some(Msg::Edit), p);
+    let key = kit::icon_button(kit::Icon::Plus, "Add a widget", Some(Msg::Add), p);
+    let edit = kit::icon_button(kit::Icon::Widgets, "Edit widgets · Super+W", Some(Msg::Edit), p);
     container(iced::widget::row![edit, key].spacing(6).align_y(Alignment::Center))
         .width(Length::Fill)
         .height(Length::Fill)

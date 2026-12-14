@@ -204,14 +204,10 @@ impl canvas::Program<Ar> for Program<'_> {
 
 /// The note at the top, with a way out for the mouse.
 pub fn banner<'a>(p: &'static Palette) -> El<'a, Ar> {
-    let note = kit::mono(
-        "ARRANGING WIDGETS  \u{b7}  DRAG TO MOVE  \u{b7}  CORNER TO RESIZE  \u{b7}  ESC TO FINISH",
-        11.0,
-        p.text,
-    );
+    let note = kit::mono("Drag to move · Resize from a corner · Esc to finish", 12.0, p.muted);
     let bar = row![
         note,
-        kit::key("+ ADD WIDGET", Key::Ghost, Some(Ar::OpenPanel), p),
+        kit::key("Add widget", Key::Ghost, Some(Ar::OpenPanel), p),
         kit::key("DONE", Key::Signal, Some(Ar::Done), p),
     ]
     .spacing(14)
@@ -233,7 +229,7 @@ fn thumb<'a>(e: &Entry, p: &'static Palette) -> El<'a, Ar> {
         .center_y(h)
         .style(move |_| container::Style {
             background: Some(Background::Color(p.inset)),
-            border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
+            border: Border { color: p.line_strong, width: 1.0, radius: 4.0.into() },
             ..Default::default()
         })
         .into()
@@ -252,7 +248,7 @@ pub fn panel<'a>(entries: &[Entry], confirm: Option<&str>, p: &'static Palette) 
             thumb(e, p),
             column![
                 text(crate::theme::shown(e.title.clone())).font(label_bold()).size(13.0).color(p.text),
-                kit::mono(what.caps(), 10.0, p.muted)
+                kit::mono(what, 12.0, p.muted)
             ]
             .spacing(4)
             .width(Length::Fill),
@@ -281,7 +277,7 @@ pub fn panel<'a>(entries: &[Entry], confirm: Option<&str>, p: &'static Palette) 
     ]
     .align_y(Alignment::Center);
     let body = column![head, kit::rule(p.line), scrollable(list).height(Length::Fill)].spacing(12);
-    let card = kit::panel(container(body).padding(16).width(380).height(Length::Fill), p.inset, p.text);
+    let card = kit::panel(container(body).padding(16).width(380).height(Length::Fill), p.panel, p.line);
     // Swallows clicks so they do not start a drag on a frame underneath.
     container(mouse_area(card).on_press(Ar::Noop))
         .width(Length::Fill)

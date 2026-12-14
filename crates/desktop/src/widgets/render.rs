@@ -1,4 +1,4 @@
-//! Draws a widget's ui tree with the desktop's kit in the Industrial look. Pure view code: the
+//! Draws a widget's ui tree with the desktop's kit in the current theme. Pure view code: the
 //! tree and its data go in, elements that send `W` come out.
 
 use super::chart;
@@ -41,9 +41,10 @@ fn tone_color(t: Tone, p: &Palette) -> Color {
         Tone::Text => p.text,
         Tone::Muted => p.muted,
         Tone::Dim => p.dim,
-        Tone::Signal | Tone::Warn => p.signal,
+        Tone::Signal => p.signal,
+        Tone::Warn => p.warning,
         Tone::Ok => p.spark,
-        Tone::Bad => chart::BAD,
+        Tone::Bad => p.danger,
     }
 }
 
@@ -93,7 +94,7 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
         }
         Body::Label { text: t, size, tone, mono } => {
             let c = tone_color(tone_of(tone, sc), p);
-            let face = if *mono { label_font() } else { ui() };
+            let face = if *mono { crate::theme::code_font() } else { ui() };
             let big = matches!(size, Size::Big | Size::Huge);
             text(if *mono { t.text(sc).caps() } else { t.text(sc) })
                 .font(if big && !*mono { ui_bold() } else { face })
@@ -115,7 +116,7 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
             container(text(t.text(sc).caps()).font(label_bold()).size(11.0).color(c))
                 .padding([2, 8])
                 .style(move |_| container::Style {
-                    border: iced::Border { color: c, width: 1.0, radius: 0.0.into() },
+                    border: iced::Border { color: c, width: 1.0, radius: 6.0.into() },
                     ..Default::default()
                 })
                 .into()
@@ -124,9 +125,9 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
             let v = num(&value.eval(sc)).unwrap_or(0.0);
             let frac = (v / max).clamp(0.0, 1.0);
             let c = if frac >= *bad {
-                chart::BAD
+                p.danger
             } else if frac >= *warn {
-                p.signal
+                p.warning
             } else {
                 p.spark
             };
@@ -186,12 +187,12 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
                     border: iced::Border {
                         color: if matches!(st, text_input::Status::Focused { .. }) { p.signal } else { p.line_strong },
                         width: 1.0,
-                        radius: 0.0.into(),
+                        radius: 6.0.into(),
                     },
                     icon: p.muted,
                     placeholder: p.dim,
                     value: p.text,
-                    selection: p.signal,
+                    selection: Color { a: 0.24, ..p.signal },
                 });
             if let Some(a) = on_submit {
                 i = i.on_submit(W::Do(resolve(a, sc)));
@@ -234,7 +235,7 @@ fn spark<'a>(vals: &[f64], height: f32, p: &'static Palette) -> El<'a, W> {
                 container(Space::new())
                     .height(Length::FillPortion(h))
                     .width(Length::Fill)
-                    .style(move |_| fill(p.signal))
+                    .style(move |_| container::Style { border: iced::border::rounded(2), ..fill(p.spark) })
             ]
             .width(Length::Fill)
             .height(Length::Fill),

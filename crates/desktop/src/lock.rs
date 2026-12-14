@@ -3,22 +3,16 @@
 //! password is checked with PAM. Elsewhere it is an ordinary window, so it can be previewed
 //! (`--shot`); there the password is `tripppin`.
 //!
-//! The picture is the Lock mock: the mark drawn huge on a construction grid, the clock, a
-//! readout, and the sign-in field. It is laid out on the mock's 1440x900 sheet and scaled to
-//! whatever the screen is.
+//! A centered clock and a compact sign-in area on a solid background.
 
 use crate::kit::{self, El, Key};
 use crate::spring::Spring;
-use crate::theme::{self, Caps, Mode, Palette, label_bold, label_font, ui};
-use iced::widget::{Space, button, canvas, container, responsive, stack, svg, text, text_input};
-use iced::{Alignment, Background, Border, Color, Length, Padding, Point, Rectangle, Size, Subscription, Task};
+use crate::theme::{self, Caps, Mode, Palette, label_bold, label_font, ui_bold};
+use iced::widget::{Space, button, container, responsive, text, text_input};
+use iced::{Alignment, Background, Border, Color, Length, Padding, Size, Subscription, Task};
 use iced::{event, keyboard, mouse};
 use std::time::{Duration, Instant};
 use trip::timex::{Clock, Local, MONTHS, WEEKDAYS};
-
-/// The mock's sheet.
-const W: f32 = 1440.0;
-const H: f32 = 900.0;
 
 const FIELD: &str = "lock-password";
 
@@ -309,72 +303,6 @@ fn subscription(s: &Lock) -> Subscription<Msg> {
     Subscription::batch(subs)
 }
 
-// ---- drawing ----------------------------------------------------------------------------
-
-fn hex(c: Color) -> String {
-    let [r, g, b, _] = c.into_rgba8();
-    format!("#{r:02x}{g:02x}{b:02x}")
-}
-
-/// The mark: the ring in the text colour and the spark in green. (The mock's dotted line on the
-/// ring is left out; it is a construction detail too fine to read.)
-fn mark(p: &Palette) -> svg::Handle {
-    svg::Handle::from_memory(
-        format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="27 12 146 175"><path d="M58.32 70.84 A60 60 0 1 0 141.68 70.84" fill="none" stroke="{}" stroke-width="22"/><path d="M100 14 106.11 43.89 136 50 106.11 56.11 100 86 93.89 56.11 64 50 93.89 43.89Z" fill="{}"/></svg>"#,
-            hex(p.text),
-            hex(p.spark)
-        )
-        .into_bytes(),
-    )
-}
-
-/// The grid and the dashed construction frame.
-struct Backdrop {
-    p: &'static Palette,
-    k: f32,
-    ox: f32,
-    oy: f32,
-}
-
-impl<M> canvas::Program<M> for Backdrop {
-    type State = ();
-
-    fn draw(
-        &self,
-        _: &(),
-        renderer: &iced::Renderer,
-        _: &iced::Theme,
-        bounds: Rectangle,
-        _: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut f = canvas::Frame::new(renderer, bounds.size());
-        let step = 40.0 * self.k;
-        let grid = canvas::Stroke::default().with_color(self.p.grid).with_width(1.0);
-        let mut x = self.ox.rem_euclid(step);
-        while x < bounds.width {
-            f.stroke(&canvas::Path::line(Point::new(x, 0.0), Point::new(x, bounds.height)), grid);
-            x += step;
-        }
-        let mut y = self.oy.rem_euclid(step);
-        while y < bounds.height {
-            f.stroke(&canvas::Path::line(Point::new(0.0, y), Point::new(bounds.width, y)), grid);
-            y += step;
-        }
-        let k = self.k;
-        let frame = canvas::Path::rectangle(
-            Point::new(self.ox + 60.0 * k, self.oy + 50.0 * k),
-            Size::new(660.0 * k, 784.0 * k),
-        );
-        let dashed = canvas::Stroke {
-            line_dash: canvas::LineDash { segments: &[4.0, 3.0], offset: 0 },
-            ..canvas::Stroke::default().with_color(self.p.line_strong).with_width(1.0)
-        };
-        f.stroke(&frame, dashed);
-        vec![f.into_geometry()]
-    }
-}
-
 /// The session lock asks for a view per screen; they all show the same.
 #[cfg(target_os = "linux")]
 fn view_on(s: &Lock, _screen: iced::window::Id) -> El<'_, Msg> {
@@ -387,18 +315,6 @@ fn view(s: &Lock) -> El<'_, Msg> {
 }
 
 fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
-    let k = (size.width / W).min(size.height / H);
-    let (ox, oy) = ((size.width - W * k) / 2.0, (size.height - H * k) / 2.0);
-    let at = |x: f32, y: f32, e: El<'a, Msg>| -> El<'a, Msg> {
-        container(e).padding(Padding { left: ox + x * k, top: oy + y * k, right: 0.0, bottom: 0.0 }).into()
-    };
-    let small = |t: &str, size: f32, c: Color| -> El<'a, Msg> {
-        text(crate::theme::shown(t)).font(label_font()).size(size * k).color(c).into()
-    };
-
-    let backdrop = canvas(Backdrop { p, k, ox, oy }).width(Length::Fill).height(Length::Fill);
-    let logo = svg(mark(p)).width(620.0 * k).height(744.0 * k);
-
     let date = format!(
         "{} {:02} {} {}",
         WEEKDAYS[s.now.weekday as usize % 7],
@@ -407,48 +323,20 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
         s.now.year
     )
     .caps();
+    let scale = size.width.min(size.height);
     let clock = text(format!("{:02}:{:02}", s.now.hour, s.now.min))
-        .font(iced::Font { weight: iced::font::Weight::Light, ..ui() })
-        .size(176.0 * k)
+        .font(ui_bold())
+        .size((scale * 0.19).clamp(72.0, 176.0))
         .color(p.text);
 
-    let row_of = |label: &str, value: El<'a, Msg>, first: bool| -> El<'a, Msg> {
-        let line = |c| container(Space::new().width(Length::Fill).height(1)).style(move |_| kit_fill(c));
-        let r = iced::widget::row![
-            container(small(label, 12.0, p.dim)).width(140.0 * k),
-            container(value).width(Length::Fill)
-        ]
-        .align_y(Alignment::Center)
-        .padding(Padding::from([10.0 * k, 0.0]));
-        let mut col = iced::widget::column![];
-        if first {
-            col = col.push(line(p.line));
-        }
-        col.push(r).push(line(p.line)).into()
-    };
-    let system = iced::widget::row![
-        kit::led(p.spark, 7.0 * k),
-        Space::new().width(8.0 * k),
-        small(&s.readout.system, 12.0, p.text)
-    ]
-    .align_y(Alignment::Center);
-    let readout = container(iced::widget::column![
-        row_of("SYSTEM", system.into(), true),
-        row_of("MODEL", small(&s.readout.model, 12.0, p.text), false),
-        row_of("NEXT", small(&s.readout.next, 12.0, p.text), false),
-        row_of("POWER", small(&s.readout.power, 12.0, p.text), false),
-    ])
-    .width(520.0 * k);
-
-    // The password field: dots, and the orange arrow key.
-    let input = text_input("PASSWORD", &s.password)
+    let input = text_input("Password", &s.password)
         .id(field_id())
         .secure(true)
         .on_input(Msg::Pw)
         .on_submit(Msg::Submit)
         .font(label_font())
-        .size(15.0 * k)
-        .padding(0)
+        .size(16.0)
+        .padding(Padding::from([12, 0]))
         .style(move |_, _| text_input::Style {
             background: Background::Color(Color::TRANSPARENT),
             border: Border::default(),
@@ -457,79 +345,78 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
             value: p.text,
             selection: Color { a: 0.35, ..p.signal },
         });
-    let shown: El<'a, Msg> = input.into();
-    let arrow = button(container(kit::icon(kit::Icon::Forward, 22.0 * k, p.on_signal)).center(Length::Fill))
-        .width(52.0 * k)
-        .height(Length::Fill)
-        .padding(0)
-        .style(move |_, _| button::Style {
-            background: Some(Background::Color(p.signal)),
-            text_color: p.on_signal,
-            border: Border { color: p.text, width: 0.0, radius: 0.0.into() },
-            ..Default::default()
-        })
-        .on_press(Msg::Submit);
-    let field = container(
-        iced::widget::row![
-            container(shown).padding(Padding::from([0.0, 16.0 * k])).center_y(Length::Fill).width(Length::Fill),
-            container(Space::new().width(1).height(Length::Fill)).style(move |_| kit_fill(p.text)),
-            arrow,
-        ]
-        .height(Length::Fill),
-    )
-    .width(520.0 * k)
-    .height(52.0 * k)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(p.inset)),
-        border: Border { color: p.text, width: 1.0, radius: 0.0.into() },
+    let field = container(input).width(Length::Fill).style(move |_| container::Style {
+        border: Border { color: p.line_strong, width: 0.0, radius: 0.0.into() },
         ..Default::default()
     });
     let hint = match s.phase {
-        Phase::Wrong => text(crate::theme::shown("WRONG PASSWORD")).font(label_bold()).size(12.0 * k).color(p.signal),
-        Phase::Checking => text(crate::theme::shown("CHECKING…")).font(label_font()).size(12.0 * k).color(p.muted),
+        Phase::Wrong => text(crate::theme::shown("Wrong password")).font(label_bold()).size(13).color(p.danger),
+        Phase::Checking => text(crate::theme::shown("Checking…")).font(label_font()).size(13).color(p.muted),
         Phase::Typing => {
             if s.caps {
-                text(crate::theme::shown("CAPS LOCK IS ON")).font(label_bold()).size(12.0 * k).color(p.signal)
+                text(crate::theme::shown("Caps Lock is on")).font(label_bold()).size(13).color(p.signal)
             } else {
-                text(crate::theme::shown("OR FINGERPRINT · OR SAY \"UNLOCK\" (VOICE MATCH OFF)"))
-                    .font(label_font())
-                    .size(12.0 * k)
-                    .color(p.dim)
+                text(crate::theme::shown("Enter your password to unlock")).font(label_font()).size(13).color(p.dim)
             }
         }
     };
-    // The field shakes; the label and hint stay put.
-    let shake = s.shake.value;
-
+    let shake = s.shake.value.clamp(-24.0, 24.0);
     let keys = iced::widget::row![
-        kit::key("SLEEP", Key::Ghost, Some(Msg::Run("loginctl suspend || doas -n /usr/bin/trip-root suspend")), p),
-        kit::key("RESTART", Key::Ghost, Some(Msg::Run("doas -n /usr/bin/trip-root reboot")), p),
-        kit::key("OFF", Key::Ghost, Some(Msg::Run("doas -n /usr/bin/trip-root poweroff")), p),
-    ];
-
-    stack![
-        backdrop,
-        at(80.0, 70.0, logo.into()),
-        at(60.0, 28.0, small("FIG. 01 — POWER, WITH INTELLIGENCE INSIDE", 11.5, p.muted)),
-        at(60.0, 842.0, small("R60 · STROKE 22 · GAP 44° · SPARK 4PT", 11.5, p.muted)),
-        at(800.0, 120.0, small(&date, 12.0, p.muted)),
-        at(800.0, 142.0, clock.into()),
-        at(800.0, 380.0, readout.into()),
-        at(800.0, 610.0, small(&format!("USER 01 / {}", s.user.caps()), 12.0, p.dim)),
-        at(800.0 + shake, 634.0, field.into()),
-        at(800.0, 696.0, hint.into()),
-        at(
-            800.0 + 520.0 - 70.0,
-            610.0,
-            container(small(&format!("KB {}", s.layout), 12.0, p.muted)).width(70.0 * k).align_x(Alignment::End).into()
-        ),
-        at(800.0, 826.0, keys.into()),
+        kit::key("Sleep", Key::Ghost, Some(Msg::Run("loginctl suspend || doas -n /usr/bin/trip-root suspend")), p),
+        kit::key("Restart", Key::Ghost, Some(Msg::Run("doas -n /usr/bin/trip-root reboot")), p),
+        kit::key("Power off", Key::Ghost, Some(Msg::Run("doas -n /usr/bin/trip-root poweroff")), p),
     ]
-    .into()
-}
+    .spacing(8)
+    .wrap();
 
-fn kit_fill(c: Color) -> container::Style {
-    container::Style { background: Some(Background::Color(c)), ..Default::default() }
+    container(
+        iced::widget::column![
+            text(date).font(label_font()).size(14).color(p.muted),
+            clock,
+            text(format!("{} · {}", s.readout.system, s.readout.power)).size(14).color(p.muted),
+            Space::new().height(24),
+            container(
+                iced::widget::column![
+                    iced::widget::row![
+                        iced::widget::svg(kit::logo(p)).width(24).height(29),
+                        text(&s.user).font(ui_bold()).size(20).color(p.text)
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    text(format!("{} · {} · {}", s.readout.model, s.readout.next, s.layout)).size(13).color(p.muted),
+                    container(field).padding(Padding {
+                        left: shake.max(0.0),
+                        right: (-shake).max(0.0),
+                        ..Padding::ZERO
+                    }),
+                    kit::rule(p.line_strong),
+                    container(hint).padding(Padding { top: 8.0, ..Padding::ZERO }),
+                    button(text("Unlock").font(ui_bold()).size(15).color(p.on_signal))
+                        .padding(Padding::from([11, 18]))
+                        .style(move |_, _| button::Style {
+                            background: Some(Background::Color(p.signal)),
+                            ..Default::default()
+                        })
+                        .on_press(Msg::Submit),
+                ]
+                .spacing(8)
+                .width(Length::Fill),
+            )
+            .width(Length::Fill)
+            .max_width(520)
+            .padding(24),
+            Space::new().height(24),
+            keys,
+        ]
+        .align_x(Alignment::Center)
+        .spacing(8)
+        .width(Length::Fill)
+        .max_width(720),
+    )
+    .center(Length::Fill)
+    .padding(24)
+    .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })
+    .into()
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 //! The app launcher (Super+D): a full-screen overlay with a FIND field and every installed app
-//! in a grid, our own first, the rest alphabetical under letter labels.
+//! in a list, our own first, the rest alphabetical under letter labels.
 //!
 //! Like the overview it is drawn by the running shell as one more layer surface;
 //! `tripppin-desktop shell --apps` tells the shell to toggle it through the shell socket, and
@@ -17,11 +17,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const COLS: usize = 7;
-const TILE_W: f32 = 130.0;
-const TILE_H: f32 = 104.0;
-const GAP: f32 = 8.0;
-const LABEL_H: f32 = 30.0;
+const COLS: usize = 1;
+const TILE_W: f32 = 560.0;
+const TILE_H: f32 = 48.0;
+const GAP: f32 = 0.0;
+const LABEL_H: f32 = 26.0;
 const GRID_W: f32 = COLS as f32 * TILE_W + (COLS as f32 - 1.0) * GAP;
 const OURS_LABEL: &str = "TRIPPPIN";
 
@@ -632,10 +632,10 @@ fn outline(c: Color) -> Border {
 }
 
 fn art<'a>(a: &App, p: &'static Palette, t: f32) -> El<'a, Ev> {
-    let size = 44.0;
+    let size = 28.0;
     if let Some(g) = &a.glyph {
         let c = fade(p.text, t);
-        return container(text(crate::theme::shown(g.clone())).font(label_bold()).size(26).color(c))
+        return container(text(crate::theme::shown(g.clone())).font(label_bold()).size(18).color(c))
             .width(size)
             .height(size)
             .center(Length::Shrink)
@@ -663,40 +663,42 @@ fn tile<'a>(l: &'a Launcher, p: &'static Palette, i: usize, selected: bool, t: f
     let a = &l.apps[i];
     let body: El<'a, Ev> = if l.menu == Some(i) {
         let pin = if l.is_pinned(a) { "UNPIN" } else { "PIN TO DOCK" };
-        let mut col = column![action(pin, p, Ev::Pin(i), p.text), kit::rule(p.line)];
+        let mut col = row![action(pin, p, Ev::Pin(i), p.text), kit::vrule(p.line)];
         if !a.ours {
             col = col
                 .push(action(if a.hidden { "UNHIDE" } else { "HIDE FROM APPS" }, p, Ev::Hide(i), p.muted))
-                .push(kit::rule(p.line));
+                .push(kit::vrule(p.line));
         }
         col.push(action("OPEN", p, Ev::Launch(i), p.muted)).into()
     } else {
-        let name: String = a.name.caps().chars().take(15).collect();
         let pinned = l.is_pinned(a);
         button(
             container(
-                column![art(a, p, t), kit::mono(name, 10.0, fade(if selected { p.signal } else { p.muted }, t))]
-                    .spacing(10)
-                    .align_x(Alignment::Center),
+                row![
+                    art(a, p, t),
+                    text(crate::theme::shown(a.name.clone()))
+                        .font(label_font())
+                        .size(14.0)
+                        .color(fade(if selected { p.text } else { p.muted }, t)),
+                    Space::new().width(Length::Fill),
+                    kit::mono(if pinned { "PINNED" } else { "" }, 9.0, fade(p.dim, t))
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center),
             )
-            .center(Length::Fill),
+            .padding(Padding::from([0.0, 10.0]))
+            .center_y(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(0)
         .style(move |_, st| button::Style {
-            background: (selected || matches!(st, button::Status::Hovered | button::Status::Pressed))
-                .then_some(Background::Color(p.raised)),
+            background: matches!(st, button::Status::Hovered | button::Status::Pressed)
+                .then_some(Background::Color(fade(p.raised, t))),
             text_color: p.text,
             border: Border {
-                color: if selected {
-                    p.signal
-                } else if pinned {
-                    p.line_strong
-                } else {
-                    Color::TRANSPARENT
-                },
-                width: 1.0,
+                color: if selected { fade(p.signal, t) } else { Color::TRANSPARENT },
+                width: if selected { 2.0 } else { 0.0 },
                 radius: 0.0.into(),
             },
             ..Default::default()
@@ -704,14 +706,7 @@ fn tile<'a>(l: &'a Launcher, p: &'static Palette, i: usize, selected: bool, t: f
         .on_press(Ev::Launch(i))
         .into()
     };
-    mouse_area(
-        container(body)
-            .width(TILE_W)
-            .height(TILE_H)
-            .style(move |_| container::Style { border: outline(fade(p.line, t)), ..Default::default() }),
-    )
-    .on_right_press(Ev::Menu(i))
-    .into()
+    mouse_area(container(body).width(Length::Fill).height(TILE_H)).on_right_press(Ev::Menu(i)).into()
 }
 
 fn action<'a>(label: &str, p: &'static Palette, on: Ev, c: Color) -> El<'a, Ev> {
@@ -757,7 +752,7 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
                 grid = grid.push(hdrs);
             }
             Item::Row(r) => {
-                let mut tiles = row![].spacing(GAP);
+                let mut tiles = row![].spacing(GAP).width(Length::Fill);
                 for pos in r {
                     tiles = tiles.push(tile(l, p, shown[pos], pos == l.sel, t));
                 }
@@ -773,9 +768,9 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
     };
 
     let head = row![
-        text("Apps").font(ui_bold()).size(34).color(fade(p.text, t)),
+        text("Apps").font(ui_bold()).size(30).color(fade(p.text, t)),
         Space::new().width(Length::Fill),
-        text(crate::theme::shown("TYPE TO FIND · ENTER OPENS · RIGHT-CLICK FOR MORE · ESC TO CLOSE"))
+        text(crate::theme::shown("TYPE TO SEARCH · ENTER TO OPEN · ESC TO CLOSE"))
             .font(label_font())
             .size(11)
             .color(fade(p.dim, t)),
@@ -785,21 +780,25 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
     let caret = if t > 0.9 { "_" } else { "" };
     let find = container(
         row![
-            kit::mono("FIND", 11.0, fade(p.signal, t)),
-            kit::mono(format!("{}{caret}", l.query), 14.0, fade(p.text, t)),
+            kit::icon(crate::kit::Icon::Search, 17.0, fade(p.muted, t)),
+            kit::mono(
+                if l.query.is_empty() { "Find an app".to_string() } else { format!("{}{caret}", l.query) },
+                14.0,
+                fade(p.text, t)
+            ),
             Space::new().width(Length::Fill),
-            kit::mono(format!("{} APPS", shown.len()), 11.0, fade(p.dim, t)),
+            kit::mono(shown.len().to_string(), 11.0, fade(p.dim, t)),
         ]
         .spacing(16)
         .align_y(Alignment::Center),
     )
     .padding(Padding::from([0.0, 14.0]))
-    .height(44)
+    .height(42)
     .align_y(Alignment::Center)
     .width(Length::Fill)
     .style(move |_| container::Style {
         background: Some(Background::Color(fade(p.panel, t))),
-        border: outline(fade(p.line_strong, t)),
+        border: Border { color: fade(p.line, t), width: 0.0, radius: 0.0.into() },
         ..Default::default()
     });
 
@@ -851,7 +850,7 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
 
     // It settles in: the content rises a little as it fades up.
     let rise = (1.0 - l.enter.value).clamp(0.0, 1.0) * 28.0;
-    let content = column![head, kit::rule(fade(p.line, t)), find, body, bottom].spacing(14).width(GRID_W + 16.0);
+    let content = column![head, find, body, bottom].spacing(10).width(GRID_W + 16.0);
     mouse_area(
         container(container(content).padding(Padding {
             top: 36.0 + rise,

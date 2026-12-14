@@ -1,5 +1,4 @@
-//! The building blocks every screen is made of, drawn the Industrial way: square corners,
-//! hairline borders, small monospace labels, square status lights, keys instead of pills.
+//! Shared type, flat actions, separators and overlays for the desktop.
 
 use crate::theme::Caps;
 use crate::theme::{self, Palette, label_bold, label_font, ui, ui_bold};
@@ -18,10 +17,10 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
 }
 
 fn border(color: Color) -> Border {
-    Border { color, width: 1.0, radius: 0.0.into() }
+    Border { color, width: 1.0, radius: 7.0.into() }
 }
 
-/// A small uppercase monospace label: "W.01 — CHROME", "SIGNAL COLOUR".
+/// A compact label following the saved case and family.
 pub fn label<'a, M: 'a>(s: impl ToString, p: &'static Palette) -> El<'a, M> {
     text(s.to_string().caps()).font(label_font()).size(crate::theme::T_LABEL).color(p.muted).into()
 }
@@ -59,12 +58,12 @@ pub fn panel<'a, M: 'a>(content: impl Into<El<'a, M>>, bg: Color, line: Color) -
     })
 }
 
-/// A floating panel: hairline in the text colour and a hard offset shadow, like the mock.
+/// Only transient overlays cast a shadow.
 pub fn floating<'a, M: 'a>(content: impl Into<El<'a, M>>, p: &'static Palette) -> container::Container<'a, M> {
     container(content).style(move |_| container::Style {
         background: Some(Background::Color(p.inset)),
-        border: border(p.text),
-        shadow: Shadow { color: p.shadow, offset: Vector::new(10.0, 10.0), blur_radius: 0.0 },
+        border: border(p.line),
+        shadow: Shadow { color: p.shadow, offset: Vector::new(0.0, 4.0), blur_radius: 16.0 },
         ..Default::default()
     })
 }
@@ -108,7 +107,7 @@ fn key_with_icon<'a, M: Clone + 'a>(
     let (bg, fg, line) = match kind {
         Key::Solid => (p.text, p.inset, p.text),
         Key::Signal => (p.signal, p.on_signal, p.signal),
-        Key::Ghost => (Color::TRANSPARENT, p.text, p.line_strong),
+        Key::Ghost => (Color::TRANSPARENT, p.text, Color::TRANSPARENT),
     };
     let fg = if on.is_none() { p.dim } else { fg };
     let font = if kind == Key::Ghost { label_font() } else { label_bold() };
@@ -120,7 +119,7 @@ fn key_with_icon<'a, M: Clone + 'a>(
         face = face.push(text(s.caps()).font(font).size(crate::theme::T_LABEL).color(fg));
     }
     button(face)
-        .padding(Padding::from(if s.is_empty() { [10, 12] } else { [10, 16] }))
+        .padding(Padding::from(if s.is_empty() { [10, 12] } else { [9, 12] }))
         .style(move |_, status| {
             let (bg, fg, line) = match status {
                 button::Status::Disabled => {
@@ -131,7 +130,7 @@ fn key_with_icon<'a, M: Clone + 'a>(
                     match kind {
                         Key::Solid => (mix(bg, p.inset, t), fg, p.text),
                         Key::Signal => (mix(bg, p.text, t), fg, mix(line, p.text, t)),
-                        Key::Ghost => (if t > 0.2 { p.line } else { p.raised }, fg, p.text),
+                        Key::Ghost => (if t > 0.2 { p.line } else { p.raised }, fg, p.line),
                     }
                 }
                 _ => (bg, fg, line),
@@ -154,24 +153,28 @@ pub fn segmented<'a, M: Clone + 'a>(
     on: impl Fn(usize) -> M,
     p: &'static Palette,
 ) -> El<'a, M> {
-    let mut r = row![].spacing(-1.0);
+    let mut r = row![].spacing(4);
     for (i, o) in options.iter().enumerate() {
         r = r.push(key(o, if i == chosen { Key::Solid } else { Key::Ghost }, Some(on(i)), p));
     }
     r.into()
 }
 
-/// A square toggle: a block that slides.
+/// A switch with an inset circular thumb.
 pub fn toggle<'a, M: Clone + 'a>(on: bool, msg: M, p: &'static Palette) -> El<'a, M> {
-    let knob = container(Space::new().width(18).height(18))
-        .style(move |_| container::Style { background: Some(Background::Color(p.inset)), ..Default::default() });
+    let knob = container(Space::new().width(18).height(18)).style(move |_| container::Style {
+        background: Some(Background::Color(if on { p.on_signal } else { p.raised })),
+        border: iced::border::rounded(9),
+        ..Default::default()
+    });
     let track = container(knob)
         .width(48)
         .height(26)
-        .padding(3)
+        .padding(4)
         .align_x(if on { Alignment::End } else { Alignment::Start })
         .style(move |_| container::Style {
             background: Some(Background::Color(if on { p.signal } else { p.line_strong })),
+            border: iced::border::rounded(13),
             ..Default::default()
         });
     button(track)
@@ -399,14 +402,14 @@ pub fn icon<'a, M: 'a>(i: Icon, size: f32, c: Color) -> El<'a, M> {
     svg(i.handle()).width(size).height(size).style(move |_, _| svg::Style { color: Some(c) }).into()
 }
 
-/// A tooltip in the Industrial style: inset ground, hairline, 12 px mono.
+/// A quiet tooltip for compact controls.
 pub fn tip<'a, M: 'a>(content: impl Into<El<'a, M>>, label: impl ToString, p: &'static Palette) -> El<'a, M> {
     let words =
         container(text(crate::theme::shown(label.to_string())).font(label_font()).size(theme::T_LABEL).color(p.text))
             .padding(Padding::from([6, 10]))
             .style(move |_| container::Style {
                 background: Some(Background::Color(p.inset)),
-                border: border(p.line_strong),
+                border: border(p.line),
                 ..Default::default()
             });
     tooltip(content, words, tooltip::Position::Bottom).gap(6).into()
@@ -421,7 +424,7 @@ pub fn ikey<'a, M: Clone + 'a>(i: Icon, s: impl ToString, kind: Key, on: Option<
     tip(key_with_icon(Some(i), "", kind, on, p), s, p)
 }
 
-/// A square icon-only button with a tooltip.
+/// Icon-only action with a tooltip.
 pub fn icon_button<'a, M: Clone + 'a>(i: Icon, label: impl ToString, on: Option<M>, p: &'static Palette) -> El<'a, M> {
     let b = button(container(icon(i, 16.0, if on.is_none() { p.dim } else { p.text })).center(Length::Fill))
         .width(theme::HIT)
@@ -433,6 +436,7 @@ pub fn icon_button<'a, M: Clone + 'a>(i: Icon, label: impl ToString, on: Option<
                 button::Status::Pressed => Some(Background::Color(p.line)),
                 _ => None,
             },
+            border: iced::border::rounded(7),
             text_color: if status == button::Status::Disabled { p.dim } else { p.text },
             ..Default::default()
         })
@@ -524,7 +528,7 @@ pub fn is_tiny(size: iced::Size) -> bool {
 pub fn tiny<'a, M: Clone + 'a>(i: Icon, name: &str, on: fn(Win) -> M, p: &'static Palette) -> El<'a, M> {
     let face = column![
         container(icon(i, 40.0, p.signal)).padding(14).style(move |_| container::Style {
-            border: border(p.line_strong),
+            border: border(p.line),
             background: Some(Background::Color(p.raised)),
             ..Default::default()
         }),
@@ -564,6 +568,22 @@ pub fn spec_row<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette
         rule(p.line),
     ]
     .into()
+}
+
+fn hex(c: Color) -> String {
+    let [r, g, b, _] = c.into_rgba8();
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+pub fn logo(p: &Palette) -> svg::Handle {
+    svg::Handle::from_memory(
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="27 12 146 175"><path d="M58.32 70.84 A60 60 0 1 0 141.68 70.84" fill="none" stroke="{}" stroke-width="22" stroke-linecap="round"/><path d="M100 14 106.11 43.89 136 50 106.11 56.11 100 86 93.89 56.11 64 50 93.89 43.89Z" fill="{}"/></svg>"##,
+            hex(p.text),
+            hex(p.spark)
+        )
+        .into_bytes(),
+    )
 }
 
 #[cfg(test)]

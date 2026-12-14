@@ -14,9 +14,10 @@ pub fn color(name: &str, p: &Palette) -> Color {
         "text" => p.text,
         "muted" => p.muted,
         "dim" => p.dim,
-        "signal" | "warn" => p.signal,
+        "signal" => p.signal,
+        "warn" => p.warning,
         "ok" | "spark" => p.spark,
-        "bad" => BAD,
+        "bad" => p.danger,
         "line" => p.line,
         "panel" => p.panel,
         "raised" => p.raised,
@@ -28,9 +29,6 @@ pub fn color(name: &str, p: &Palette) -> Color {
         }
     }
 }
-
-/// Red for "bad": the palette has only signal and spark.
-pub const BAD: Color = Color { r: 0.898, g: 0.282, b: 0.302, a: 1.0 };
 
 // ---- line chart -------------------------------------------------------------------------------
 

@@ -1,6 +1,5 @@
-//! Trippers: the person's own agents, shown as printed ID badges. The grid has one card per
-//! Tripper (its generated icon, name, purpose, schedule, last run and a RUN key); a card opens
-//! its page, with the run history and each run's full trace (drawn by Ask's own rows), and a
+//! Trippers: the person's own agents, shown as a plain list. Each row shows purpose, schedule,
+//! last run and actions; a row opens its page, with run history and each run's full trace, and a
 //! form to make or change one. Runs happen in tripd (`trip::daemon::run_tripper`), so they
 //! carry on when this window closes; this app only reads their files.
 
@@ -13,9 +12,6 @@ use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, 
 use std::time::Duration;
 use trip::trippers::{self, Glyph, RunInfo, Tripper};
 
-const CARD_W: f32 = 300.0;
-const CARD_H: f32 = 390.0;
-const GAP: f32 = 20.0;
 const SIDE_W: f32 = 380.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,7 +47,7 @@ enum Msg {
     Shot(window::Screenshot),
 }
 
-/// One card: the Tripper and its newest run.
+/// One row: the Tripper and its newest run.
 struct Card {
     t: Tripper,
     last: Option<RunInfo>,
@@ -469,75 +465,57 @@ fn spec<'a>(k: &str, v: El<'a, Msg>, p: &'static Palette) -> El<'a, Msg> {
         .into()
 }
 
-/// One ID card.
-fn card<'a>(a: &'a App, c: &'a Card, p: &'static Palette) -> El<'a, Msg> {
+/// A schedule and its actions move below the name in split views.
+fn card<'a>(a: &'a App, c: &'a Card, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
     let t = &c.t;
+    let busy = c.last.as_ref().is_some_and(|r| a.running(r));
     let face = column![
-        container(badge(&t.id, 128.0, p)).center_x(Length::Fill).padding(Padding::from([10, 0])),
-        text(&t.name).font(theme::ui_bold()).size(theme::T_H1).color(p.text).wrapping(text::Wrapping::WordOrGlyph),
-        text(kit::ellipsize(if t.description.is_empty() { &t.prompt } else { &t.description }, 90))
+        text(&t.name).font(theme::ui_bold()).size(theme::T_H3).color(p.text),
+        text(kit::ellipsize(if t.description.is_empty() { &t.prompt } else { &t.description }, 100))
             .font(theme::ui())
             .size(theme::T_SMALL)
             .color(p.muted)
-            .height(40),
+            .wrapping(text::Wrapping::WordOrGlyph),
     ]
-    .spacing(6)
-    .padding(Padding::from([0, 16]));
-    let open = button(face).padding(0).style(move |_, s| button::Style {
-        background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
-        ..Default::default()
-    });
-    let specs = column![
-        kit::rule(p.line),
-        spec("SCHEDULE", kit::mono(trippers::describe_schedule(&t.schedule), theme::T_LABEL, p.text), p),
-        kit::rule(p.line),
-        spec("LAST RUN", last_line(a, c.last.as_ref(), p), p),
-        kit::rule(p.line),
-    ];
-    let busy = c.last.as_ref().is_some_and(|r| a.running(r));
-    let foot = row![
-        kit::key(if busy { "Running" } else { "Run" }, Key::Signal, (!busy).then(|| Msg::Run(t.id.clone())), p),
-        Space::new().width(Length::Fill),
+    .spacing(4)
+    .width(Length::Fill);
+    let open = button(face)
+        .padding(0)
+        .width(Length::Fill)
+        .style(|_, _| button::Style::default())
+        .on_press(Msg::Open(t.id.clone()));
+    let meta = column![
+        text(trippers::describe_schedule(&t.schedule)).font(theme::ui()).size(theme::T_SMALL).color(p.muted),
+        last_line(a, c.last.as_ref(), p),
     ]
-    .align_y(Alignment::Center)
-    .padding(Padding::from([12, 16]));
-    let body = column![open.on_press(Msg::Open(t.id.clone())), Space::new().height(Length::Fill), specs, foot];
-    container(body)
-        .width(CARD_W)
-        .height(CARD_H)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.raised)),
-            border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-            ..Default::default()
-        })
+    .spacing(3)
+    .width(Length::Fixed(220.0));
+    let run = kit::key(if busy { "Running" } else { "Run" }, Key::Ghost, (!busy).then(|| Msg::Run(t.id.clone())), p);
+    let edit = kit::key("Edit", Key::Ghost, Some(Msg::Edit(t.id.clone())), p);
+    if narrow {
+        return column![open, meta, row![edit, run].spacing(8)].spacing(6).padding([12, 0]).into();
+    }
+    row![open, meta, edit, run]
+        .spacing(16)
+        .align_y(Alignment::Center)
+        .padding(Padding::from([12, 4]))
+        .width(Length::Fill)
         .into()
 }
 
-/// The empty card that makes a new one.
+/// The plain list row that makes a new Tripper.
 fn new_card<'a>(p: &'static Palette) -> El<'a, Msg> {
-    let face = column![
-        kit::icon(kit::Icon::Plus, 28.0, p.muted),
-        kit::label("Create agent", p),
-        text("An agent of your own: give it a name, instructions and a schedule.")
-            .font(theme::ui())
-            .size(theme::T_SMALL)
-            .color(p.dim)
-            .align_x(Alignment::Center),
-    ]
-    .spacing(12)
-    .align_x(Alignment::Center)
-    .padding(32);
-    button(container(face).center(Length::Fill))
-        .width(CARD_W)
-        .height(CARD_H)
-        .padding(0)
-        .style(move |_, s| button::Style {
-            background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
-            border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
-            ..Default::default()
-        })
-        .on_press(Msg::New)
-        .into()
+    button(
+        row![kit::icon(kit::Icon::Plus, 15.0, p.signal), kit::label("Create agent", p)]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .padding(Padding::from([12, 4])),
+    )
+    .width(Length::Fill)
+    .padding(0)
+    .style(|_, _| button::Style::default())
+    .on_press(Msg::New)
+    .into()
 }
 
 fn header<'a>(title: &str, count: String, back: bool, a: &App, p: &'static Palette) -> El<'a, Msg> {
@@ -569,20 +547,11 @@ fn grid<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     let scheduled = a.cards.iter().filter(|c| !matches!(c.t.schedule(), trippers::Schedule::Manual)).count();
     let head = header("Trippers", format!("{n} AGENTS · {scheduled} SCHEDULED"), false, a, p);
     let body = iced::widget::responsive(move |size| {
-        let cols = (((size.width - GAP) / (CARD_W + GAP)).floor() as usize).max(1);
-        let mut cards: Vec<El<'a, Msg>> = a.cards.iter().map(|c| card(a, c, p)).collect();
-        cards.push(new_card(p));
-        let mut col = column![].spacing(GAP).padding(GAP);
-        let mut it = cards.into_iter().peekable();
-        while it.peek().is_some() {
-            let mut r = row![].spacing(GAP);
-            for _ in 0..cols {
-                if let Some(c) = it.next() {
-                    r = r.push(c);
-                }
-            }
-            col = col.push(r);
+        let mut col = column![].spacing(0).padding(Padding::from([8, 24]));
+        for c in &a.cards {
+            col = col.push(card(a, c, size.width < 720.0, p)).push(kit::rule(p.line));
         }
+        col = col.push(new_card(p));
         scrollable(col).width(Length::Fill).height(Length::Fill).into()
     });
     column![head, body].into()

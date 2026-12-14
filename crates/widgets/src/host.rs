@@ -62,24 +62,24 @@ pub struct Host {
 fn theme_css(theme: &str, signal: usize) -> String {
     let (sig, on_sig) = policy::signal_colors(theme, signal);
     let light = theme == "light";
-    let stage = if light { "rgba(230, 227, 220, 0.92)" } else { "rgba(16, 16, 16, 0.92)" };
-    let banner_bg = if light { "#f4f2ed" } else { "#151515" };
+    let stage = if light { "rgba(238, 237, 231, 0.92)" } else { "rgba(19, 21, 20, 0.92)" };
+    let banner_bg = if light { "#f7f6f1" } else { "#1c1f1d" };
     let banner_bd = if light { "#b3aea4" } else { "#3a3a3a" };
-    let banner_fg = if light { "#121212" } else { "#e8e4dc" };
+    let banner_fg = if light { "#212523" } else { "#f4f4ef" };
     format!(
         "window.tw {{ background: transparent; }}\n\
          window.tw-stage {{ background: {stage}; }}\n\
          window.tw-canvas {{ background: transparent; }}\n\
          .tw-strip {{ background: {sig}; }}\n\
-         .tw-striptext {{ color: {on_sig}; font: 700 10px monospace; padding: 0 8px; }}\n\
-         .tw-strip .tw-x {{ color: {on_sig}; font: 700 14px monospace; }}\n\
+         .tw-striptext {{ color: {on_sig}; font: 700 10px Inter, sans-serif; padding: 0 8px; }}\n\
+         .tw-strip .tw-x {{ color: {on_sig}; font: 700 14px Inter, sans-serif; }}\n\
          .tw-handle {{ background: {sig}; border: 1px solid {on_sig}; }}\n\
          .tw-frame {{ border: 2px solid {sig}; background: alpha({sig}, 0.08); }}\n\
-         .tw-tag {{ background: {sig}; color: {on_sig}; font: 600 10px monospace; padding: 2px 6px; }}\n\
-         .tw-x {{ background: {sig}; color: {on_sig}; font: 700 16px monospace; padding: 0 8px; margin: 2px; }}\n\
+         .tw-tag {{ background: {sig}; color: {on_sig}; font: 600 10px Inter, sans-serif; padding: 2px 6px; }}\n\
+         .tw-x {{ background: {sig}; color: {on_sig}; font: 700 16px Inter, sans-serif; padding: 0 8px; margin: 2px; }}\n\
          .tw-grip {{ background: {sig}; min-width: 16px; min-height: 16px; margin: 2px; }}\n\
-         .tw-banner {{ background: {banner_bg}; border: 1px solid {banner_bd}; padding: 8px 14px; color: {banner_fg}; font: 600 11px monospace; }}\n\
-         .tw-banner button {{ background: {sig}; color: {on_sig}; border: 0; border-radius: 0; padding: 4px 12px; font: 700 11px monospace; }}\n"
+         .tw-banner {{ background: {banner_bg}; border: 1px solid {banner_bd}; padding: 8px 14px; color: {banner_fg}; font: 600 11px Inter, sans-serif; }}\n\
+         .tw-banner button {{ background: {sig}; color: {on_sig}; border: 0; border-radius: 7px; padding: 4px 12px; font: 700 11px Inter, sans-serif; }}\n"
     )
 }
 

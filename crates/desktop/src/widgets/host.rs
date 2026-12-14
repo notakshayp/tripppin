@@ -1,5 +1,5 @@
 //! The native widget host (`tripppin-desktop widgets`): one process, one bottom-layer surface per
-//! widget, drawn with iced in the Industrial look. Declarative widgets are drawn from their spec;
+//! widget, drawn with iced using the desktop palette. Declarative widgets are drawn from their spec;
 //! script widgets from what their sandboxed `render` returns. Data comes from `sched`; nothing
 //! here waits on a command, a fetch or a script.
 //!
@@ -827,11 +827,11 @@ fn overlay_view<'a>(h: &'a Host, p: &'static Palette) -> El<'a, Msg> {
     El::from(stack(layers)).map(Msg::Ar)
 }
 
-/// The widget's card: title, content and the last source errors, in a hairline panel.
+/// The widget's card: title, content and the last source errors, directly on the desktop.
 fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Container<'a, Msg> {
     let wid = l.meta.id.clone();
     let content: El<'a, Msg> = match &l.body {
-        Body::Bad(e) => text(format!("This widget cannot run: {e}")).font(ui()).size(12.0).color(chart::BAD).into(),
+        Body::Bad(e) => text(format!("This widget cannot run: {e}")).font(ui()).size(12.0).color(p.danger).into(),
         Body::Tree(d) => {
             let sc = Scope { data: &l.data, state: &l.state, item: None };
             let w2 = wid.clone();
@@ -839,7 +839,7 @@ fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Contain
         }
         Body::Script { out: None } => kit::mono("...", 12.0, p.dim),
         Body::Script { out: Some(Err(e)) } => {
-            text(format!("Script error: {e}")).font(ui()).size(12.0).color(chart::BAD).into()
+            text(format!("Script error: {e}")).font(ui()).size(12.0).color(p.danger).into()
         }
         Body::Script { out: Some(Ok(Out::Tree(n))) } => {
             let sc = Scope { data: &l.data, state: &l.state, item: None };
@@ -858,13 +858,9 @@ fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Contain
     }
     body = body.push(content);
     if let Some((name, e)) = l.errors.iter().next() {
-        body = body.push(text(format!("{name}: {}", widgetspec::show(e))).font(ui()).size(11.0).color(chart::BAD));
+        body = body.push(text(format!("{name}: {}", widgetspec::show(e))).font(ui()).size(11.0).color(p.danger));
     }
-    container(body).padding(16).width(Length::Fill).height(Length::Fill).style(move |_| container::Style {
-        background: Some(Background::Color(p.panel)),
-        border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-        ..Default::default()
-    })
+    container(body).padding([12, 16]).width(Length::Fill).height(Length::Fill)
 }
 
 fn widget_view<'a>(l: &'a Live, p: &'static Palette) -> El<'a, Msg> {

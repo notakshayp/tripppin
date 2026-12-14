@@ -1,4 +1,4 @@
-//! `tripppin-desktop widget-preview`: draws one widget card with the data `trip check` read, the
+//! `tripppin-desktop widget-preview`: draws one widget with the data `trip check` read, the
 //! same way the host draws it, and saves it as a PNG (`--shot`). No widget host needs to run.
 
 use super::chart;
@@ -7,7 +7,7 @@ use crate::kit::{self, El};
 use crate::shot;
 use crate::theme::{self, Palette, ui};
 use iced::widget::{canvas, column, container, text};
-use iced::{Background, Border, Length, Task};
+use iced::{Background, Length, Task};
 use serde_json::{Map, Value};
 use trip::webwidget::{Kind, WebWidget};
 use trip::widgetspec::{self, Canvas, Node, Scope};
@@ -93,20 +93,16 @@ fn view(v: &Preview) -> El<'_, Msg> {
     let p = v.p;
     let sc = Scope { data: &v.data, state: &v.state, item: None };
     let content: El<'_, Msg> = match &v.content {
-        Content::Bad(e) => text(format!("This widget cannot run: {e}")).font(ui()).size(12.0).color(chart::BAD).into(),
+        Content::Bad(e) => text(format!("This widget cannot run: {e}")).font(ui()).size(12.0).color(p.danger).into(),
         Content::Tree(n) => render::node(n, &sc, p).map(|_| Msg::Nothing),
         Content::Canvas(c) => El::from(canvas(chart::Script { canvas: c, p }).width(Length::Fill).height(Length::Fill))
             .map(|_| Msg::Nothing),
     };
     let body = column![kit::label(&v.title, p), content].spacing(12);
     container(body)
-        .padding(16)
+        .padding([12, 16])
         .width(v.card.0)
         .height(v.card.1)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.panel)),
-            border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-            ..Default::default()
-        })
+        .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })
         .into()
 }

@@ -34,6 +34,12 @@ Reordered on 2026-11-20: the AI comes before the desktop. The AI shell runs in a
 | M8 | Installer | Five-minute install, our own UI | |
 | M9 | Public beta | Download from trippp.in | |
 
+## Desktop design refresh (2026-12-14)
+
+- The shell, launcher, Ask, Trippers, Files, Apps, Settings, lock screen, setup and installer share quieter controls and a flat visual style. Widget previews and the widget hosts follow the same palette.
+- New profiles use a plain background, sans type and mint accents. Saved appearance choices keep their existing meanings. Destructive installer actions use a separate danger colour.
+- Tested the release build in an isolated Alpine session with demo disks. Check physical window dragging and the full login and install flow before release.
+
 ## Desktop and voice preview (2026-12-14)
 
 - Ask routes deep links separately from dictation. Super+Space starts a question. The desktop adds edge drop targets, a configurable shortcut guide and quieter widget controls.

@@ -177,32 +177,15 @@ fn update(a: &mut App, m: Msg) -> Task<Msg> {
 
 fn view(a: &App) -> El<'_, Msg> {
     let p = a.mode.palette_for(a.signal);
-    let mut nav = column![].width(240);
+    let mut nav = column![].width(190).spacing(4);
     for (i, name) in STEPS.iter().enumerate() {
         let on = i == a.step;
-        nav = nav.push(
-            container(
-                row![
-                    text(crate::theme::shown(format!("{:02}", i + 1)))
-                        .font(theme::label_font())
-                        .size(theme::T_LABEL)
-                        .color(p.dim)
-                        .width(30),
-                    text(name.caps()).font(theme::label_font()).size(theme::T_LABEL).color(if on {
-                        p.text
-                    } else {
-                        p.muted
-                    }),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .padding(Padding::from([14, 18]))
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(if on { p.raised } else { iced::Color::TRANSPARENT })),
-                ..Default::default()
-            }),
-        );
+        let face = text(name.caps()).font(if on { ui_bold() } else { theme::ui() }).size(14).color(if on {
+            p.signal
+        } else {
+            p.muted
+        });
+        nav = nav.push(container(face).padding([12, 20]).width(Length::Fill));
     }
     let last = a.step == STEPS.len() - 1;
     let foot = row![
@@ -227,7 +210,7 @@ fn view(a: &App) -> El<'_, Msg> {
     container(all)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
+        .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })
         .into()
 }
 

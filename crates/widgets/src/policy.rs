@@ -69,23 +69,25 @@ pub fn theme_of(json: &str) -> &'static str {
     }
 }
 
-/// The saved signal colour index (0..5) in `appearance.json`.
+/// The saved signal colour index (0..6) in `appearance.json`.
 pub fn signal_index_of(json: &str) -> usize {
     serde_json::from_str::<serde_json::Value>(json)
         .ok()
         .and_then(|v| v["signal"].as_u64())
-        .map(|i| (i as usize).min(4))
-        .unwrap_or(0)
+        .map(|i| (i as usize).min(trip::idle::SIGNALS.len() - 1))
+        .unwrap_or(trip::idle::DEFAULT_SIGNAL)
 }
 
 /// (`--signal`, `--on-signal`) CSS hex pair for `(theme, signal_index)`.
 pub fn signal_colors(theme: &str, index: usize) -> (&'static str, &'static str) {
     match index {
         1 => ("#3ddc84", "#0c0c0c"),
-        2 => ("#3b5bdb", "#e8e4dc"),
+        2 => ("#3b5bdb", "#ffffff"),
         3 => ("#fcc419", "#0c0c0c"),
         4 if theme == "light" => ("#121212", "#f4f2ed"),
         4 => ("#e8e4dc", "#0c0c0c"),
+        trip::idle::DEFAULT_SIGNAL if theme == "light" => ("#246744", "#f7faf7"),
+        trip::idle::DEFAULT_SIGNAL => ("#89d7ae", "#131514"),
         _ => ("#ff5a1f", "#0c0c0c"),
     }
 }
@@ -121,13 +123,13 @@ pub fn type_vars(json: &str) -> String {
         Some("bold") => (600, 800),
         _ => (400, 600),
     };
-    let case = if v["case"].as_str() == Some("normal") { "none" } else { "uppercase" };
+    let case = if v["case"].as_str() == Some("upper") { "uppercase" } else { "none" };
     let sans = "\"Inter\", system-ui, sans-serif";
     let mono = "\"JetBrains Mono\", ui-monospace, monospace";
     let (ui, lab) = match v["family"].as_str() {
-        Some("sans") => (sans, sans),
+        Some("mixed") => (sans, mono),
         Some("mono") => (mono, mono),
-        _ => (sans, mono),
+        _ => (sans, sans),
     };
     format!(
         "s.style.setProperty('--wt','{wt}');s.style.setProperty('--wt-bold','{bold}');s.style.setProperty('--case','{case}');s.style.setProperty('--ui',`{ui}`);s.style.setProperty('--lab',`{lab}`);"
@@ -209,6 +211,16 @@ mod tests {
         assert_eq!(look_of("{\"mode\":\"light\",\"signal\":2}"), ("light", 2));
         assert_eq!(signal_colors("light", 4), ("#121212", "#f4f2ed"));
         assert!(head(&[], "light", 1).contains("#3ddc84"));
+    }
+
+    #[test]
+    fn web_widgets_follow_the_desktop_and_respect_saved_choices() {
+        assert_eq!(look_of("{}"), ("dark", trip::idle::DEFAULT_SIGNAL));
+        assert_eq!(signal_colors("light", trip::idle::DEFAULT_SIGNAL), ("#246744", "#f7faf7"));
+        assert_eq!(signal_colors("dark", trip::idle::DEFAULT_SIGNAL), ("#89d7ae", "#131514"));
+        assert!(type_vars("{}").contains("'--case','none'"));
+        let legacy = type_vars(r#"{"family":"mixed","case":"upper"}"#);
+        assert!(legacy.contains("JetBrains Mono") && legacy.contains("'--case','uppercase'"));
     }
 
     #[test]

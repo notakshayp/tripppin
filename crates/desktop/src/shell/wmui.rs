@@ -1,5 +1,4 @@
-//! What the window controls, the drop indicator, the shelf and the tray look like (Industrial
-//! v2: sharp, hairline, mono labels, signal orange).
+//! Window controls and a translucent placement preview over the active split.
 
 use super::wm::{Act, Ev, Win, Wm, short_name};
 use crate::kit::{self, El, Icon};
@@ -23,7 +22,7 @@ fn fill(c: Color) -> container::Style {
 }
 
 fn hair(c: Color) -> Border {
-    Border { color: c, width: 1.0, radius: 0.0.into() }
+    Border { color: c, width: 1.0, radius: 5.0.into() }
 }
 
 fn glyphs() -> &'static [svg::Handle; 2] {
@@ -60,7 +59,11 @@ pub fn ctl_view<'a>(wm: &'a Wm, w: &'a Win, p: &'static Palette) -> El<'a, Ev> {
             .style(move |_, st| {
                 let hot = matches!(st, button::Status::Hovered | button::Status::Pressed);
                 button::Style {
-                    background: hot.then_some(Background::Color(if danger { p.signal } else { p.raised })),
+                    background: hot.then_some(Background::Color(if danger {
+                        Color { a: 0.14, ..p.danger }
+                    } else {
+                        p.raised
+                    })),
                     text_color: p.text,
                     ..Default::default()
                 }
@@ -68,7 +71,7 @@ pub fn ctl_view<'a>(wm: &'a Wm, w: &'a Win, p: &'static Palette) -> El<'a, Ev> {
             .on_press(Ev::Press(act));
         mouse_area(b).on_enter(Ev::Hover(Some(act))).on_exit(Ev::Hover(None)).into()
     };
-    let ink = |act: Act, danger: bool| if wm.hover == Some(act) && danger { p.on_signal } else { p.text };
+    let ink = |act: Act, danger: bool| if wm.hover == Some(act) && danger { p.danger } else { p.text };
     let max_icon = if w.fullscreen == 1 { Icon::Restore } else { Icon::Maximise };
     let label = wm
         .hover
@@ -99,7 +102,7 @@ pub fn ctl_view<'a>(wm: &'a Wm, w: &'a Win, p: &'static Palette) -> El<'a, Ev> {
     .height(Length::Fill);
     let body = mouse_area(container(strip).width(CTL_W as f32).height(CTL_H as f32).style(move |_| container::Style {
         background: Some(Background::Color(p.inset)),
-        border: hair(p.line_strong),
+        border: hair(p.line),
         ..Default::default()
     }))
     .on_double_click(Ev::Double);
@@ -140,8 +143,8 @@ pub fn drop_view<'a>(wm: &'a Wm, p: &'static Palette) -> El<'a, Ev> {
     let (x, y) = ((w.at.0 - wm.f.mon.x) as f32 + dx, (w.at.1 - wm.f.mon.y) as f32 + dy);
     let label = container(kit::mono(d.zone.word(), 12., p.on_signal)).padding([6, 10]).style(move |_| fill(sig));
     let frame = container(label).center_x(width).center_y(height).style(move |_| container::Style {
-        background: Some(Background::Color(Color { a: 0.14, ..sig })),
-        border: Border { color: sig, width: 2.0, radius: 0.0.into() },
+        background: Some(Background::Color(Color { a: 0.10, ..sig })),
+        border: Border { color: sig, width: 1.5, radius: 8.0.into() },
         ..Default::default()
     });
     pin(frame).x(x).y(y).width(Length::Fill).height(Length::Fill).into()
@@ -170,7 +173,7 @@ fn art<'a>(class: &str, name: &str, icons: &HashMap<String, Option<PathBuf>>, p:
                     .width(size)
                     .height(size)
                     .center(Length::Shrink)
-                    .style(move |_| container::Style { border: hair(p.line_strong), ..Default::default() })
+                    .style(move |_| container::Style { border: hair(p.line), ..Default::default() })
                     .into()
             }
         },
@@ -206,7 +209,7 @@ pub fn win_key<'a>(
                 p.panel
             })),
             text_color: p.text,
-            border: hair(p.line_strong),
+            border: hair(p.line),
             ..Default::default()
         })
         .on_press(on)
@@ -241,7 +244,7 @@ pub fn shelf_view<'a>(wm: &'a Wm, icons: &HashMap<String, Option<PathBuf>>, p: &
         .padding(Padding { top: 6.0, left: 6.0, right: 6.0, bottom: 6.0 })
         .style(move |_| container::Style {
             background: Some(Background::Color(p.inset)),
-            border: hair(p.line_strong),
+            border: hair(p.line),
             ..Default::default()
         })
         .into()
@@ -259,7 +262,7 @@ pub fn tray_view<'a>(wm: &'a Wm, icons: &HashMap<String, Option<PathBuf>>, p: &'
             .padding(6)
             .style(move |_| container::Style {
                 background: Some(Background::Color(p.inset)),
-                border: hair(p.line_strong),
+                border: hair(p.line),
                 ..Default::default()
             })
             .into()
