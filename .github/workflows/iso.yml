@@ -57,7 +57,7 @@ jobs:
     outputs:
       channel: ${{ steps.chan.outputs.channel }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Pick the channel
         id: chan
         env:
@@ -74,7 +74,7 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h /
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
       - name: Build packages
         env:
           ABUILD_KEY: ${{ secrets.ABUILD_PRIVKEY }}
@@ -111,8 +111,10 @@ jobs:
           cd dist
           sha256sum *.iso > SHA256SUMS-${{ matrix.arch }}
           cat SHA256SUMS-${{ matrix.arch }}
-          [ -z "$COSIGN_PRIVATE_KEY" ] || cosign sign-blob --yes --key env://COSIGN_PRIVATE_KEY \
+          : "${COSIGN_PRIVATE_KEY:?ISO signing key required before publishing}"
+          cosign sign-blob --yes --key env://COSIGN_PRIVATE_KEY \
             --bundle SHA256SUMS-${{ matrix.arch }}.bundle SHA256SUMS-${{ matrix.arch }}
+          cosign verify-blob --key ../cosign.pub --bundle SHA256SUMS-${{ matrix.arch }}.bundle SHA256SUMS-${{ matrix.arch }}
       - name: Attach to the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -175,7 +177,7 @@ jobs:
           fi
       - name: Keep the packages for the variants
         if: startsWith(github.ref, 'refs/tags/') || inputs.variants
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: build-${{ matrix.arch }}
           path: |
@@ -202,10 +204,10 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: build-${{ matrix.arch }}
           path: artifact
@@ -238,8 +240,18 @@ jobs:
           qemu-img convert -O raw dist/tripppin-$a.qcow2 dist/tripppin-$a.raw
           xz -T0 -6 dist/tripppin-$a.raw
           rm dist/tripppin-$a.iso
-      - name: Checksums
-        run: cd dist && sha256sum * > SHA256SUMS-${{ matrix.kind }}-${{ matrix.arch }} && cat SHA256SUMS-${{ matrix.kind }}-${{ matrix.arch }}
+      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+      - name: Sign variant checksums
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          cd dist
+          : "${COSIGN_PRIVATE_KEY:?Signing key missing}"
+          sums="SHA256SUMS-${{ matrix.kind }}-${{ matrix.arch }}"
+          sha256sum * > "$sums"
+          cosign sign-blob --yes --key env://COSIGN_PRIVATE_KEY --bundle "$sums.bundle" "$sums"
+          cosign verify-blob --key ../cosign.pub --bundle "$sums.bundle" "$sums"
       - name: Attach and publish
         env:
           GH_TOKEN: ${{ github.token }}

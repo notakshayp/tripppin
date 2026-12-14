@@ -15,7 +15,7 @@ depend() {
 # server itself. A GPU that can't run it shows within seconds: note that, and start again on
 # the processor (trip reads the note).
 start_server() {
-	HOME=/var/lib/tripppin start-stop-daemon --start --background --make-pidfile \
+	HOME=/var/cache/tripllm start-stop-daemon --user tripllm --start --background --make-pidfile \
 		--pidfile "$pidfile" --stdout "$logfile" --stderr "$logfile" \
 		--exec /usr/bin/trip -- model serve
 }
@@ -43,7 +43,7 @@ start() {
 	stop_strays
 	ebegin "Starting $RC_SVCNAME"
 	: > "$logfile"
-	chgrp wheel "$logfile" 2>/dev/null; chmod 640 "$logfile"
+	chown tripllm:wheel "$logfile" && chmod 640 "$logfile" || { eend 1; return 1; }
 	start_server || { eend 1; return 1; }
 	i=0
 	while [ $i -lt 15 ] && running; do sleep 1; i=$((i + 1)); done

@@ -14,6 +14,10 @@ say "SMOKE info root $(awk '$2=="/"{print $3, $4}' /proc/mounts | tail -n 1 | tr
 u=$(cat /etc/tripppin/user 2>/dev/null); [ -n "$u" ] || u=trip
 uid=$(id -u "$u" 2>/dev/null)
 
+check "Inter face" sh -c 'fc-match -f "%{family}" Inter | grep -q Inter'
+for cp in 0c15 0b95 0915 0d15 0c95 1f600 2192; do
+    check "font covers U+$cp" sh -c "fc-list :charset=$cp | grep -q ."
+done
 # Services and the runtime directory.
 for s in trip-runtime seatd dbus; do check "service $s" rc-service "$s" status; done
 check "runtime dir" test -d "/run/user/$uid"

@@ -14,7 +14,7 @@ use std::time::Duration;
 use trip::trippers::{self, Glyph, RunInfo, Tripper};
 
 const CARD_W: f32 = 300.0;
-const CARD_H: f32 = 430.0;
+const CARD_H: f32 = 390.0;
 const GAP: f32 = 20.0;
 const SIDE_W: f32 = 380.0;
 
@@ -44,7 +44,8 @@ enum Msg {
     Cancel,
     DeleteAsk,
     Delete(String),
-    PickRun(usize),
+    PickRun(String),
+    ShowRuns,
     OpenInAsk(String),
     Trace(ask::Msg),
     Shot(window::Screenshot),
@@ -65,6 +66,7 @@ struct Page {
     /// The size of the run file the trace was read from, to reread it as it grows.
     stamp: u64,
     confirm_delete: bool,
+    show_runs: bool,
 }
 
 /// The form for a new Tripper or changes to one.
@@ -147,7 +149,10 @@ impl App {
             let runs = trippers::runs(&t);
             // Keep the chosen run chosen as new ones arrive on top.
             let chosen = pg.runs.get(pg.sel).map(|r| r.file.clone());
-            pg.sel = chosen.and_then(|f| runs.iter().position(|r| r.file == f)).unwrap_or(0);
+            pg.sel = chosen.and_then(|f| runs.iter().position(|r| r.file == f)).unwrap_or_else(|| {
+                pg.stamp = u64::MAX;
+                0
+            });
             pg.runs = runs;
             self.load_trace();
         }
@@ -155,8 +160,15 @@ impl App {
 
     fn open(&mut self, id: &str) {
         self.draft = None;
-        self.page =
-            Some(Page { id: id.into(), runs: Vec::new(), sel: 0, trace: None, stamp: u64::MAX, confirm_delete: false });
+        self.page = Some(Page {
+            id: id.into(),
+            runs: Vec::new(),
+            sel: 0,
+            trace: None,
+            stamp: u64::MAX,
+            confirm_delete: false,
+            show_runs: false,
+        });
         self.reload();
     }
 
@@ -229,6 +241,7 @@ fn update(a: &mut App, m: Msg) -> Task<Msg> {
                 && pg.id == id
             {
                 pg.sel = 0;
+                pg.show_runs = false;
                 pg.stamp = u64::MAX;
                 a.load_trace();
             }
@@ -306,19 +319,36 @@ fn update(a: &mut App, m: Msg) -> Task<Msg> {
             a.page = None;
             a.reload();
         }
-        Msg::PickRun(i) => {
+        Msg::ShowRuns => {
             if let Some(pg) = &mut a.page {
+                pg.show_runs = true;
+            }
+        }
+        Msg::PickRun(sid) => {
+            if let Some(pg) = &mut a.page
+                && let Some(i) = pg.runs.iter().position(|r| r.session == sid)
+            {
                 pg.sel = i;
+                pg.show_runs = false;
                 pg.stamp = u64::MAX;
             }
             a.load_trace();
         }
         Msg::OpenInAsk(sid) => {
             let exe = std::env::current_exe().unwrap_or_else(|_| "tripppin-desktop".into());
-            let _ = std::process::Command::new(exe)
+            match std::process::Command::new(exe)
                 .args(["ask", "--chat", &sid])
                 .stdin(std::process::Stdio::null())
-                .spawn();
+                .spawn()
+            {
+                Ok(mut child) => {
+                    a.status.clear();
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                Err(e) => a.status = format!("Could not launch Ask · {e}"),
+            }
         }
         Msg::Trace(m) => {
             if let Some(t) = a.page.as_mut().and_then(|pg| pg.trace.as_mut()) {
@@ -388,46 +418,6 @@ fn badge<'a>(id: &str, size: f32, p: &'static Palette) -> El<'a, Msg> {
     canvas(b).width(size).height(size).into()
 }
 
-/// A printed bar code from the id: decoration, but the same id always prints the same bars.
-struct Code {
-    seed: u64,
-    ink: Color,
-}
-
-impl<M> canvas::Program<M> for Code {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &(),
-        renderer: &iced::Renderer,
-        _theme: &iced::Theme,
-        bounds: iced::Rectangle,
-        _cursor: iced::mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut f = canvas::Frame::new(renderer, bounds.size());
-        let mut h = self.seed | 1;
-        let mut x = 0.0;
-        let mut dark = true;
-        while x < bounds.width {
-            h ^= h << 13;
-            h ^= h >> 7;
-            h ^= h << 17;
-            let w = 1.0 + (h % 3) as f32;
-            if dark {
-                f.fill_rectangle(iced::Point::new(x, 0.0), iced::Size::new(w, bounds.height), self.ink);
-            }
-            x += w;
-            dark = !dark;
-        }
-        vec![f.into_geometry()]
-    }
-}
-
-fn code<'a>(id: &str, w: f32, h: f32, p: &'static Palette) -> El<'a, Msg> {
-    canvas(Code { seed: trippers::fnv(id), ink: p.muted }).width(w).height(h).into()
-}
-
 fn status_color(status: &str, p: &'static Palette) -> Color {
     match status {
         "OK" => p.spark,
@@ -482,22 +472,6 @@ fn spec<'a>(k: &str, v: El<'a, Msg>, p: &'static Palette) -> El<'a, Msg> {
 /// One ID card.
 fn card<'a>(a: &'a App, c: &'a Card, p: &'static Palette) -> El<'a, Msg> {
     let t = &c.t;
-    let short = t.id.rsplit('-').next().unwrap_or("").to_uppercase();
-    // The slot a lanyard clip goes through.
-    let slot = container(Space::new().width(44).height(6)).style(move |_| container::Style {
-        background: Some(Background::Color(p.ground)),
-        border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-        ..Default::default()
-    });
-    let top = row![
-        kit::label_c("TRIPPER", p.spark),
-        Space::new().width(Length::Fill),
-        container(slot).center_x(Length::Shrink),
-        Space::new().width(Length::Fill),
-        kit::mono(format!("№ {short}"), theme::T_LABEL, p.muted),
-    ]
-    .align_y(Alignment::Center)
-    .padding(Padding::from([12, 16]));
     let face = column![
         container(badge(&t.id, 128.0, p)).center_x(Length::Fill).padding(Padding::from([10, 0])),
         text(&t.name).font(theme::ui_bold()).size(theme::T_H1).color(p.text).wrapping(text::Wrapping::WordOrGlyph),
@@ -524,18 +498,10 @@ fn card<'a>(a: &'a App, c: &'a Card, p: &'static Palette) -> El<'a, Msg> {
     let foot = row![
         kit::key(if busy { "Running" } else { "Run" }, Key::Signal, (!busy).then(|| Msg::Run(t.id.clone())), p),
         Space::new().width(Length::Fill),
-        code(&t.id, 96.0, 22.0, p),
     ]
     .align_y(Alignment::Center)
     .padding(Padding::from([12, 16]));
-    let body = column![
-        top,
-        kit::rule(p.line),
-        open.on_press(Msg::Open(t.id.clone())),
-        Space::new().height(Length::Fill),
-        specs,
-        foot
-    ];
+    let body = column![open.on_press(Msg::Open(t.id.clone())), Space::new().height(Length::Fill), specs, foot];
     container(body)
         .width(CARD_W)
         .height(CARD_H)
@@ -551,7 +517,7 @@ fn card<'a>(a: &'a App, c: &'a Card, p: &'static Palette) -> El<'a, Msg> {
 fn new_card<'a>(p: &'static Palette) -> El<'a, Msg> {
     let face = column![
         kit::icon(kit::Icon::Plus, 28.0, p.muted),
-        kit::label("New tripper", p),
+        kit::label("Create agent", p),
         text("An agent of your own: give it a name, instructions and a schedule.")
             .font(theme::ui())
             .size(theme::T_SMALL)
@@ -575,14 +541,16 @@ fn new_card<'a>(p: &'static Palette) -> El<'a, Msg> {
 }
 
 fn header<'a>(title: &str, count: String, back: bool, a: &App, p: &'static Palette) -> El<'a, Msg> {
-    let mut r = row![].spacing(16).align_y(Alignment::Center);
+    let mut r = row![].spacing(10).align_y(Alignment::Center);
     if back {
         r = r.push(kit::ikey(kit::Icon::Back, "", Key::Ghost, Some(Msg::Back), p));
     }
-    r = r
-        .push(text(title.caps()).font(label_bold()).size(theme::T_H2).color(p.text))
-        .push(kit::mono(count, theme::T_LABEL, p.muted))
-        .push(Space::new().width(Length::Fill));
+    let title = kit::ellipsize(title, if kit::compact() { 18 } else { 28 });
+    r = r.push(text(title).font(theme::ui_bold()).size(theme::T_H2).color(p.text));
+    if !kit::compact() {
+        r = r.push(kit::mono(count, theme::T_LABEL, p.muted));
+    }
+    r = r.push(Space::new().width(Length::Fill));
     if !a.status.is_empty() {
         r = r.push(kit::label_c(kit::ellipsize(&a.status, 80), p.signal));
     }
@@ -590,7 +558,9 @@ fn header<'a>(title: &str, count: String, back: bool, a: &App, p: &'static Palet
         r = r.push(kit::ikey(kit::Icon::Plus, "New", Key::Solid, Some(Msg::New), p));
     }
     // The window strip slides down over the top right corner: keep it clear.
-    r = r.push(kit::strip_room());
+    if !kit::compact() {
+        r = r.push(kit::strip_room());
+    }
     column![container(r).padding(Padding::from([14, 22])), kit::rule(p.line_strong)].into()
 }
 
@@ -621,6 +591,7 @@ fn grid<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
 fn page<'a>(a: &'a App, pg: &'a Page, p: &'static Palette) -> El<'a, Msg> {
     let Some(c) = a.card(&pg.id) else { return grid(a, p) };
     let t = &c.t;
+    let narrow = kit::compact();
     let busy = pg.runs.first().is_some_and(|r| a.running(r));
     let head = header(&t.name, format!("{} RUNS", pg.runs.len()), true, a, p);
     let tools = if t.tools.is_empty() { "EVERY TOOL".to_string() } else { t.tools.join(" ").to_uppercase() };
@@ -629,7 +600,7 @@ fn page<'a>(a: &'a App, pg: &'a Page, p: &'static Palette) -> El<'a, Msg> {
         kit::key("Edit", Key::Ghost, Some(Msg::Edit(t.id.clone())), p),
         kit::key("Delete", Key::Ghost, Some(Msg::DeleteAsk), p),
     ]
-    .spacing(8);
+    .spacing(6);
     if pg.confirm_delete {
         keys = row![
             kit::label_c("Delete it and its runs?", p.signal),
@@ -640,20 +611,10 @@ fn page<'a>(a: &'a App, pg: &'a Page, p: &'static Palette) -> El<'a, Msg> {
         .spacing(8)
         .align_y(Alignment::Center);
     }
-    let id_line = row![
-        kit::label_c("TRIPPER", p.spark),
-        Space::new().width(Length::Fill),
-        kit::mono(format!("№ {}", t.id.to_uppercase()), theme::T_LABEL, p.muted)
-    ];
     let side_top = column![
-        id_line,
-        container(badge(&t.id, 168.0, p)).center_x(Length::Fill).padding(Padding::from([6, 0])),
-        text(&t.name).font(theme::ui_bold()).size(theme::T_H1).color(p.text),
-        text(&t.description).font(theme::ui()).size(theme::T_SMALL).color(p.muted),
-        code(&t.id, SIDE_W - 44.0, 18.0, p),
+        text(&t.description).font(theme::ui()).size(theme::T_BODY).color(p.text).wrapping(text::Wrapping::WordOrGlyph),
     ]
-    .spacing(10)
-    .padding(Padding::from([18, 22]));
+    .padding(Padding::from([14, 16]));
     let mut hist = column![];
     for (i, r) in pg.runs.iter().enumerate() {
         let on = i == pg.sel;
@@ -686,7 +647,7 @@ fn page<'a>(a: &'a App, pg: &'a Page, p: &'static Palette) -> El<'a, Msg> {
                     },
                     ..Default::default()
                 })
-                .on_press(Msg::PickRun(i)),
+                .on_press(Msg::PickRun(r.session.clone())),
         );
         hist = hist.push(kit::rule(p.line));
     }
@@ -700,32 +661,47 @@ fn page<'a>(a: &'a App, pg: &'a Page, p: &'static Palette) -> El<'a, Msg> {
         kit::rule(p.line),
         spec("TOOLS", kit::mono(kit::ellipsize(&tools, 34), theme::T_LABEL, p.text), p),
         kit::rule(p.line),
-        container(keys).padding(Padding::from([14, 16])),
+        container(keys.wrap()).padding(Padding::from([14, 16])),
         kit::rule(p.line_strong),
         container(kit::label("Run history", p)).padding(Padding::from([12, 22])),
         kit::rule(p.line),
-        scrollable(hist).height(Length::Fill),
+        hist,
     ]
-    .width(SIDE_W);
+    .width(if narrow { Length::Fill } else { Length::Fixed(SIDE_W) });
+    if narrow && (pg.show_runs || pg.runs.is_empty()) {
+        return column![head, scrollable(side).height(Length::Fill)].into();
+    }
     let right: El<'a, Msg> = match (pg.runs.get(pg.sel), &pg.trace) {
         (Some(r), Some(trace)) => {
             let status = r.status(a.running(r));
-            let bar = row![
-                kit::label(format!("Run {:02}", pg.runs.len() - pg.sel), p),
-                kit::mono(theme::shown(format!("{} · {}", when(r.started), r.trigger)), theme::T_LABEL, p.muted),
-                chip(status, p),
-                Space::new().width(Length::Fill),
-                kit::key(
-                    if status == "NEEDS YOU" { "Review in Ask" } else { "Open in Ask" },
-                    if status == "NEEDS YOU" { Key::Signal } else { Key::Ghost },
-                    Some(Msg::OpenInAsk(r.session.clone())),
-                    p
-                ),
+            let mut bar = row![].spacing(10).align_y(Alignment::Center);
+            if narrow {
+                bar = bar.push(kit::key("Runs", Key::Ghost, Some(Msg::ShowRuns), p));
+            }
+            bar = bar.push(Space::new().width(Length::Fill)).push(kit::key(
+                if status == "NEEDS YOU" { "Review in Ask" } else { "Open conversation" },
+                if status == "NEEDS YOU" { Key::Signal } else { Key::Ghost },
+                (!r.session.is_empty()).then(|| Msg::OpenInAsk(r.session.clone())),
+                p,
+            ));
+            let meta = row![
+                text(format!(
+                    "Run {:02} · {} · {}",
+                    pg.runs.len() - pg.sel,
+                    when(r.started),
+                    kit::ellipsize(&r.trigger, 32)
+                ))
+                .font(label_font())
+                .size(theme::T_LABEL)
+                .color(p.muted)
+                .width(Length::Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
+                chip(status, p)
             ]
-            .spacing(14)
+            .spacing(10)
             .align_y(Alignment::Center);
             column![
-                container(bar).padding(Padding::from([12, 22])),
+                container(column![bar, meta].spacing(10)).padding(Padding::from([10, 16])),
                 kit::rule(p.line),
                 container(trace.view(p).map(Msg::Trace)).padding(Padding::from([18, 22])).height(Length::Fill),
             ]
@@ -733,7 +709,15 @@ fn page<'a>(a: &'a App, pg: &'a Page, p: &'static Palette) -> El<'a, Msg> {
         }
         _ => container(kit::label("Run it to see its steps here", p)).center(Length::Fill).into(),
     };
-    column![head, row![side, kit::vrule(p.line_strong), right].height(Length::Fill)].into()
+    if narrow {
+        return column![head, right].into();
+    }
+    column![
+        head,
+        row![scrollable(side).width(SIDE_W).height(Length::Fill), kit::vrule(p.line_strong), right]
+            .height(Length::Fill)
+    ]
+    .into()
 }
 
 fn input<'a>(label: &str, hint: &str, value: &str, f: Field, p: &'static Palette) -> El<'a, Msg> {
@@ -754,7 +738,7 @@ fn input<'a>(label: &str, hint: &str, value: &str, f: Field, p: &'static Palette
 }
 
 fn form<'a>(a: &'a App, d: &'a Draft, p: &'static Palette) -> El<'a, Msg> {
-    let title = if d.id.is_empty() { "New tripper" } else { "Edit tripper" };
+    let title = if d.id.is_empty() { "Create agent" } else { "Edit agent" };
     let head = header(title, if d.id.is_empty() { String::new() } else { d.id.to_uppercase() }, true, a, p);
     let presets = ["", "every 2m", "every 1h", "daily 09:00", "weekdays 08:30"].map(|s| {
         let label = if s.is_empty() { "By hand" } else { s };
@@ -808,6 +792,9 @@ fn form<'a>(a: &'a App, d: &'a Draft, p: &'static Palette) -> El<'a, Msg> {
     ]
     .spacing(20)
     .max_width(720);
+    if kit::compact() {
+        return column![head, scrollable(container(left).padding(16)).height(Length::Fill)].into();
+    }
     let preview = column![
         kit::label("Badge", p),
         badge(&preview_id, 168.0, p),
@@ -824,10 +811,16 @@ fn view(a: &App) -> El<'_, Msg> {
         if kit::is_tiny(size) {
             return kit::tiny(kit::Icon::Spark, "Trippers", Msg::Win, p);
         }
-        match (&a.draft, &a.page) {
+        kit::set_layout(size.width < 940.0, size.width < 940.0);
+        let inner = match (&a.draft, &a.page) {
             (Some(d), _) => form(a, d, p),
             (None, Some(pg)) => page(a, pg, p),
             _ => grid(a, p),
+        };
+        if kit::compact() {
+            column![container(kit::label("Trippers", p)).padding(Padding::from([9, 12])), inner].into()
+        } else {
+            inner
         }
     });
     container(body)

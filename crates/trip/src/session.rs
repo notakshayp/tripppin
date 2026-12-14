@@ -134,13 +134,44 @@ pub fn dir() -> PathBuf {
         .join("tripppin/sessions")
 }
 
+/// Lock down pre-upgrade data too. Never follow a replacement symlink when changing modes.
+pub(crate) fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::other("invalid private directory"));
+    }
+    if meta.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Replace instead of truncating. A concurrent Open in Ask must see complete JSON.
+pub(crate) fn private_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{}.{}", std::process::id(), now(), n));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let result = f.write_all(bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
 impl Session {
     pub fn new(source: &str) -> Self {
         let started = now();
         // Sorts by time as text; the process id and nanoseconds keep two sessions apart.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+        let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Session {
-            id: format!("{started:012}-{}-{:03}", std::process::id(), nanos / 1_000_000),
+            id: format!("{started:012}-{}-{nanos:09}-{seq}", std::process::id()),
             source: source.into(),
             started,
             history: vec![Message::system()],
@@ -421,13 +452,13 @@ impl Session {
             return;
         }
         let dir = dir();
-        if std::fs::create_dir_all(&dir).is_err() {
+        if self.id.contains('/') || private_dir(&dir).is_err() {
             return;
         }
         if let Ok(json) = serde_json::to_string(self) {
-            let _ = std::fs::write(dir.join(format!("{}.json", self.id)), json);
+            let _ = private_write(&dir.join(format!("{}.json", self.id)), json.as_bytes());
         }
-        let _ = std::fs::write(dir.join(format!("{}.md", self.id)), self.markdown());
+        let _ = private_write(&dir.join(format!("{}.md", self.id)), self.markdown().as_bytes());
     }
 
     pub fn summary(&self) -> Summary {
@@ -475,7 +506,8 @@ pub fn load(id: &str) -> Option<Session> {
     if id.contains('/') {
         return None;
     }
-    serde_json::from_str(&std::fs::read_to_string(dir().join(format!("{id}.json"))).ok()?).ok()
+    let s: Session = serde_json::from_str(&std::fs::read_to_string(dir().join(format!("{id}.json"))).ok()?).ok()?;
+    (s.id == id).then_some(s)
 }
 
 /// The newest sessions first, at most `limit`. Deletes the oldest beyond `KEEP`.
@@ -549,6 +581,12 @@ fn civil(days: u64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_ids_do_not_collide_in_a_burst() {
+        let ids: std::collections::HashSet<_> = (0..50).map(|_| Session::new("test").id).collect();
+        assert_eq!(ids.len(), 50);
+    }
 
     #[test]
     fn keeps_a_notebook_of_the_steps() {

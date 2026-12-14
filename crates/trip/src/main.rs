@@ -20,6 +20,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Start or stop an on-device spoken conversation.
+    Talk {
+        #[arg(long, conflicts_with_all=["listen","enroll"])]
+        preview: bool,
+        #[arg(long, hide = true)]
+        listen: bool,
+        /// Teach five personal examples of your wake phrase.
+        #[arg(long)]
+        enroll: bool,
+    },
     /// Toggle OS-level debug logging and loop profiling.
     #[command(subcommand)]
     Debug(DebugCommand),
@@ -242,6 +252,7 @@ fn main() -> Result<()> {
         diag::force(1);
     }
     match cli.command {
+        Command::Talk { preview, listen, enroll } => trip::talk::run(preview, listen, enroll),
         Command::Debug(cmd) => debug(cmd),
         Command::Hw { json } => hw(json),
         Command::Check { widget, png, no_preview } => check(&widget, png, no_preview),

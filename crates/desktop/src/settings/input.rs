@@ -31,6 +31,8 @@ struct Pointer {
     /// Hold Super to list the shortcuts; `None` is on.
     #[serde(default)]
     shortcut_assist: Option<bool>,
+    #[serde(default)]
+    assist_ms: Option<u16>,
 }
 
 impl Pointer {
@@ -90,6 +92,7 @@ pub enum Msg {
     Layout(usize),
     Natural,
     Assist,
+    Delay(u16),
     Speed(u8),
     Done(String),
 }
@@ -127,6 +130,11 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             s.ptr.save();
             Task::none()
         }
+        Msg::Delay(ms) => {
+            s.ptr.assist_ms = Some(ms);
+            s.ptr.save();
+            Task::none()
+        }
         Msg::Speed(pct) => {
             s.ptr.speed = Some(pct);
             s.ptr.save();
@@ -160,18 +168,27 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     .spacing(14)
     .align_y(Alignment::Center);
     let assist = s.ptr.shortcut_assist.unwrap_or(true);
-    let assist_row = row![
-        kit::toggle(assist, Msg::Assist, p),
-        ui::value(if assist { "hold Super to see every shortcut" } else { "off" }, p)
-    ]
-    .spacing(14)
-    .align_y(Alignment::Center);
+    let delay = s.ptr.assist_ms.unwrap_or(800);
+    let mut assist_row =
+        row![kit::toggle(assist, Msg::Assist, p), ui::value(if assist { "Hold Super" } else { "Off" }, p)]
+            .spacing(14)
+            .align_y(Alignment::Center);
+    if assist {
+        for ms in [600, 800, 1200] {
+            assist_row = assist_row.push(kit::key(
+                format!("{ms} ms"),
+                if delay == ms { Key::Solid } else { Key::Ghost },
+                Some(Msg::Delay(ms)),
+                p,
+            ));
+        }
+    }
     ui::page(
         &s.msg,
         vec![
             ui::spec("Layout", ui::table(lines, p), p),
             ui::spec("Natural scroll", natural, p),
-            ui::spec("Shortcut assist", assist_row, p),
+            ui::spec("Shortcut assist", assist_row.wrap(), p),
             ui::spec("Pointer speed", ui::fader(s.ptr.speed.unwrap_or(50), Msg::Speed, p.signal, p), p),
         ],
         p,

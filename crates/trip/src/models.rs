@@ -95,6 +95,15 @@ fn need_words(t: &Tier) -> String {
     }
 }
 
+/// A size match is a UI hint only. Verify the pinned bytes before use.
+pub fn verify_file(path: &Path, expected: u64, digest: &str) -> Result<()> {
+    let m = fs::symlink_metadata(path)?;
+    if !m.is_file() || m.len() != expected || sha256_file(path, &AtomicBool::new(false))? != digest {
+        bail!("Integrity check failed for {}. Remove the file and download it again.", path.display());
+    }
+    Ok(())
+}
+
 fn installed(dir: &Path, t: &Tier) -> bool {
     fs::metadata(dir.join(&t.file)).is_ok_and(|m| m.len() == t.size_bytes)
 }
@@ -164,7 +173,7 @@ pub fn download(t: &Tier, cancel: &AtomicBool, on_progress: &mut dyn FnMut(Progr
     let dir = model::models_dir();
     fs::create_dir_all(&dir).map_err(|e| not_allowed(e, &dir))?;
     if installed(&dir, t) {
-        return Ok(());
+        return verify_file(&dir.join(&t.file), t.size_bytes, &t.sha256);
     }
     let part = part_path(&dir, t);
     let have = fs::metadata(&part).map_or(0, |m| m.len());
@@ -218,6 +227,16 @@ pub(crate) fn fetch(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(Progress),
 ) -> Result<()> {
+    if !url.starts_with("https://huggingface.co/")
+        || !url.split_once("/resolve/").is_some_and(|(_, s)| {
+            s.split_once('/').is_some_and(|(rev, _)| rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+    {
+        bail!("Only revision-pinned model sources are accepted.");
+    }
+    if fs::symlink_metadata(part).is_ok_and(|m| !m.is_file()) {
+        bail!("Refusing an unsafe partial download.");
+    }
     if have >= total {
         return Ok(());
     }
@@ -244,6 +263,9 @@ pub(crate) fn fetch(
         let n = reader.read(&mut buf).context("The download broke off; download again to resume")?;
         if n == 0 {
             break;
+        }
+        if n as u64 > total.saturating_sub(done) {
+            bail!("Model download exceeds its pinned size.");
         }
         file.write_all(&buf[..n])?;
         done += n as u64;
@@ -288,6 +310,7 @@ pub fn activate(t: &Tier) -> Result<()> {
     if !installed(&dir, t) {
         bail!("{} isn't downloaded yet.", t.model);
     }
+    verify_file(&dir.join(&t.file), t.size_bytes, &t.sha256)?;
     write_chosen(&dir, &t.id)?;
     restart_service()
 }
@@ -353,7 +376,10 @@ pub fn import(src: &Path, cancel: &AtomicBool, on_progress: &mut dyn FnMut(Progr
         None => {
             let safe: String =
                 name.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
-            (safe, name.trim_end_matches(".gguf").trim_end_matches(".GGUF").to_string())
+            (
+                format!("local-{}-{safe}", &sha[..12]),
+                name.trim_end_matches(".gguf").trim_end_matches(".GGUF").to_string(),
+            )
         }
     };
     fs::create_dir_all(&dir).map_err(|e| not_allowed(e, &dir))?;
@@ -364,7 +390,7 @@ pub fn import(src: &Path, cancel: &AtomicBool, on_progress: &mut dyn FnMut(Progr
         }
         let part = dir.join(format!("{file}.part"));
         let mut input = File::open(src)?;
-        let mut out = File::create(&part).map_err(|e| not_allowed(e, &dir))?;
+        let mut out = File::create_new(&part).map_err(|e| not_allowed(e, &dir))?;
         let (mut buf, mut done, start, mut last) = (vec![0u8; 1 << 20], 0u64, Instant::now(), Instant::now());
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -383,6 +409,7 @@ pub fn import(src: &Path, cancel: &AtomicBool, on_progress: &mut dyn FnMut(Progr
             }
         }
         out.sync_all()?;
+        verify_file(&part, size, &sha)?;
         fs::rename(&part, &dest).map_err(|e| not_allowed(e, &dir))?;
         #[cfg(unix)]
         {
@@ -390,6 +417,7 @@ pub fn import(src: &Path, cancel: &AtomicBool, on_progress: &mut dyn FnMut(Progr
             fs::set_permissions(&dest, fs::Permissions::from_mode(0o664)).ok();
         }
     }
+    verify_file(&dest, size, &sha)?;
     if known.is_none() {
         let context = hwdetect::gguf::read_shape(&dest).map_or(8192, |s| s.train_context.clamp(8192, 32768));
         register_custom(&dir, &file, &label, size, &sha, context)?;
@@ -404,6 +432,7 @@ fn register_custom(dir: &Path, file: &str, label: &str, size: u64, sha: &str, co
     if text.contains(&format!("id = \"{id}\"")) {
         return Ok(());
     }
+    let label: String = label.chars().filter(|c| !c.is_control()).collect();
     let label = label.replace(['"', '\\'], "");
     text.push_str(&format!(
         "\n[[tier]]\nid = \"{id}\"\nmodel = \"{label}\"\nlicense = \"unknown\"\nchoice = true\nabout = \"imported from a file\"\nfile = \"{file}\"\nurl = \"https://local.invalid/{file}\"\nsize_bytes = {size}\nsha256 = \"{sha}\"\ncontext = {context}\n"
@@ -530,6 +559,20 @@ fn model_label_now() -> (String, bool) {
     }
 }
 
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+    #[test]
+    fn rejects_equal_length_tampering() {
+        let f = std::env::temp_dir().join(format!("trip-hash-{}", std::process::id()));
+        fs::write(&f, b"abc").unwrap();
+        let hash = sha256_file(&f, &AtomicBool::new(false)).unwrap();
+        verify_file(&f, 3, &hash).unwrap();
+        fs::write(&f, b"xyz").unwrap();
+        assert!(verify_file(&f, 3, &hash).is_err());
+        fs::remove_file(f).unwrap();
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

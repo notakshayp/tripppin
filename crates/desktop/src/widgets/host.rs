@@ -4,8 +4,7 @@
 //! here waits on a command, a fetch or a script.
 //!
 //! Arrange mode (Super+W, or Settings) raises the widgets over a backdrop with a full-screen
-//! canvas of frames; hovering a widget also shows a strip (drag to move, x to hide) and a corner
-//! (drag to resize), as the web host did. Removing only hides; the ADD WIDGET panel brings
+//! canvas of frames. Editing is confined to this mode. The ADD WIDGET panel brings
 //! widgets back and is the one place a widget is deleted for good.
 
 use super::arrange::{self, Ar, Frame};
@@ -15,12 +14,11 @@ use super::render::{self, Do, W};
 use super::sched::{Ev, Sched, Tx};
 use crate::kit::{self, El};
 use crate::shell::{hypr, overview};
-use crate::theme::Caps;
-use crate::theme::{self, Mode, Palette, label_bold, ui};
+use crate::theme::{self, Mode, Palette, ui};
 use iced::futures::{SinkExt, StreamExt};
-use iced::widget::{Space, canvas, column, container, mouse_area, pin, row, stack, text};
+use iced::widget::{Space, canvas, column, container, mouse_area, pin, stack, text};
 use iced::window::Id;
-use iced::{Alignment, Background, Border, Color, Length, Subscription, Task, event, keyboard, window};
+use iced::{Background, Border, Color, Length, Subscription, Task, event, keyboard, window};
 use iced_layershell::build_pattern::daemon;
 use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer, NewLayerShellSettings};
 use iced_layershell::settings::{LayerShellSettings, Settings, StartMode};
@@ -31,13 +29,22 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use trip::builtins;
 use trip::webwidget::{self, Bounds, Kind, WebWidget};
-use trip::widgetgrid::{Cells, Zone};
+use trip::widgetgrid::Cells;
 use trip::widgetjs::Sandbox;
 use trip::widgetspec::{self, Declarative, Out, Scope, Source};
 
 static RX: Mutex<Option<iced::futures::channel::mpsc::UnboundedReceiver<Ev>>> = Mutex::new(None);
 
 pub fn run() -> anyhow::Result<()> {
+    let run = std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| anyhow::anyhow!("No desktop runtime directory"))?;
+    let lock = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(std::path::Path::new(&run).join("tripppin-native-widgets.lock"))?;
+    if lock.try_lock().is_err() {
+        return Ok(());
+    }
     daemon(Host::boot, || "tripppin-widgets".to_string(), update, view)
         .subscription(subscription)
         .theme(|h: &Host, _| Some(theme::iced_theme_for(h.mode, h.signal)))
@@ -90,7 +97,6 @@ struct Live {
     /// Source name to the last error.
     errors: Map<String, Value>,
     stamp: Stamp,
-    hover: bool,
 }
 
 type Stamp = Vec<(String, Option<SystemTime>)>;
@@ -99,13 +105,6 @@ type Stamp = Vec<(String, Option<SystemTime>)>;
 enum Kind2 {
     Widget,
     Overlay,
-}
-
-struct Drag {
-    id: String,
-    zone: Zone,
-    start: Cells,
-    from: (f64, f64),
 }
 
 struct Arranging {
@@ -123,12 +122,14 @@ struct Host {
     signal: usize,
     bounds: Bounds,
     live: HashMap<String, Live>,
+    // Retain the last successful reading while covered. No timers, web views
+    // or script sandboxes need to stay active behind other windows.
+    readings: HashMap<String, (Stamp, Map<String, Value>)>,
     surfaces: HashMap<Id, (Kind2, String)>,
     sched: Sched,
     tx: Tx,
     legacy: Legacy,
     arranging: Option<Arranging>,
-    drag: Option<Drag>,
     /// How far the canvas is scrolled up, in pixels.
     scroll: i32,
     /// How far the wheel went past an end, and the rubber band that shows it springing home.
@@ -152,15 +153,10 @@ enum Msg {
     Arrange,
     W(String, W),
     Hit(String, chart::Hit),
-    Hover(String, bool),
     Scroll(i32),
     /// A frame while the rubber band springs home.
     Band(std::time::Instant),
     Covered(bool),
-    DragStart(String, Zone),
-    DragPoll,
-    DragEnd,
-    Hide(String),
     Ar(Ar),
     Esc,
 }
@@ -185,12 +181,12 @@ impl Host {
             signal: theme::load_signal(),
             bounds: webwidget::desktop_bounds(),
             live: HashMap::new(),
+            readings: HashMap::new(),
             surfaces: HashMap::new(),
             sched: Sched::start(tx.clone()),
             tx,
             legacy: Legacy::default(),
             arranging: None,
-            drag: None,
             scroll: 0,
             over: 0.0,
             band: crate::spring::Spring::with(0.0, 0.4, 1.0),
@@ -305,6 +301,7 @@ impl Host {
         self.legacy.want(all.iter().any(|w| w.kind == Kind::Web && !w.hidden));
         self.web_low =
             all.iter().filter(|w| w.kind == Kind::Web && !w.hidden).map(|w| w.y + w.h as i32).max().unwrap_or(0);
+        self.readings.retain(|id, _| all.iter().any(|w| w.id == *id && !w.hidden && w.kind != Kind::Web));
         let shown = !self.covered || self.arranging.is_some();
         let want: Vec<WebWidget> = all.into_iter().filter(|w| shown && w.kind != Kind::Web && !w.hidden).collect();
         let mut tasks = Vec::new();
@@ -313,6 +310,9 @@ impl Host {
             if let Some(l) = self.live.remove(&id) {
                 self.surfaces.remove(&l.win);
                 self.sched.drop_widget(&id);
+                if !shown {
+                    self.readings.insert(id, (l.stamp, l.data));
+                }
                 tasks.push(window::close(l.win));
             }
         }
@@ -366,11 +366,10 @@ impl Host {
             body: Body::Bad(String::new()),
             sources: Vec::new(),
             script: None,
-            data: Map::new(),
+            data: self.readings.remove(&wid).filter(|(old, _)| *old == stamp).map(|(_, data)| data).unwrap_or_default(),
             state: Map::new(),
             errors: Map::new(),
             stamp,
-            hover: false,
         };
         load(&mut l);
         self.live.insert(wid.clone(), l);
@@ -394,13 +393,11 @@ impl Host {
     fn reload(&mut self, meta: WebWidget, stamp: Stamp) -> Task<Msg> {
         let wid = meta.id.clone();
         if let Some(l) = self.live.get_mut(&wid) {
-            let hover = l.hover;
             l.meta = meta;
             l.stamp = stamp;
             l.data.clear();
             l.errors.clear();
             load(l);
-            l.hover = hover;
         }
         self.start(&wid);
         Task::none()
@@ -474,7 +471,7 @@ impl Host {
             }
         }
         self.surfaces.remove(&a.overlay);
-        window::close(a.overlay)
+        Task::batch([window::close(a.overlay), self.sync()])
     }
 
     /// Saves a widget's place and size (any kind: the web host reads the same file).
@@ -488,26 +485,6 @@ impl Host {
             (m.x, m.y, m.w, m.h) = (c.x, c.y, c.w, c.h);
             let _ = webwidget::save(&m);
         }
-    }
-
-    fn pointer_drag(&mut self, cursor: (f64, f64)) -> Task<Msg> {
-        let Some(d) = &self.drag else { return Task::none() };
-        let (dx, dy) = (cursor.0 - d.from.0, cursor.1 - d.from.1);
-        let b = self.room();
-        let target = match d.zone {
-            Zone::Corner => trip::widgetgrid::resized_in(d.start, dx, dy, b.cols as i32, b.bottom_cell),
-            _ => trip::widgetgrid::moved_in(d.start, dx, dy, b.cols as i32, b.top_cell, b.bottom_cell),
-        };
-        let id = d.id.clone();
-        let others = self.live.values().filter(|l| l.meta.id != id).map(|l| cells(&l.meta));
-        let blocked = others.into_iter().any(|o| o.overlaps(target));
-        let Some(l) = self.live.get_mut(&id) else { return Task::none() };
-        if blocked || cells(&l.meta) == target {
-            return Task::none();
-        }
-        (l.meta.x, l.meta.y, l.meta.w, l.meta.h) = (target.x, target.y, target.w, target.h);
-        let win = l.win;
-        self.place(win, target)
     }
 }
 
@@ -613,37 +590,8 @@ fn update(h: &mut Host, m: Msg) -> Task<Msg> {
         }
         Msg::Scroll(dy) => return h.scroll_by(dy),
         Msg::Band(now) => return h.band_frame(now),
-        Msg::Hover(id, on) => {
-            if let Some(l) = h.live.get_mut(&id) {
-                l.hover = on;
-            }
-        }
         Msg::W(id, w) => return on_widget(h, &id, w),
         Msg::Hit(id, hit) => return on_hit(h, &id, hit),
-        Msg::Hide(id) => {
-            webwidget::remove(&id);
-            return h.sync();
-        }
-        Msg::DragStart(id, zone) => {
-            let Some(cursor) = cursor() else { return Task::none() };
-            let Some(l) = h.live.get(&id) else { return Task::none() };
-            h.drag = Some(Drag { id, zone, start: cells(&l.meta), from: cursor });
-            return Task::done(Msg::LayerChange { id: l.win, layer: Layer::Top });
-        }
-        Msg::DragPoll => {
-            if let Some(c) = cursor() {
-                return h.pointer_drag(c);
-            }
-        }
-        Msg::DragEnd => {
-            let Some(d) = h.drag.take() else { return Task::none() };
-            let c = h.live.get(&d.id).map(|l| cells(&l.meta));
-            if let Some(c) = c {
-                h.save_cells(&d.id, c);
-            }
-            let layer = h.layer();
-            return h.live.get(&d.id).map_or(Task::none(), |l| Task::done(Msg::LayerChange { id: l.win, layer }));
-        }
         Msg::Ar(a) => return on_arrange(h, a),
         _ => {}
     }
@@ -807,12 +755,6 @@ fn on_arrange(h: &mut Host, a: Ar) -> Task<Msg> {
     Task::none()
 }
 
-/// The pointer's place on the screen, from Hyprland (the strip's own surface moves while dragged).
-fn cursor() -> Option<(f64, f64)> {
-    let c = hypr::request("j/cursorpos").ok().and_then(|c| crate::shell::cursor_pos(&c))?;
-    Some((f64::from(c.0), f64::from(c.1)))
-}
-
 /// Opens an address in the browser, or an app by name.
 fn open(target: &str) {
     let t = target.trim().to_string();
@@ -838,7 +780,7 @@ fn open(target: &str) {
 fn view(h: &Host, id: Id) -> El<'_, Msg> {
     let p = h.p();
     match h.surfaces.get(&id) {
-        Some((Kind2::Widget, wid)) => h.live.get(wid).map_or_else(|| Space::new().into(), |l| widget_view(h, l, p)),
+        Some((Kind2::Widget, wid)) => h.live.get(wid).map_or_else(|| Space::new().into(), |l| widget_view(l, p)),
         Some((Kind2::Overlay, _)) => overlay_view(h, p),
         None => Space::new().into(),
     }
@@ -925,44 +867,8 @@ fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Contain
     })
 }
 
-fn widget_view<'a>(h: &'a Host, l: &'a Live, p: &'static Palette) -> El<'a, Msg> {
-    let wid = l.meta.id.clone();
-    let card = card(l, p, true);
-    let dragging = h.drag.as_ref().is_some_and(|d| d.id == l.meta.id);
-    let mut layers: Vec<El<'a, Msg>> = vec![card.into()];
-    if (l.hover || dragging) && h.arranging.is_none() {
-        let id = l.meta.id.clone();
-        let strip = mouse_area(
-            container(
-                row![
-                    text(l.meta.title.caps()).font(label_bold()).size(10.0).color(p.on_signal),
-                    Space::new().width(Length::Fill),
-                    mouse_area(text("\u{d7}").font(label_bold()).size(14.0).color(p.on_signal))
-                        .on_press(Msg::Hide(id.clone())),
-                ]
-                .align_y(Alignment::Center),
-            )
-            .padding([0, 8])
-            .width(Length::Fill)
-            .height(18)
-            .style(move |_| container::Style { background: Some(Background::Color(p.signal)), ..Default::default() }),
-        )
-        .on_press(Msg::DragStart(id.clone(), Zone::Body));
-        let grip =
-            mouse_area(container(Space::new()).width(14).height(14).style(move |_| container::Style {
-                background: Some(Background::Color(p.signal)),
-                ..Default::default()
-            }))
-            .on_press(Msg::DragStart(id, Zone::Corner));
-        layers.push(
-            column![strip, Space::new().height(Length::Fill), row![Space::new().width(Length::Fill), grip]].into(),
-        );
-    }
-    mouse_area(stack(layers))
-        .on_enter(Msg::Hover(wid.clone(), true))
-        .on_exit(Msg::Hover(wid, false))
-        .on_scroll(|d| Msg::Scroll(-arrange::scroll_px(d)))
-        .into()
+fn widget_view<'a>(l: &'a Live, p: &'static Palette) -> El<'a, Msg> {
+    mouse_area(card(l, p, true)).on_scroll(|d| Msg::Scroll(-arrange::scroll_px(d))).into()
 }
 
 // ---- subscriptions ----------------------------------------------------------------------
@@ -983,13 +889,6 @@ fn subscription(h: &Host) -> Subscription<Msg> {
     ];
     if h.over != 0.0 || h.band.moving() {
         subs.push(iced::time::every(Duration::from_millis(16)).map(Msg::Band));
-    }
-    if h.drag.is_some() {
-        subs.push(iced::time::every(Duration::from_millis(16)).map(|_| Msg::DragPoll));
-        subs.push(event::listen_with(|e, _, _| match e {
-            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Msg::DragEnd),
-            _ => None,
-        }));
     }
     if h.arranging.is_some() {
         subs.push(event::listen_with(|e, _, _| match e {

@@ -8,8 +8,19 @@
 use serde_json::{Value, json};
 
 /// Tools every model always has.
-pub const CORE: &[&str] =
-    &["reply", "exec", "job_wait", "read_file", "write_file", "edit_file", "plan", "done", "note", "load_skill"];
+pub const CORE: &[&str] = &[
+    "reply",
+    "local_ip",
+    "exec",
+    "job_wait",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "plan",
+    "done",
+    "note",
+    "load_skill",
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Skill {

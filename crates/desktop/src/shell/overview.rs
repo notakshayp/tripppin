@@ -327,6 +327,7 @@ impl Overview {
 }
 
 pub struct Overview {
+    snap_radius: f32,
     pub mode: Mode,
     data: Data,
     names: Vec<String>,
@@ -376,6 +377,7 @@ pub enum Act {
 impl Overview {
     pub fn new(mode: Mode) -> Self {
         Overview {
+            snap_radius: crate::settings::windows::Cfg::load().snap.center_radius(),
             mode,
             data: Data::default(),
             names: load_names(),
@@ -919,6 +921,7 @@ fn tile<'a>(o: &'a Overview, p: &'static Palette, c: &'a Win, i: usize, r: R, a:
     let zone = o.drag.as_ref().filter(|dr| dr.active && dr.addr != c.address).and_then(|dr| dr.hover_win.as_ref());
     let zone = zone.filter(|(a, _)| *a == c.address).map(|(_, z)| *z);
     let (tw, th) = (r.w, r.h);
+    let snap_radius = o.snap_radius;
     let mut layers = stack![body, strip];
     if let Some(z) = zone {
         let (zx, zy, zw, zh) = match z {
@@ -956,7 +959,9 @@ fn tile<'a>(o: &'a Overview, p: &'static Palette, c: &'a Win, i: usize, r: R, a:
     .on_press(Ev::PressWin { addr: c.address.clone(), label: short, from_ws: c.workspace });
     if aim {
         win = win
-            .on_move(move |pt| Ev::HoverWin(Some((addr.clone(), Zone::at(pt.x / tw.max(1.0), pt.y / th.max(1.0))))))
+            .on_move(move |pt| {
+                Ev::HoverWin(Some((addr.clone(), Zone::at(pt.x / tw.max(1.0), pt.y / th.max(1.0), snap_radius))))
+            })
             .on_exit(Ev::HoverWin(None));
     }
     win.into()

@@ -9,9 +9,8 @@ use anyhow::{Context, Result, bail};
 use hwdetect::gguf::{self, ModelShape};
 use hwdetect::serving::{self, Accel, Placement, ServePlan};
 use hwdetect::{Catalog, Tier};
-use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -53,6 +52,7 @@ About this system:
 - Alpine Linux with busybox: commands are the busybox versions, so some GNU flags are missing. Packages: apk \
 (apk search, apk add, apk del, apk upgrade; use the pkg_* tools). Everything is writable; the root is btrfs.
 - Services run under OpenRC: rc-service <name> start|stop|restart, rc-update add|del <name>, rc-status. There is no systemd.
+- For a local IP address use local_ip without arguments. Never call a public IP service for this.
 - Wi-Fi is iwd (iwctl), addresses come from dhcpcd, Bluetooth is bluez (bluetoothctl), audio is pipewire (wpctl), \
 brightness is brightnessctl. The clock is chrony.
 - doas replaces sudo and needs the person's password, which you can't type: install, remove and update packages and \
@@ -95,6 +95,60 @@ pub fn models_dir() -> PathBuf {
     std::env::var_os("TRIPPPIN_MODELS").map_or_else(|| PathBuf::from(MODELS_DIR), PathBuf::from)
 }
 
+/// Shared with the system model service. Applied when it next starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ResourceMode {
+    Eco,
+    #[default]
+    Balanced,
+    Performance,
+}
+
+impl ResourceMode {
+    pub fn current() -> Self {
+        match fs::read_to_string(models_dir().join("resource-mode")).unwrap_or_default().trim() {
+            "eco" => Self::Eco,
+            "performance" => Self::Performance,
+            _ => Self::Balanced,
+        }
+    }
+
+    pub fn save(self) -> Result<()> {
+        let dir = models_dir();
+        fs::create_dir_all(&dir)?;
+        let tmp = dir.join(format!(".resource-mode-{}", std::process::id()));
+        let mut file = File::create_new(&tmp)?;
+        let mode = match self {
+            Self::Eco => "eco",
+            Self::Balanced => "balanced",
+            Self::Performance => "performance",
+        };
+        writeln!(file, "{mode}")?;
+        fs::rename(tmp, dir.join("resource-mode"))?;
+        Ok(())
+    }
+
+    pub fn voice_threads(self, physical: usize) -> usize {
+        physical.clamp(
+            1,
+            match self {
+                Self::Eco => 2,
+                Self::Balanced => 3,
+                Self::Performance => 6,
+            },
+        )
+    }
+
+    fn threads(self, logical: usize) -> u32 {
+        let desired = match self {
+            Self::Eco => logical.div_ceil(4),
+            Self::Balanced => logical.div_ceil(2).saturating_sub(1),
+            Self::Performance => logical.saturating_sub(2),
+        };
+        desired.max(1) as u32
+    }
+}
+
 fn installed(dir: &Path, tier: &Tier) -> bool {
     fs::metadata(dir.join(&tier.file)).is_ok_and(|m| m.len() == tier.size_bytes)
 }
@@ -108,7 +162,7 @@ pub fn active_tier<'a>(catalog: &'a Catalog, dir: &Path) -> Option<&'a Tier> {
     chosen
         .filter(|t| installed(dir, t))
         .or(recommended.filter(|t| installed(dir, t)))
-        .or_else(|| catalog.tiers.iter().find(|t| installed(dir, t)))
+        .or_else(|| catalog.tiers.iter().find(|t| !t.id.starts_with("custom-") && installed(dir, t)))
 }
 
 /// Remembers which local model to run (`tripppin-llm` picks it up when it restarts).
@@ -199,8 +253,17 @@ pub fn parse_endpoint(text: &str) -> Option<Endpoint> {
 }
 
 thread_local! {
+    static LOCAL_ONLY:std::cell::Cell<bool>= const {std::cell::Cell::new(false)};
     /// This thread's agent was handed to another model for the rest of its run.
     static OVERRIDE: std::cell::RefCell<Option<Endpoint>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Keep speech and other private turns local even when a remote endpoint is configured.
+pub fn set_local_only(on: bool) {
+    LOCAL_ONLY.set(on);
+}
+pub fn local_only() -> bool {
+    LOCAL_ONLY.get()
 }
 
 /// Points this thread's requests at `e` instead of the saved choice (`None` to go back).
@@ -210,6 +273,9 @@ pub fn set_override(e: Option<Endpoint>) {
 
 /// The other server, when one is set; `None` means the model on this computer.
 pub fn endpoint() -> Option<Endpoint> {
+    if local_only() {
+        return None;
+    }
     if let Some(e) = OVERRIDE.with(|o| o.borrow().clone()) {
         return Some(e);
     }
@@ -219,6 +285,9 @@ pub fn endpoint() -> Option<Endpoint> {
 /// The bigger model a stuck local one hands its task to (`~/.config/tripppin/ai-escalate`, the
 /// same format as `ai`), when one is set up.
 pub fn escalation() -> Option<Endpoint> {
+    if local_only() {
+        return None;
+    }
     parse_endpoint(&fs::read_to_string(endpoint_file().with_file_name("ai-escalate")).ok()?)
 }
 
@@ -357,6 +426,7 @@ pub fn pull(tier_id: Option<&str>) -> Result<()> {
         }
     };
     if installed(&models_dir(), tier) {
+        crate::models::verify_file(&models_dir().join(&tier.file), tier.size_bytes, &tier.sha256)?;
         println!("{} is already installed.", tier.model);
         return Ok(());
     }
@@ -401,77 +471,11 @@ pub fn is_installed(tier: &Tier) -> bool {
 /// Downloads `tier`'s model (resuming), checks its checksum and moves it into place.
 /// `on_progress` gets bytes done, bytes in all and the rate in bytes per second, a few times a second.
 pub fn pull_tier(tier: &Tier, on_progress: &mut dyn FnMut(u64, u64, f64)) -> Result<()> {
-    let dir = models_dir();
-    fs::create_dir_all(&dir).with_context(|| format!("can't create {}. Try again with sudo.", dir.display()))?;
-    let dest = dir.join(&tier.file);
-    if installed(&dir, tier) {
-        return Ok(());
-    }
-    let part = dir.join(format!("{}.part", tier.file));
-    download(&tier.url, &part, tier.size_bytes, on_progress)?;
-    let actual = sha256_file(&part)?;
-    if actual != tier.sha256 {
-        fs::remove_file(&part).ok();
-        bail!(
-            "checksum mismatch for {} (expected {}, got {actual}). The download was deleted; run it again.",
-            tier.file,
-            tier.sha256
-        );
-    }
-    fs::rename(&part, &dest)?;
-    Ok(())
-}
-
-fn download(url: &str, part: &Path, total: u64, on_progress: &mut dyn FnMut(u64, u64, f64)) -> Result<()> {
-    let have = fs::metadata(part).map_or(0, |m| m.len());
-    if have >= total {
-        return Ok(());
-    }
-    let mut req = http().get(url);
-    if have > 0 {
-        req = req.header("Range", &format!("bytes={have}-"));
-    }
-    let mut resp = req.call().with_context(|| format!("downloading {url}"))?;
-    // A server that ignores Range sends the whole file again; start over in that case.
-    let resumed = resp.status().as_u16() == 206;
-    let mut file = if resumed { OpenOptions::new().append(true).open(part)? } else { File::create(part)? };
-    let mut done = if resumed { have } else { 0 };
-    let mut reader = resp.body_mut().as_reader();
-    let mut buf = vec![0u8; 1 << 20];
-    let (start, mut last) = (Instant::now(), Instant::now() - Duration::from_secs(1));
-    let start_bytes = done;
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+    crate::models::download(tier, &AtomicBool::new(false), &mut |event| {
+        if let crate::models::Progress::Downloading(done, total, rate) = event {
+            on_progress(done, total, rate);
         }
-        file.write_all(&buf[..n])?;
-        done += n as u64;
-        if last.elapsed() >= Duration::from_millis(250) {
-            last = Instant::now();
-            on_progress(done, total, (done - start_bytes) as f64 / start.elapsed().as_secs_f64().max(0.001));
-        }
-    }
-    file.sync_all()?;
-    on_progress(done, total, 0.0);
-    if done != total {
-        bail!("download stopped at {done} of {total} bytes; run the command again to resume");
-    }
-    Ok(())
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut hasher = Sha256::new();
-    let mut file = File::open(path)?;
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    })
 }
 
 /// How to run `tier` on this machine: placement, context and caches sized from its memory
@@ -482,7 +486,10 @@ pub fn serve_plan(tier: &Tier, model_path: &Path) -> ServePlan {
 
 /// `serve_plan`, or with `gpu` false the plan for the processor alone.
 fn plan_for(tier: &Tier, model_path: &Path, gpu: bool) -> ServePlan {
-    let (memory, accel) = match hwdetect::detect() {
+    let hw = hwdetect::detect();
+    let mode = ResourceMode::current();
+    let threads = hw.as_ref().ok().map(|hw| mode.threads(hw.cpu.threads));
+    let (memory, accel) = match hw {
         Ok(hw) if gpu => (hw.memory_bytes, Accel::from_hardware(&hw, hwdetect::igpu_pool_bytes())),
         Ok(hw) => (hw.memory_bytes, Accel::None),
         // Off Linux (tests, a Mac): assume a 16 GB machine without a GPU.
@@ -494,7 +501,12 @@ fn plan_for(tier: &Tier, model_path: &Path, gpu: bool) -> ServePlan {
     });
     // What's free right now, not what the machine has: a browser open next to the model shrinks the context.
     let memory_now = hwdetect::mem_available().map_or(memory, |avail| serving::effective_memory(memory, avail));
-    let wanted = tier.context.min(context_cap(&dir_of(model_path)).unwrap_or(u32::MAX));
+    let cap = match mode {
+        ResourceMode::Eco => serving::MIN_CONTEXT,
+        ResourceMode::Balanced if memory_now <= 16 << 30 && !matches!(accel, Accel::Dedicated { .. }) => 16384,
+        _ => u32::MAX,
+    };
+    let wanted = tier.context.min(cap).min(context_cap(&dir_of(model_path)).unwrap_or(u32::MAX));
     let mut plan = serving::plan(memory_now, accel, &shape, tier.size_bytes, wanted);
     if wanted < serving::MIN_CONTEXT {
         plan.context = wanted;
@@ -502,7 +514,12 @@ fn plan_for(tier: &Tier, model_path: &Path, gpu: bool) -> ServePlan {
     if memory_now < memory {
         plan.idle_secs = 120;
     }
-    plan.threads = hwdetect::detect().ok().and_then(|hw| serving::inference_threads(hw.cpu.threads));
+    plan.threads = threads;
+    plan.idle_secs = plan.idle_secs.min(match mode {
+        ResourceMode::Eco => 60,
+        ResourceMode::Balanced => 180,
+        ResourceMode::Performance => 600,
+    });
     plan
 }
 
@@ -580,7 +597,7 @@ pub fn server_args(model_path: &Path, plan: &ServePlan) -> Vec<String> {
         plan.idle_secs.to_string(),
     ];
     if let Some(t) = plan.threads {
-        args.extend(["--threads".to_string(), t.to_string()]);
+        args.extend(["--threads".to_string(), t.to_string(), "--threads-batch".to_string(), t.to_string()]);
     }
     match plan.placement {
         // Leave every GPU alone (llvmpipe, Mesa's software Vulkan, would otherwise count as one).
@@ -603,6 +620,7 @@ pub fn serve() -> Result<()> {
     let dir = models_dir();
     let tier = active_tier(&catalog, &dir).context("no model is installed yet. Run: trip model pull")?;
     let path = dir.join(&tier.file);
+    crate::models::verify_file(&path, tier.size_bytes, &tier.sha256)?;
     // A GPU that couldn't run a model before (the service notes it) runs it on the processor.
     let plan = plan_for(tier, &path, !dir.join(GPU_FAILED).exists());
     let bin = std::env::var("TRIPPPIN_LLAMA_SERVER").unwrap_or_else(|_| LLAMA_SERVER.to_string());
@@ -1508,6 +1526,24 @@ mod tests {
     }
 
     #[test]
+    fn local_only_takes_precedence() {
+        set_override(Some(Endpoint::default()));
+        set_local_only(true);
+        assert!(endpoint().is_none() && escalation().is_none());
+        set_local_only(false);
+        assert!(endpoint().is_some());
+        set_override(None);
+    }
+    #[test]
+    fn desktop_thread_budget() {
+        assert_eq!(ResourceMode::Balanced.threads(12), 5);
+        assert_eq!(ResourceMode::Eco.threads(12), 3);
+        assert_eq!(ResourceMode::Performance.threads(12), 10);
+        assert_eq!(ResourceMode::Balanced.voice_threads(6), 3);
+        assert_eq!(ResourceMode::Eco.threads(1), 1);
+    }
+
+    #[test]
     fn server_stays_local_and_uses_the_planned_context() {
         let args = server_args(Path::new("/m/x.gguf"), &plan_for(Placement::Gpu { margin_mib: 2048 }, 32768));
         let joined = args.join(" ");
@@ -1567,7 +1603,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let f = dir.join("abc");
         fs::write(&f, b"abc").unwrap();
-        assert_eq!(sha256_file(&f).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        crate::models::verify_file(&f, 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").unwrap();
         fs::remove_dir_all(&dir).ok();
     }
 

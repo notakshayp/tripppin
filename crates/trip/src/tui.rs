@@ -847,6 +847,25 @@ impl Drop for Terminal {
 }
 
 impl Ui for Terminal {
+    fn confirm(&mut self, _label: &str, detail: &str, req: &crate::tools::Confirm) -> crate::tools::Decision {
+        use crate::tools::Decision;
+        if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+            return Decision::Deny;
+        }
+        // Keep the ticker from overwriting the action while it is being reviewed.
+        let _guard = self.screen();
+        eprintln!(
+            "\n{}\n{}\nType yes to allow this once, or press Enter to decline.",
+            req.title.escape_debug(),
+            detail.escape_debug()
+        );
+        let mut answer = String::new();
+        if io::stdin().read_line(&mut answer).is_ok() && answer.trim() == "yes" {
+            Decision::Allow
+        } else {
+            Decision::Deny
+        }
+    }
     fn text(&mut self, piece: &str) {
         self.screen().text(piece);
     }

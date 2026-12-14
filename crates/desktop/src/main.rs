@@ -46,8 +46,14 @@ enum What {
         /// Open a "NEW WIDGET" chat that builds a desktop widget from a description.
         #[arg(long)]
         widget: bool,
+        /// Open a fresh prompt without disturbing unfinished chats.
+        #[arg(long, conflicts_with_all = ["widget", "prompt", "chat"])]
+        quick: bool,
+        /// Read a private draft from stdin and wait for review. Never auto-submit.
+        #[arg(long, conflicts_with_all = ["widget", "prompt", "chat", "quick"])]
+        draft_stdin: bool,
         /// Open this saved chat (a session id), following it live if it is still working.
-        #[arg(long, value_name = "SESSION")]
+        #[arg(long, value_name = "SESSION", conflicts_with_all = ["widget", "prompt"])]
         chat: Option<String>,
     },
     /// Trippers: your own agents, run by hand or on a schedule.
@@ -122,7 +128,18 @@ fn main() -> anyhow::Result<()> {
         shot::set(path);
     }
     match cli.what {
-        What::Ask { prompt, widget, chat } => ask::run(prompt, widget, chat),
+        What::Ask { prompt, widget, chat, quick, draft_stdin } => {
+            let draft = if draft_stdin {
+                use std::io::Read;
+                let mut text = String::new();
+                std::io::stdin().take(65537).read_to_string(&mut text)?;
+                anyhow::ensure!(text.len() <= 65536, "Draft exceeds 64 KiB");
+                Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
+            } else {
+                None
+            };
+            ask::run(prompt, widget, chat, quick, draft)
+        }
         What::Trippers { id } => trippers::run(id),
         What::Files { path } => files::run(path.as_deref()),
         What::Apps { query } => apps::run(query),

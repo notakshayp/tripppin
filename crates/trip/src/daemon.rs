@@ -72,9 +72,21 @@ pub enum Request {
         env: Vec<(String, String)>,
     },
     /// Follow a running session's events.
-    Attach { session: String },
+    Attach {
+        session: String,
+    },
+    Pause {
+        session: String,
+        on: bool,
+    },
+    Steer {
+        session: String,
+        text: String,
+    },
     /// One question, no tools (`trip ask`).
-    Ask { text: String },
+    Ask {
+        text: String,
+    },
     /// The ids of the sessions running now.
     Status,
     /// Run a Tripper now. tripd answers `started` and the run carries on without the client.
@@ -190,6 +202,8 @@ fn send_line<T: Serialize>(s: &mut UnixStream, v: &T) -> bool {
 /// A task running in tripd, and who is watching it.
 #[derive(Default)]
 struct Run {
+    paused: AtomicBool,
+    steering: Mutex<Vec<String>>,
     cancel: Arc<AtomicBool>,
     subs: Mutex<Vec<UnixStream>>,
     decide: Mutex<Option<Sender<Decision>>>,
@@ -238,6 +252,15 @@ struct Broadcast {
 }
 
 impl Ui for Broadcast {
+    fn checkpoint(&mut self) -> Vec<String> {
+        if self.run.paused.load(Ordering::Acquire) {
+            self.waiting("Paused");
+            while self.run.paused.load(Ordering::Acquire) && !self.run.cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        std::mem::take(&mut *self.run.steering.lock().unwrap_or_else(|e| e.into_inner()))
+    }
     fn text(&mut self, piece: &str) {
         self.run.broadcast(&Event::Text { text: piece.into() });
     }
@@ -353,6 +376,12 @@ pub fn serve() -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    // Protect existing histories, run logs, and metadata before accepting any clients.
+    if let Some(state) = session::dir().parent() {
+        session::private_dir(state)?;
+    }
+    session::private_dir(&crate::trippers::dir())?;
+    session::private_dir(&crate::paths::config_dir())?;
     let listener = UnixListener::bind(&path)?;
     crate::paths::private(&path);
     if let Ok(mut env) = ENV.write() {
@@ -360,7 +389,11 @@ pub fn serve() -> Result<()> {
     }
     crate::diag::log("tripd", "INFO", "listening", &path.to_string_lossy());
     retire_when_upgraded(path);
-    std::thread::spawn(schedule_trippers);
+    // An isolated preview daemon shares the signed system scheduler.
+    // Never execute scheduled jobs twice during side-by-side testing.
+    if !(std::env::var_os("TRIPPPIN_AGENT_SOCK").is_some() && std::env::var_os("TRIPPPIN_MANUAL_ONLY").is_some()) {
+        std::thread::spawn(schedule_trippers);
+    }
     for stream in listener.incoming().flatten() {
         std::thread::spawn(move || {
             if let Err(e) = client(stream) {
@@ -369,6 +402,15 @@ pub fn serve() -> Result<()> {
         });
     }
     Ok(())
+}
+
+fn active_run(sid: &str) -> Result<Arc<Run>> {
+    runs()
+        .lock()
+        .map_err(|_| anyhow!("tasks unavailable"))?
+        .get(sid)
+        .cloned()
+        .ok_or_else(|| anyhow!("session is not running"))
 }
 
 fn client(stream: UnixStream) -> Result<()> {
@@ -391,6 +433,26 @@ fn client(stream: UnixStream) -> Result<()> {
                     &Event::Done { ok: false, answer: String::new(), error: format!("{e:#}"), stats: None },
                 ),
             };
+            Ok(())
+        }
+        Request::Pause { session, on } => {
+            let r = active_run(&session)?;
+            r.paused.store(on, Ordering::Release);
+            send_line(&mut out, &Event::Started { session });
+            Ok(())
+        }
+        Request::Steer { session, text } => {
+            if text.trim().is_empty() || text.len() > 8192 {
+                bail!("invalid steering message");
+            }
+            let r = active_run(&session)?;
+            let mut pending = r.steering.lock().map_err(|_| anyhow!("steering unavailable"))?;
+            if pending.len() >= 8 {
+                bail!("steering queue full");
+            }
+            pending.push(text);
+            drop(pending);
+            send_line(&mut out, &Event::Started { session });
             Ok(())
         }
         Request::Status => {
@@ -457,7 +519,10 @@ fn start(id: Option<&str>, source: &str, text: &str, mut client: UnixStream) -> 
     {
         bail!("that chat is already working on something");
     }
-    let mut s = id.and_then(session::load).unwrap_or_else(|| Session::new(source));
+    let mut s = match id {
+        Some(sid) => session::load(sid).ok_or_else(|| anyhow!("this conversation is no longer available"))?,
+        None => Session::new(source),
+    };
     s.ask(text);
     s.save();
     let (tx, rx) = channel();
@@ -524,9 +589,10 @@ fn start_tripper(id: &str, trigger: &str) -> Result<String> {
     let started = crate::timex::unix_now();
     let file = crate::trippers::run_file(&t, &s.id, started);
     if let Some(d) = file.parent() {
-        std::fs::create_dir_all(d)?;
+        session::private_dir(d)?;
     }
-    let mut log = std::fs::File::create(&file)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut log = std::fs::File::options().write(true).create_new(true).mode(0o600).open(&file)?;
     writeln!(log, "{}", crate::trippers::header(&s.id, trigger, started))?;
     let (tx, rx) = channel();
     let run = Arc::new(Run {
@@ -625,7 +691,13 @@ fn connect() -> Option<UnixStream> {
     }
     // Where the tripd service is installed it respawns within a second or two (after an
     // upgrade, say): wait for it rather than start a second copy.
-    let wait = if std::path::Path::new("/run/openrc/started/tripd").exists() { 4 } else { 0 };
+    let wait = if std::env::var_os("TRIPPPIN_AGENT_SOCK").is_none()
+        && std::path::Path::new("/run/openrc/started/tripd").exists()
+    {
+        4
+    } else {
+        0
+    };
     let t = Instant::now();
     loop {
         if let Ok(s) = UnixStream::connect(&path) {
@@ -671,6 +743,28 @@ pub fn running() -> Vec<String> {
         Ok(Event::Status { running }) => running,
         _ => Vec::new(),
     }
+}
+
+fn control(req: Request) -> Result<()> {
+    let mut s = UnixStream::connect(socket_path())?;
+    s.set_read_timeout(Some(Duration::from_millis(750)))?;
+    if !send_line(&mut s, &req) {
+        bail!("could not send the request");
+    }
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line)?;
+    if !matches!(serde_json::from_str(&line), Ok(Event::Started { .. })) {
+        bail!("task unavailable or already finished");
+    }
+    Ok(())
+}
+
+/// Pause between actions. An in-flight system operation keeps running.
+pub fn pause(sid: &str, on: bool) -> Result<()> {
+    control(Request::Pause { session: sid.into(), on })
+}
+pub fn steer(sid: &str, text: &str) -> Result<()> {
+    control(Request::Steer { session: sid.into(), text: text.into() })
 }
 
 /// Runs a Tripper now in tripd (started if need be); returns its session id. The run goes on

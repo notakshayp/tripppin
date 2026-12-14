@@ -4,6 +4,14 @@
 mkdir -p /etc/iwd && cp /usr/share/tripppin/iwd-main.conf /etc/iwd/main.conf
 # Models are downloaded by the person (a wheel member), the service reads them.
 getent group wheel >/dev/null 2>&1 || addgroup -S wheel 2>/dev/null
+# Keep untrusted model parsing out of the root process.
+id tripllm >/dev/null 2>&1 || adduser -S -D -H -h /var/cache/tripllm -s /sbin/nologin tripllm
+for group in video render; do
+    getent group "$group" >/dev/null && addgroup tripllm "$group" 2>/dev/null || true
+done
+mkdir -p /var/cache/tripllm
+chown tripllm /var/cache/tripllm
+chmod 700 /var/cache/tripllm
 mkdir -p /var/lib/tripppin/models
 chown root:wheel /var/lib/tripppin /var/lib/tripppin/models
 chmod 2775 /var/lib/tripppin /var/lib/tripppin/models

@@ -1,7 +1,19 @@
 //! Soft springs for everything that moves: a value chases its target with a little give and
 //! settles in about 300 ms, so motion feels physical rather than timed.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
+
+static MOTION: AtomicUsize = AtomicUsize::new(0);
+
+/// Updated by the existing appearance watcher in each desktop app.
+pub fn set_motion(mode: usize) {
+    MOTION.store(mode.min(2), Ordering::Relaxed);
+}
+
+pub fn reduced() -> bool {
+    MOTION.load(Ordering::Relaxed) != 0
+}
 
 /// Stiffness and damping tuned to settle in ~300 ms with a slight, soft overshoot.
 const STIFFNESS: f32 = 210.0;
@@ -55,6 +67,24 @@ impl Spring {
 
     /// Advances to `now` in small fixed steps (stable at any frame rate).
     pub fn tick(&mut self, now: Instant) {
+        match MOTION.load(Ordering::Relaxed) {
+            2 => {
+                self.set(self.target);
+                return;
+            }
+            1 => {
+                // Critically damped approach. Do not carry overshoot into quick mode.
+                let dt = self.last.map_or(1.0 / 60., |last| now.duration_since(last).as_secs_f32());
+                self.last = Some(now);
+                self.velocity = 0.;
+                self.value += (self.target - self.value) * (1. - (-36. * dt).exp());
+                if !self.moving() {
+                    self.set(self.target);
+                }
+                return;
+            }
+            _ => {}
+        }
         let dt = self.last.map_or(1.0 / 60.0, |l| now.duration_since(l).as_secs_f32()).min(0.1);
         self.last = Some(now);
         let mut left = dt;

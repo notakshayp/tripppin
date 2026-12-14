@@ -85,6 +85,14 @@ pub fn recommended() -> &'static Voice {
     hwdetect::detect().map_or_else(|_| recommend(0.0), |hw| recommend(hw.memory_gib()))
 }
 
+pub fn verify(path: &Path) -> Result<()> {
+    let v = VOICES
+        .iter()
+        .find(|v| path.file_name() == Some(std::ffi::OsStr::new(v.file)))
+        .ok_or_else(|| anyhow::anyhow!("Unknown speech model. Select a verified model in Settings."))?;
+    models::verify_file(path, v.size_bytes, v.sha256)
+}
+
 pub fn dir() -> PathBuf {
     model::models_dir().join("whisper")
 }
@@ -160,6 +168,7 @@ pub fn choose(v: &Voice) -> Result<()> {
     if !have(&dir, v) {
         bail!("{} isn't downloaded yet.", v.label);
     }
+    verify(&dir.join(v.file))?;
     fs::write(dir.join("chosen"), v.file).map_err(|e| models::not_allowed(e, &dir))
 }
 

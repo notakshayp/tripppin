@@ -109,7 +109,7 @@ pub fn ctl_view<'a>(wm: &'a Wm, w: &'a Win, p: &'static Palette) -> El<'a, Ev> {
 }
 
 /// While a drag is up: an edge bar when the pointer is on a screen edge (the window goes to
-/// another desktop), else an outline round the dragged window, whose layout is already live.
+/// another desktop), else a translucent preview of the split. Only a drop moves the actual windows.
 pub fn drop_view<'a>(wm: &'a Wm, p: &'static Palette) -> El<'a, Ev> {
     let Some(d) = &wm.drag else { return Space::new().into() };
     let sig = p.signal;
@@ -135,10 +135,14 @@ pub fn drop_view<'a>(wm: &'a Wm, p: &'static Palette) -> El<'a, Ev> {
             container(bar).width(Length::Fill).align_x(if d.edge < 0 { Alignment::Start } else { Alignment::End });
         return iced::widget::stack![bar, label].into();
     }
-    let Some(w) = d.live.as_ref().and_then(|_| wm.win(&d.src)) else { return Space::new().into() };
-    let (x, y) = ((w.at.0 - wm.f.mon.x) as f32, (w.at.1 - wm.f.mon.y) as f32);
-    let frame = container(Space::new()).width(w.size.0 as f32).height(w.size.1 as f32).style(move |_| {
-        container::Style { border: Border { color: sig, width: 2.0, radius: 0.0.into() }, ..Default::default() }
+    let Some(w) = d.target.as_deref().and_then(|id| wm.win(id)) else { return Space::new().into() };
+    let (dx, dy, width, height) = d.zone.projection(w.size.0 as f32, w.size.1 as f32);
+    let (x, y) = ((w.at.0 - wm.f.mon.x) as f32 + dx, (w.at.1 - wm.f.mon.y) as f32 + dy);
+    let label = container(kit::mono(d.zone.word(), 12., p.on_signal)).padding([6, 10]).style(move |_| fill(sig));
+    let frame = container(label).center_x(width).center_y(height).style(move |_| container::Style {
+        background: Some(Background::Color(Color { a: 0.14, ..sig })),
+        border: Border { color: sig, width: 2.0, radius: 0.0.into() },
+        ..Default::default()
     });
     pin(frame).x(x).y(y).width(Length::Fill).height(Length::Fill).into()
 }

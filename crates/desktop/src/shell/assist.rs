@@ -10,21 +10,21 @@ use iced::widget::{Space, column, container, mouse_area, row, text};
 use iced::{Alignment, Background, Color, Length, Padding};
 use std::collections::HashMap;
 
-/// How long Super is held before the list appears.
-pub const HOLD: std::time::Duration = std::time::Duration::from_millis(400);
-
 pub struct Group {
     pub name: &'static str,
     pub rows: Vec<(String, String)>,
 }
 
-/// Whether Settings -> Keyboard and mouse has Shortcut assist on (it is by default).
-pub fn enabled() -> bool {
-    std::fs::read_to_string(trip::paths::config_dir().join("input.json"))
+/// Read once per press. A disabled guide never arms a timer.
+pub fn hold() -> Option<std::time::Duration> {
+    let input = std::fs::read_to_string(trip::paths::config_dir().join("input.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v["shortcut_assist"].as_bool())
+        .unwrap_or_default();
+    input["shortcut_assist"]
+        .as_bool()
         .unwrap_or(true)
+        .then(|| std::time::Duration::from_millis(input["assist_ms"].as_u64().unwrap_or(800).clamp(400, 2000)))
 }
 
 /// The groups of Super combos in the image's config and the person's own.

@@ -68,6 +68,10 @@ fn server(turns: Vec<Turn>) -> (String, Arc<Mutex<Vec<Value>>>) {
 struct Quiet;
 
 impl Ui for Quiet {
+    // These fixture scripts operate on explicitly created test data.
+    fn confirm(&mut self, _: &str, _: &str, _: &trip::tools::Confirm) -> trip::tools::Decision {
+        trip::tools::Decision::Allow
+    }
     fn text(&mut self, _: &str) {}
     fn step(&mut self, _: &str, _: &str) {}
     fn output(&mut self, _: &str) {}

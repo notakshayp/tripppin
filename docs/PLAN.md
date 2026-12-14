@@ -34,6 +34,15 @@ Reordered on 2026-11-20: the AI comes before the desktop. The AI shell runs in a
 | M8 | Installer | Five-minute install, our own UI | |
 | M9 | Public beta | Download from trippp.in | |
 
+## Desktop and voice preview (2026-12-14)
+
+- Ask routes deep links separately from dictation. Super+Space starts a question. The desktop adds edge drop targets, a configurable shortcut guide and quieter widget controls.
+- The harness accepts steering at action boundaries, checks tool grants and tracks progress. Voice reuses Whisper, speaks via eSpeak NG and supports optional personal wake phrase enrollment. Memory is user-edited.
+- The local preview passed 483 tests with one ignored, Clippy and cargo-deny. The Alpine release binaries ran on a Ryzen 5625U laptop with 16 GB. Narrow windows rendered and two fixture sessions reopened in the requested order.
+- [ ] Verify real microphone interruption, wake misses and false triggers, resource use under load, physical key release and drag targets.
+- [ ] Check the signed upgrade and fresh ISO, including fonts, model service permissions and release manifests. Archive the resolved APK inventory with each release.
+- [ ] Evaluate expressive speech and native duplex under a measured CPU budget. Do not enable unattended learning from conversations.
+
 ## M0: Foundations
 
 - [x] Cargo workspace (`crates/*`), Apache-2.0 license, rustfmt config

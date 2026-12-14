@@ -8,6 +8,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -53,7 +54,7 @@ fn log_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
     let dir = base.join("tripppin/jobs");
-    std::fs::create_dir_all(&dir).ok()?;
+    crate::session::private_dir(&dir).ok()?;
     Some(dir)
 }
 
@@ -108,8 +109,11 @@ pub fn start(command: &str, foreground: bool) -> Result<usize, String> {
         .envs(crate::daemon::session_env())
         .spawn()
         .map_err(|e| format!("couldn't start bash: {e}"))?;
-    let log = log_dir().map(|d| d.join(format!("{}-{id}.log", std::process::id())));
-    let file = log.as_ref().and_then(|p| File::create(p).ok()).map(|f| Arc::new(Mutex::new(f)));
+    let log = log_dir().map(|d| d.join(format!("{}-{}-{id}.log", crate::session::now_secs(), std::process::id())));
+    let file = log
+        .as_ref()
+        .and_then(|p| File::options().write(true).create_new(true).mode(0o600).open(p).ok())
+        .map(|f| Arc::new(Mutex::new(f)));
     let output = Arc::new(Mutex::new(Output { total: 0, tail: VecDeque::new() }));
     let streams: Vec<Box<dyn Read + Send>> = [
         child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),
