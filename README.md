@@ -22,16 +22,16 @@ Tell your computer what you want, in your own words. It shows you each step, ask
 
 A Linux with its own desktop and an AI that runs on your computer. Free and open source.
 
-## Why it looks like this
+## Desktop design
 
-I love [Teenage Engineering](https://teenage.engineering). Their things feel like instruments: every button is labelled, nothing is there just to decorate, and it's still fun. I borrowed that, along with the look of blueprints and printed manuals.
+The desktop uses a plain warm background, Inter type and flat icons. Light and dark themes use the same layout. Mint highlights the current action and red marks destructive actions. Existing appearance settings stay available.
 
-- **Grid paper and thin lines.** Square corners. No glass, no gradients.
-- **One loud colour.** Orange means it needs you. Green is the AI.
-- **Big words** for the one thing that matters on each screen.
-- **Calm motion.** Things draw themselves into place. Nothing bounces.
+- Give the main value or action the most space. Use sentence case and keep secondary details quiet.
+- Leave room between widgets. Avoid nested panels, heavy borders and repeated titles.
+- Show the proposed tile position during a drag. Move the window on release.
+- Keep controls usable at narrow widths. Provide tooltips for icon actions.
 
-I designed the lock screen first. Everything else, this page included, follows it.
+See [the widget design guide](docs/WIDGET-DESIGN.md) for the same conventions in generated widgets.
 
 ## Try it
 

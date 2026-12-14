@@ -4,7 +4,7 @@
 use super::chart;
 use crate::kit::{self, El, Key};
 use crate::theme::Caps;
-use crate::theme::{Palette, T_BODY, T_SMALL, label_bold, label_font, ui, ui_bold};
+use crate::theme::{Palette, T_BODY, T_SMALL, label_font, ui, ui_bold};
 use iced::widget::{Space, canvas, column, container, row, text, text_input};
 use iced::{Alignment, Background, Color, Length};
 use serde_json::Value;
@@ -94,9 +94,24 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
         }
         Body::Label { text: t, size, tone, mono } => {
             let c = tone_color(tone_of(tone, sc), p);
+            let value = t.text(sc);
+            // A time readout can use the width of its own tile without changing other metrics.
+            if matches!(size, Size::Huge)
+                && value.len() == 5
+                && value.as_bytes()[2] == b':'
+                && value.bytes().enumerate().all(|(i, b)| i == 2 || b.is_ascii_digit())
+            {
+                return iced::widget::responsive(move |bounds| {
+                    let size = (bounds.width / 3.25).min(bounds.height / 1.25).clamp(24., 120.);
+                    text(value.clone()).font(ui_bold()).size(size).color(c).into()
+                })
+                .width(Length::Fill)
+                .height(92)
+                .into();
+            }
             let face = if *mono { crate::theme::code_font() } else { ui() };
             let big = matches!(size, Size::Big | Size::Huge);
-            text(if *mono { t.text(sc).caps() } else { t.text(sc) })
+            text(if *mono { value.caps() } else { value })
                 .font(if big && !*mono { ui_bold() } else { face })
                 .size(px(*size))
                 .color(c)
@@ -109,17 +124,11 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
             if let Some(u) = unit {
                 v = v.push(text(crate::theme::shown(u.text(sc))).font(label_font()).size(T_SMALL).color(p.muted));
             }
-            column![kit::label(label.text(sc), p), v].spacing(6).into()
+            column![text(label.text(sc)).font(ui()).size(T_SMALL).color(p.muted), v].spacing(7).into()
         }
         Body::Badge { text: t, tone } => {
             let c = tone_color(tone_of(tone, sc), p);
-            container(text(t.text(sc).caps()).font(label_bold()).size(11.0).color(c))
-                .padding([2, 8])
-                .style(move |_| container::Style {
-                    border: iced::Border { color: c, width: 1.0, radius: 6.0.into() },
-                    ..Default::default()
-                })
-                .into()
+            text(t.text(sc)).font(ui_bold()).size(12.0).color(c).into()
         }
         Body::Bar { label, value, max, warn, bad } => {
             let v = num(&value.eval(sc)).unwrap_or(0.0);

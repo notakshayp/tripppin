@@ -503,21 +503,6 @@ fn card<'a>(a: &'a App, c: &'a Card, narrow: bool, p: &'static Palette) -> El<'a
         .into()
 }
 
-/// The plain list row that makes a new Tripper.
-fn new_card<'a>(p: &'static Palette) -> El<'a, Msg> {
-    button(
-        row![kit::icon(kit::Icon::Plus, 15.0, p.signal), kit::label("Create agent", p)]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .padding(Padding::from([12, 4])),
-    )
-    .width(Length::Fill)
-    .padding(0)
-    .style(|_, _| button::Style::default())
-    .on_press(Msg::New)
-    .into()
-}
-
 fn header<'a>(title: &str, count: String, back: bool, a: &App, p: &'static Palette) -> El<'a, Msg> {
     let mut r = row![].spacing(10).align_y(Alignment::Center);
     if back {
@@ -525,33 +510,48 @@ fn header<'a>(title: &str, count: String, back: bool, a: &App, p: &'static Palet
     }
     let title = kit::ellipsize(title, if kit::compact() { 18 } else { 28 });
     r = r.push(text(title).font(theme::ui_bold()).size(theme::T_H2).color(p.text));
-    if !kit::compact() {
+    if !kit::compact() && !a.cards.is_empty() {
         r = r.push(kit::mono(count, theme::T_LABEL, p.muted));
     }
     r = r.push(Space::new().width(Length::Fill));
     if !a.status.is_empty() {
         r = r.push(kit::label_c(kit::ellipsize(&a.status, 80), p.signal));
     }
-    if !back {
+    if !back && !a.cards.is_empty() {
         r = r.push(kit::ikey(kit::Icon::Plus, "New", Key::Solid, Some(Msg::New), p));
     }
     // The window strip slides down over the top right corner: keep it clear.
     if !kit::compact() {
         r = r.push(kit::strip_room());
     }
-    column![container(r).padding(Padding::from([14, 22])), kit::rule(p.line_strong)].into()
+    container(r).padding(Padding::from([20, 24])).into()
 }
 
 fn grid<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     let n = a.cards.len();
     let scheduled = a.cards.iter().filter(|c| !matches!(c.t.schedule(), trippers::Schedule::Manual)).count();
-    let head = header("Trippers", format!("{n} AGENTS · {scheduled} SCHEDULED"), false, a, p);
+    let head = header("Trippers", format!("{n} total · {scheduled} scheduled"), false, a, p);
+    if a.cards.is_empty() {
+        let empty = column![
+            kit::icon(kit::Icon::Widgets, 36., p.signal),
+            kit::heading("Create your first Tripper", 24., p),
+            text("Give it a task to run on demand or on a schedule.")
+                .font(theme::ui())
+                .size(16)
+                .color(p.muted)
+                .center(),
+            kit::ikey(kit::Icon::Plus, "New Tripper", Key::Solid, Some(Msg::New), p)
+        ]
+        .spacing(18)
+        .align_x(Alignment::Center);
+        return column![head, container(empty).padding(24).center(Length::Fill)].into();
+    }
     let body = iced::widget::responsive(move |size| {
         let mut col = column![].spacing(0).padding(Padding::from([8, 24]));
         for c in &a.cards {
             col = col.push(card(a, c, size.width < 720.0, p)).push(kit::rule(p.line));
         }
-        col = col.push(new_card(p));
+
         scrollable(col).width(Length::Fill).height(Length::Fill).into()
     });
     column![head, body].into()

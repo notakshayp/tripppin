@@ -102,7 +102,7 @@ pub fn ctl_view<'a>(wm: &'a Wm, w: &'a Win, p: &'static Palette) -> El<'a, Ev> {
     .height(Length::Fill);
     let body = mouse_area(container(strip).width(CTL_W as f32).height(CTL_H as f32).style(move |_| container::Style {
         background: Some(Background::Color(p.inset)),
-        border: hair(p.line),
+        border: Border { radius: 9.0.into(), ..hair(p.line) },
         ..Default::default()
     }))
     .on_double_click(Ev::Double);
@@ -141,10 +141,12 @@ pub fn drop_view<'a>(wm: &'a Wm, p: &'static Palette) -> El<'a, Ev> {
     let Some(w) = d.target.as_deref().and_then(|id| wm.win(id)) else { return Space::new().into() };
     let (dx, dy, width, height) = d.zone.projection(w.size.0 as f32, w.size.1 as f32);
     let (x, y) = ((w.at.0 - wm.f.mon.x) as f32 + dx, (w.at.1 - wm.f.mon.y) as f32 + dy);
-    let label = container(kit::mono(d.zone.word(), 12., p.on_signal)).padding([6, 10]).style(move |_| fill(sig));
+    let label = container(text(d.zone.word()).font(label_bold()).size(15).color(p.on_signal))
+        .padding([10, 16])
+        .style(move |_| container::Style { border: iced::border::rounded(10), ..fill(sig) });
     let frame = container(label).center_x(width).center_y(height).style(move |_| container::Style {
-        background: Some(Background::Color(Color { a: 0.10, ..sig })),
-        border: Border { color: sig, width: 1.5, radius: 8.0.into() },
+        background: Some(Background::Color(Color { a: 0.18, ..sig })),
+        border: Border { color: sig, width: 2.0, radius: 14.0.into() },
         ..Default::default()
     });
     pin(frame).x(x).y(y).width(Length::Fill).height(Length::Fill).into()
@@ -173,7 +175,10 @@ fn art<'a>(class: &str, name: &str, icons: &HashMap<String, Option<PathBuf>>, p:
                     .width(size)
                     .height(size)
                     .center(Length::Shrink)
-                    .style(move |_| container::Style { border: hair(p.line), ..Default::default() })
+                    .style(move |_| container::Style {
+                        border: Border { radius: 9.0.into(), ..hair(p.line) },
+                        ..Default::default()
+                    })
                     .into()
             }
         },
@@ -209,7 +214,7 @@ pub fn win_key<'a>(
                 p.panel
             })),
             text_color: p.text,
-            border: hair(p.line),
+            border: Border { radius: 9.0.into(), ..hair(p.line) },
             ..Default::default()
         })
         .on_press(on)
@@ -244,7 +249,7 @@ pub fn shelf_view<'a>(wm: &'a Wm, icons: &HashMap<String, Option<PathBuf>>, p: &
         .padding(Padding { top: 6.0, left: 6.0, right: 6.0, bottom: 6.0 })
         .style(move |_| container::Style {
             background: Some(Background::Color(p.inset)),
-            border: hair(p.line),
+            border: Border { radius: 9.0.into(), ..hair(p.line) },
             ..Default::default()
         })
         .into()
@@ -262,7 +267,7 @@ pub fn tray_view<'a>(wm: &'a Wm, icons: &HashMap<String, Option<PathBuf>>, p: &'
             .padding(6)
             .style(move |_| container::Style {
                 background: Some(Background::Color(p.inset)),
-                border: hair(p.line),
+                border: Border { radius: 9.0.into(), ..hair(p.line) },
                 ..Default::default()
             })
             .into()

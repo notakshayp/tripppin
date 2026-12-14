@@ -20,7 +20,6 @@ pub(crate) mod wifi;
 pub(crate) mod windows;
 
 use crate::kit::{self, El, Key};
-use crate::theme::Caps;
 use crate::theme::{self, Mode, Palette, ui_bold};
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
@@ -446,7 +445,7 @@ fn full_view(s: &Settings) -> El<'_, Msg> {
     let p = s.look.mode.palette_for(s.look.signal);
     let body = iced::widget::responsive(move |size| {
         let rail = size.width <= RAIL_AT;
-        let content = size.width - if rail { RAIL } else { 280.0 };
+        let content = size.width - if rail { RAIL } else { 252.0 };
         kit::set_layout(content < 560.0, content < 640.0);
         row![nav(s, p, rail), kit::vrule(p.line), page(s, p, content < 560.0)].height(Length::Fill).into()
     });
@@ -499,7 +498,14 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
     .align_y(Alignment::Center)
     .padding(Padding::from([16, 16]));
     let q = s.find.clone();
-    let mut list = column![find, kit::rule(p.line)];
+    let brand = row![
+        iced::widget::svg(kit::logo(p)).width(22).height(26),
+        text("Settings").font(ui_bold()).size(15).color(p.text)
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .padding(Padding { top: 18.0, bottom: 12.0, left: 18.0, right: 16.0 });
+    let mut list = column![brand, find, kit::rule(p.line)];
     for (i, name) in PAGES.iter().enumerate() {
         if !find::matches(i, &q) {
             continue;
@@ -509,23 +515,21 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
             row![
                 container(kit::icon(PAGE_ICONS[i], 17.0, if on { p.text } else { p.muted }))
                     .padding(Padding { right: 10.0, ..Padding::ZERO }),
-                text(name.caps()).font(theme::label_font()).size(crate::theme::T_LABEL).color(if on {
-                    p.text
-                } else {
-                    p.muted
-                }),
+                text(*name).font(theme::ui()).size(crate::theme::T_LABEL).color(if on { p.text } else { p.muted }),
             ]
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
         .padding(Padding { top: 8.0, bottom: 8.0, left: 12.0, right: 14.0 })
         .style(move |_, status| button::Style {
-            background: Some(Background::Color(if on || matches!(status, button::Status::Hovered) {
+            background: Some(Background::Color(if on {
+                p.inset
+            } else if matches!(status, button::Status::Hovered) {
                 p.raised
             } else {
                 Color::TRANSPARENT
             })),
-            border: Border { color: if on { p.signal } else { Color::TRANSPARENT }, width: 0.0, radius: 0.0.into() },
+            border: Border { color: if on { p.line } else { Color::TRANSPARENT }, width: 1.0, radius: 8.0.into() },
             ..Default::default()
         })
         .on_press(Msg::Page(i));
@@ -537,7 +541,7 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
             });
         list = list.push(row![marker, item].height(40));
     }
-    container(crate::elastic::elastic(scrollable(list))).width(280).height(Length::Fill).into()
+    container(crate::elastic::elastic(scrollable(list))).width(252).height(Length::Fill).into()
 }
 
 /// The page list as a column of icons, each with a tooltip.
@@ -569,7 +573,7 @@ fn nav_rail<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
 }
 
 fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
-    let head = row![text(PAGES[s.page]).font(ui_bold()).size(if narrow { 22 } else { 32 }).color(p.text),]
+    let head = row![text(PAGES[s.page]).font(ui_bold()).size(if narrow { 22 } else { 28 }).color(p.text),]
         .spacing(16)
         .align_y(Alignment::End)
         .padding(if narrow { Padding::from([16, 16]) } else { Padding::from([24, 32]) });

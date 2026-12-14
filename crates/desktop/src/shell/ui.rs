@@ -1166,6 +1166,10 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             spawn(super::ARRANGE_CMD);
             return Task::none();
         }
+        Msg::Desk(desk::Msg::Ask) => {
+            spawn("tripppin-desktop ask --quick");
+            return Task::none();
+        }
         Msg::Desk(desk::Msg::Add) => {
             spawn("tripppin-desktop ask --widget");
             return Task::none();
@@ -1601,6 +1605,9 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
             }
             s.wm.poll_busy = true;
             let (last, full) = (s.wm.cursor, s.wm.poll_full());
+            if s.wm.drag.is_some() {
+                return Task::perform(async { wm::cursor().map(|c| (c, None)) }, |p| Msg::Wm(WmEv::Pointer(p)));
+            }
             Task::perform(async move { wm::poll(last, full) }, |p| Msg::Wm(WmEv::Pointer(p)))
         }
         WmEv::Pointer(p) => {
@@ -1922,7 +1929,7 @@ fn fill(c: Color) -> container::Style {
 }
 
 fn line(c: Color) -> Border {
-    Border { color: c, width: 1.0, radius: 0.0.into() }
+    Border { color: c, width: 1.0, radius: 10.0.into() }
 }
 
 /// A button with no look of its own but a lift on hover.
@@ -1945,14 +1952,13 @@ fn cell<'a>(content: impl Into<El<'a, Msg>>, pad: f32, _p: &'static Palette) -> 
 
 fn bar(s: &Shell) -> El<'_, Msg> {
     let p = s.p();
-    let t = |x: String| kit::mono(x, 11.5, p.text);
 
     // Just the mark, centred in a square cell.
     let menu = kit::tip(
         flat(container(svg(kit::logo(p)).width(16).height(19)).center(Length::Fill), p, Some(Msg::OpenMenu))
             .width(BAR_H as f32 - 1.0)
             .height(Length::Fill),
-        "System menu",
+        format!("System menu · {}", s.app_name()),
         p,
     );
 
@@ -1968,7 +1974,7 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     ids.sort_unstable();
     ids.dedup();
     let key = |label: String, on: bool, bold: bool, msg: Msg, right: Option<Msg>| -> El<'_, Msg> {
-        let (fg, bg) = if on { (p.text, p.raised) } else { (p.muted, Color::TRANSPARENT) };
+        let (fg, bg) = if on { (p.on_signal, p.signal) } else { (p.muted, Color::TRANSPARENT) };
         let sq = container(
             text(crate::theme::shown(label.clone()))
                 .font(if bold { label_bold() } else { label_font() })
@@ -1979,15 +1985,20 @@ fn bar(s: &Shell) -> El<'_, Msg> {
         .height(DESK_KEY)
         .align_x(Alignment::Center)
         .align_y(Alignment::Center)
-        .style(move |_| container::Style { background: Some(Background::Color(bg)), ..Default::default() });
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            border: iced::border::rounded(9),
+            ..Default::default()
+        });
         let b = button(sq)
             .padding(0)
             .style(move |_, st| button::Style {
                 background: if on || matches!(st, button::Status::Hovered | button::Status::Pressed) {
-                    Some(Background::Color(bg))
+                    Some(Background::Color(if on { bg } else { p.panel }))
                 } else {
                     None
                 },
+                border: iced::border::rounded(9),
                 text_color: fg,
                 ..Default::default()
             })
@@ -2012,16 +2023,14 @@ fn bar(s: &Shell) -> El<'_, Msg> {
         squares = squares.push(kit::mono(n.caps(), 10.5, p.dim));
     }
 
-    let ask = kit::tip(
-        flat(
-            container(kit::icon(kit::Icon::Spark, 17., p.spark)).width(36).height(Length::Fill).center(Length::Fill),
-            p,
-            Some(Msg::Run("tripppin-desktop ask --quick".into())),
-        ),
-        "Ask  ·  Super+Space",
-        p,
-    );
-
+    let tool = |icon, label: &'static str, msg| kit::icon_button(icon, label, Some(msg), p);
+    let tools = row![
+        tool(kit::Icon::Apps, "Apps", Msg::AppsToggle),
+        tool(kit::Icon::Widgets, "Arrange widgets · Super+W", Msg::Desk(desk::Msg::Edit)),
+        tool(kit::Icon::Windows, "Window overview", Msg::OvToggle),
+        tool(kit::Icon::Spark, "Ask · Super+Space", Msg::Desk(desk::Msg::Ask))
+    ]
+    .align_y(Alignment::Center);
     let mut status_row = row![].height(Length::Fill);
     if s.updates > 0 {
         status_row = status_row.push(cell(
@@ -2054,18 +2063,23 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     }
     if let Some(b) = s.st.bat {
         status_row = status_row.push(cell(
-            kit::tip(kit::icon(kit::Icon::Battery, 16., p.text), format!("Battery · {b}%"), p),
+            kit::tip(
+                row![
+                    kit::icon(kit::Icon::Battery, 17., p.text),
+                    text(format!("{b}%")).font(label_font()).size(13).color(p.text)
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+                format!("Battery · {b}%"),
+                p,
+            ),
             5.,
             p,
         ));
     }
     status_row = status_row.push(cell(
         kit::tip(
-            row![
-                text(crate::theme::shown(s.now.hhmm())).font(label_bold()).size(12.0).color(p.text),
-                kit::mono(short_date(&s.now), 10.0, p.muted)
-            ]
-            .spacing(6),
+            row![text(crate::theme::shown(s.now.hhmm())).font(label_bold()).size(14.0).color(p.text)].spacing(6),
             format!("{} · {}", s.now.hhmm(), short_date(&s.now)),
             p,
         ),
@@ -2076,17 +2090,17 @@ fn bar(s: &Shell) -> El<'_, Msg> {
 
     let content = row![
         menu,
-        cell(t(s.app_name()), 16.0, p),
-        cell(squares, 14.0, p),
-        Space::new().width(Length::Fill),
-        container(ask).padding(Padding::from([6.0, 0.0])),
+        tools,
+        cell(squares, 12., p),
         Space::new().width(Length::Fill),
         status_btn,
+        tool(kit::Icon::Settings, "Settings", Msg::Run("tripppin-desktop settings".into())),
+        tool(kit::Icon::Lock, "Lock", Msg::Run("tripppin-desktop lock || loginctl lock-session".into())),
     ]
     .height(Length::Fixed(BAR_H as f32 - 1.0))
     .align_y(Alignment::Center);
     // Opaque, so widgets scrolled up behind the bar do not show through it.
-    container(column![content, kit::rule(p.line)]).width(Length::Fill).style(move |_| fill(p.ground)).into()
+    container(content).padding([0, 10]).width(Length::Fill).style(move |_| fill(p.ground)).into()
 }
 
 fn dock_view(s: &Shell) -> El<'_, Msg> {
@@ -2095,7 +2109,7 @@ fn dock_view(s: &Shell) -> El<'_, Msg> {
     for (i, k) in s.keys.iter().enumerate() {
         if i > 0 {
             keys = keys.push(if k.pinned || !s.keys[i - 1].pinned {
-                kit::vrule(p.line)
+                El::<Msg>::from(Space::new().width(1))
             } else {
                 // A hairline between the pinned apps and the ones that are just running.
                 container(container(Space::new().width(1).height(Length::Fill)).style(move |_| fill(p.line_strong)))
@@ -2109,14 +2123,14 @@ fn dock_view(s: &Shell) -> El<'_, Msg> {
         keys = keys.push(dock_key(s, i, k));
     }
     // The last key opens the launcher with every app.
-    keys = keys.push(kit::vrule(p.line));
+    keys = keys.push(Space::new().width(1));
     keys = keys.push(all_apps_key(s, s.keys.len()));
     let plate = container(keys).width(DOCK_W as f32).height(DOCK_H as f32).style(move |_| container::Style {
         background: Some(Background::Color(p.panel)),
         border: line(p.line_strong),
         ..Default::default()
     });
-    let frame = container(plate).padding(4).style(move |_| fill(p.inset));
+    let frame = container(plate).padding(4);
     container(frame)
         .center_x(Length::Fill)
         .align_bottom(Length::Fill)

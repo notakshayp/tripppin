@@ -189,10 +189,10 @@ fn view(a: &App) -> El<'_, Msg> {
     }
     let last = a.step == STEPS.len() - 1;
     let foot = row![
-        kit::key("Back", Key::Ghost, (a.step > 0).then_some(Msg::Go(a.step.saturating_sub(1))), p),
+        kit::ikey(kit::Icon::Back, "Back", Key::Ghost, (a.step > 0).then_some(Msg::Go(a.step.saturating_sub(1))), p),
         iced::widget::Space::new().width(Length::Fill),
         if last {
-            kit::key("Finish", Key::Signal, Some(Msg::Finish), p)
+            kit::key("Finish", Key::Solid, Some(Msg::Finish), p)
         } else {
             kit::key(if a.step == 2 { "Next" } else { "Next / skip" }, Key::Solid, Some(Msg::Go(a.step + 1)), p)
         },
@@ -200,13 +200,16 @@ fn view(a: &App) -> El<'_, Msg> {
     .padding(Padding::from([16, 32]));
     let body = column![
         container(text(STEPS[a.step]).font(ui_bold()).size(32).color(p.text)).padding(Padding::from([22, 32])),
-        kit::rule(p.line),
         iced::widget::scrollable(page(a, p)).height(Length::Fill),
         kit::rule(p.line),
         foot,
     ]
     .width(Length::Fill);
-    let all = row![container(nav).padding(Padding { top: 8.0, ..Padding::ZERO }), kit::vrule(p.line), body];
+    let body = container(body)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() });
+    let all = row![container(nav).padding(Padding { top: 18.0, ..Padding::ZERO }), body];
     container(all)
         .width(Length::Fill)
         .height(Length::Fill)

@@ -17,7 +17,7 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
 }
 
 fn border(color: Color) -> Border {
-    Border { color, width: 1.0, radius: 7.0.into() }
+    Border { color, width: 1.0, radius: 10.0.into() }
 }
 
 /// A compact label following the saved case and family.
@@ -42,7 +42,7 @@ pub fn mono<'a, M: 'a>(s: impl ToString, size: f32, c: Color) -> El<'a, M> {
     text(crate::theme::shown(s.to_string())).font(label_font()).size(size).color(c).into()
 }
 
-/// A square status light.
+/// Status indicator.
 pub fn led<'a, M: 'a>(c: Color, size: f32) -> El<'a, M> {
     container(Space::new().width(size).height(size))
         .style(move |_| container::Style { background: Some(Background::Color(c)), ..Default::default() })
@@ -92,7 +92,7 @@ pub enum Key {
     Ghost,
 }
 
-/// A square key with a monospace label.
+/// An action with a text label.
 pub fn key<'a, M: Clone + 'a>(s: impl ToString, kind: Key, on: Option<M>, p: &'static Palette) -> El<'a, M> {
     key_with_icon(None, &s.to_string(), kind, on, p)
 }

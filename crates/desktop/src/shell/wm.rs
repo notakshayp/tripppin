@@ -128,12 +128,17 @@ pub fn fetch() -> Option<Fetch> {
 /// someone resizes it by its border). The geometry is only asked for when `full` (a drag or the
 /// controls are up) or the pointer moved since `last`: while it rests, one request is enough.
 pub fn poll(last: Option<(f32, f32)>, full: bool) -> Option<((f32, f32), Option<Win>)> {
-    let c = parse_cursor(&hypr::request("j/cursorpos").ok()?)?;
+    let c = cursor()?;
     if !full && last == Some(c) {
         return Some((c, None));
     }
     let w = win_of(&json(&hypr::request("j/activewindow").unwrap_or_default()));
     Some((c, w))
+}
+
+/// The drop overlay already has the target windows from the compositor snapshot.
+pub fn cursor() -> Option<(f32, f32)> {
+    parse_cursor(&hypr::request("j/cursorpos").ok()?)
 }
 
 pub fn gaps() -> (f32, f32) {
@@ -596,11 +601,11 @@ impl Zone {
 
     pub fn word(self) -> &'static str {
         match self {
-            Zone::Swap => "SWAP",
-            Zone::Left => "SPLIT LEFT",
-            Zone::Right => "SPLIT RIGHT",
-            Zone::Up => "SPLIT ABOVE",
-            Zone::Down => "SPLIT BELOW",
+            Zone::Swap => "Swap windows",
+            Zone::Left => "Left half",
+            Zone::Right => "Right half",
+            Zone::Up => "Top half",
+            Zone::Down => "Bottom half",
         }
     }
 }

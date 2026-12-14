@@ -261,7 +261,7 @@ const fn hex(rgb: u32) -> Color {
 pub const DARK: Palette = Palette {
     ground: hex(0x131514),
     grid: hex(0x252925),
-    panel: hex(0x1c1f1d),
+    panel: hex(0x242725),
     inset: hex(0x171a18),
     raised: hex(0x2b302d),
     line: hex(0x363c39),
@@ -280,7 +280,7 @@ pub const DARK: Palette = Palette {
 pub const LIGHT: Palette = Palette {
     ground: hex(0xeeede7),
     grid: hex(0xdadbd4),
-    panel: hex(0xf7f6f1),
+    panel: hex(0xfcfbf7),
     inset: hex(0xeeede7),
     raised: hex(0xfffffc),
     line: hex(0xd9dbd3),

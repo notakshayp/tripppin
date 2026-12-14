@@ -22,7 +22,7 @@ pub struct Cfg {
     pub gaps: u32,
     #[serde(default = "yes")]
     pub focus_follows_mouse: bool,
-    #[serde(default = "yes")]
+    #[serde(default)]
     pub dock: bool,
     /// Screen scale (Display page).
     #[serde(default = "one")]
@@ -65,7 +65,7 @@ impl Default for Cfg {
             snap: Snap::default(),
             gaps: 8,
             focus_follows_mouse: true,
-            dock: true,
+            dock: false,
             scale: 1.0,
         }
     }
@@ -219,6 +219,6 @@ mod tests {
     fn missing_fields_take_defaults() {
         let c: Cfg = serde_json::from_str(r#"{"gaps":4}"#).unwrap();
         assert_eq!(c, Cfg { gaps: 4, ..Cfg::default() });
-        assert!(c.auto_tile && c.dock && c.focus_follows_mouse);
+        assert!(c.auto_tile && !c.dock && c.focus_follows_mouse);
     }
 }

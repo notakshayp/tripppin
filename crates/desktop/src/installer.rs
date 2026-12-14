@@ -1194,17 +1194,18 @@ fn big_key<'a>(s: &str, kind: Key, on: Option<Msg>, p: &'static Palette) -> El<'
     let (bg, fg, line) = match kind {
         _ if matches!(on, Some(Msg::Erase)) => (p.danger, p.ground, p.danger),
         Key::Solid => (p.text, p.inset, p.text),
-        Key::Signal => (p.signal, p.on_signal, p.signal),
-        Key::Ghost => (Color::TRANSPARENT, p.text, p.line_strong),
+        Key::Signal if on.is_none() => (p.line, p.muted, p.line),
+        Key::Signal => (p.text, p.panel, p.text),
+        Key::Ghost => (p.inset, p.text, p.line),
     };
-    button(text(s.caps()).font(label_bold()).size(crate::theme::T_SMALL).color(fg))
+    button(text(s.caps()).font(label_bold()).size(15).color(fg))
         .padding(Padding::from([16, 28]))
         .style(move |_, st| {
             let hover = matches!(st, button::Status::Hovered | button::Status::Pressed);
             button::Style {
                 background: Some(Background::Color(if hover && kind == Key::Ghost { p.raised } else { bg })),
                 text_color: fg,
-                border: Border { color: if hover { p.text } else { line }, width: 1.0, radius: 7.0.into() },
+                border: Border { color: if hover { p.text } else { line }, width: 1.0, radius: 11.0.into() },
                 ..Default::default()
             }
         })
@@ -1215,9 +1216,9 @@ fn big_key<'a>(s: &str, kind: Key, on: Option<Msg>, p: &'static Palette) -> El<'
 fn welcome<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     let w = &a.w;
     let mut welcome = column![
-        svg(kit::logo(p)).width(68).height(82),
-        text("Welcome to Tripppin").font(ui_bold()).size(36).color(p.text),
-        text(format!("Live session · {} disks found · Nothing installed yet", w.disks.len())).size(15).color(p.muted)
+        svg(kit::logo(p)).width(92).height(110),
+        text("Welcome to Tripppin").font(ui_bold()).size(42).center().color(p.text),
+        text("Try it from USB or install it on this computer.").size(17).center().color(p.muted)
     ]
     .align_x(Alignment::Center)
     .spacing(18);
@@ -1273,7 +1274,7 @@ fn rail<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
                             .size(crate::theme::T_LABEL)
                             .color(p.dim)
                             .width(30),
-                        text(name.caps()).font(label_font()).size(12).color(c).width(Length::Fill),
+                        text(name.caps()).font(label_font()).size(14).color(c).width(Length::Fill),
                         mark,
                     ]
                     .align_y(Alignment::Center)
@@ -1303,11 +1304,7 @@ fn titles(s: Step) -> (&'static str, &'static str) {
 fn stepped<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     iced::widget::responsive(move |size| {
         let body = step_body(a, p);
-        if size.width < 840.0 {
-            body
-        } else {
-            row![rail(&a.w, p), kit::vrule(p.line), body].height(Length::Fill).into()
-        }
+        if size.width < 840.0 { body } else { row![rail(&a.w, p), body].height(Length::Fill).into() }
     })
     .into()
 }
@@ -1316,7 +1313,7 @@ fn step_body<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     let w = &a.w;
     let (title, sub) = titles(w.step);
     let head = column![
-        text(title).font(ui_bold()).size(28).color(p.text),
+        text(title).font(ui_bold()).size(32).color(p.text),
         text(sub).size(crate::theme::T_BODY).color(p.muted)
     ]
     .spacing(5)
@@ -1329,19 +1326,21 @@ fn step_body<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
         Step::Confirm => confirm_page(w, p),
         _ => install_page(a, p),
     };
-    let main = column![
-        head,
-        kit::rule(p.line),
-        container(content).width(Length::Fill).height(Length::Fill),
-        kit::rule(p.line),
-        footer(w, p)
-    ];
-    main.width(Length::Fill).height(Length::Fill).into()
+    let main =
+        column![head, container(content).width(Length::Fill).height(Length::Fill), kit::rule(p.line), footer(w, p)];
+    container(main)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
+        .into()
 }
 
 fn footer<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
-    let back: El<'a, Msg> =
-        if w.can_back() { kit::key("Back", Key::Ghost, Some(Msg::Back), p) } else { Space::new().into() };
+    let back: El<'a, Msg> = if w.can_back() {
+        kit::ikey(kit::Icon::Back, "Back", Key::Ghost, Some(Msg::Back), p)
+    } else {
+        Space::new().into()
+    };
     let mut r = row![back, Space::new().width(Length::Fill)].align_y(Alignment::Center).spacing(12);
     match w.step {
         Step::Confirm => r = r.push(big_key("Erase and install", Key::Signal, Some(Msg::Erase), p)),
@@ -1357,7 +1356,7 @@ fn footer<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
 fn choice<'a>(on: bool, msg: Msg, inner: impl Into<El<'a, Msg>>, p: &'static Palette) -> El<'a, Msg> {
     let box_ = container(Space::new().width(10).height(10)).style(move |_| container::Style {
         background: Some(Background::Color(if on { p.signal } else { Color::TRANSPARENT })),
-        border: Border { color: if on { p.signal } else { p.line_strong }, width: 1.0, radius: 7.0.into() },
+        border: Border { color: if on { p.signal } else { p.line_strong }, width: 1.0, radius: 11.0.into() },
         ..Default::default()
     });
     button(row![box_, inner.into()].spacing(18).align_y(Alignment::Center))
@@ -1370,7 +1369,7 @@ fn choice<'a>(on: bool, msg: Msg, inner: impl Into<El<'a, Msg>>, p: &'static Pal
                 Color::TRANSPARENT
             })),
             text_color: p.text,
-            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 7.0.into() },
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 11.0.into() },
             ..Default::default()
         })
         .on_press(msg)
@@ -1438,7 +1437,7 @@ fn field<'a>(
         });
     let boxed = container(input).height(44).align_y(Alignment::Center).style(move |_| container::Style {
         background: Some(Background::Color(p.inset)),
-        border: Border { color: p.line_strong, width: 1.0, radius: 7.0.into() },
+        border: Border { color: p.line_strong, width: 1.0, radius: 11.0.into() },
         ..Default::default()
     });
     let note = match note {
@@ -1590,7 +1589,7 @@ fn region_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
         container(scrollable(c).id(id))
             .height(Length::Fill)
             .style(move |_| container::Style {
-                border: Border { color: p.line, width: 1.0, radius: 7.0.into() },
+                border: Border { color: p.line, width: 1.0, radius: 11.0.into() },
                 background: Some(Background::Color(p.panel)),
                 ..Default::default()
             })
@@ -1653,7 +1652,7 @@ fn confirm_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
             .padding(20)
             .width(Length::Fill)
             .style(move |_| container::Style {
-                border: Border { color: p.danger, width: 1.0, radius: 7.0.into() },
+                border: Border { color: p.danger, width: 1.0, radius: 11.0.into() },
                 background: Some(Background::Color(p.panel)),
                 ..Default::default()
             }),
@@ -1702,7 +1701,7 @@ fn install_page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
                     .color(p.dim)
                     .width(30),
                 mark,
-                text(name.caps()).font(label_font()).size(12).color(c).width(220),
+                text(name.caps()).font(label_font()).size(14).color(c).width(220),
                 text(*what).size(crate::theme::T_SMALL).color(p.muted),
             ]
             .spacing(14)
@@ -1744,7 +1743,7 @@ fn install_page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
         col = col.push(container(scrollable(lines.padding(12)).anchor_bottom().height(200).width(Length::Fill)).style(
             move |_| container::Style {
                 background: Some(Background::Color(p.inset)),
-                border: Border { color: p.line, width: 1.0, radius: 7.0.into() },
+                border: Border { color: p.line, width: 1.0, radius: 11.0.into() },
                 ..Default::default()
             },
         ));

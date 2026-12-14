@@ -853,7 +853,7 @@ fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Contain
         }
     };
     let mut body = column![].spacing(12);
-    if title {
+    if title && l.meta.id != "clock" {
         body = body.push(kit::label(&l.meta.title, p));
     }
     body = body.push(content);
@@ -864,7 +864,19 @@ fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Contain
 }
 
 fn widget_view<'a>(l: &'a Live, p: &'static Palette) -> El<'a, Msg> {
-    mouse_area(card(l, p, true)).on_scroll(|d| Msg::Scroll(-arrange::scroll_px(d))).into()
+    // Let the clock sit on the wallpaper. Keep a gutter even when tiles touch.
+    let tile = card(l, p, true).style(move |_| container::Style {
+        background: (l.meta.id != "clock").then_some(Background::Color(p.panel)),
+        border: iced::border::rounded(14),
+        ..Default::default()
+    });
+    // Some layer-shell backends composite transparent pixels as opaque black.
+    let ground = container(tile)
+        .padding(5)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() });
+    mouse_area(ground).on_scroll(|d| Msg::Scroll(-arrange::scroll_px(d))).into()
 }
 
 // ---- subscriptions ----------------------------------------------------------------------

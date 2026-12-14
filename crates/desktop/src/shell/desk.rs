@@ -14,6 +14,7 @@ use iced::{Alignment, Background, Color, Length, Padding, Point, Rectangle, Size
 pub enum Msg {
     /// The + key: the shell opens Ask in widget mode.
     Add,
+    Ask,
     Edit,
     /// The wheel turned over the empty desktop: scroll the widgets by this many pixels.
     Scroll(i32),
@@ -46,7 +47,37 @@ pub fn view<'a>(
             iced::widget::canvas(Topo { p, scroll, secs }).width(Length::Fill).height(Length::Fill).into()
         }
     };
-    let top = iced::widget::stack![ground, add_key(p)];
+    let prompt = iced::widget::button(
+        iced::widget::row![
+            iced::widget::svg(kit::logo(p)).width(18).height(22),
+            iced::widget::text("Ask…").font(crate::theme::ui()).size(16).color(p.text),
+            iced::widget::Space::new().width(Length::Fill),
+            kit::label("Super + Space", p),
+            kit::icon(kit::Icon::Up, 17., p.signal)
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    )
+    .padding([13, 18])
+    .width(Length::Fill)
+    .style(move |_, status| iced::widget::button::Style {
+        background: Some(Background::Color(p.panel)),
+        border: iced::Border {
+            radius: 13.0.into(),
+            width: 1.,
+            color: if matches!(status, iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed) {
+                p.signal
+            } else {
+                p.line
+            },
+        },
+        text_color: p.text,
+        ..Default::default()
+    })
+    .on_press(Msg::Ask);
+    let ask =
+        container(container(prompt).max_width(400)).center_x(Length::Fill).align_bottom(Length::Fill).padding([34, 20]);
+    let top = iced::widget::stack![ground, ask, add_key(p)];
     iced::widget::mouse_area(top)
         .on_right_press(Msg::Edit)
         .on_scroll(|d| Msg::Scroll(-crate::widgets::scroll_px(d)))
@@ -253,8 +284,8 @@ impl canvas::Program<Msg> for Topo {
 /// The + key at the top right of the widget area: asks for a new widget.
 fn add_key<'a>(p: &'static Palette) -> El<'a, Msg> {
     let key = kit::icon_button(kit::Icon::Plus, "Add a widget", Some(Msg::Add), p);
-    let edit = kit::icon_button(kit::Icon::Widgets, "Edit widgets · Super+W", Some(Msg::Edit), p);
-    container(iced::widget::row![edit, key].spacing(6).align_y(Alignment::Center))
+
+    container(iced::widget::row![key].spacing(6).align_y(Alignment::Center))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::End)

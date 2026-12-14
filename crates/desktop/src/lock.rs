@@ -8,7 +8,7 @@
 use crate::kit::{self, El, Key};
 use crate::spring::Spring;
 use crate::theme::{self, Caps, Mode, Palette, label_bold, label_font, ui_bold};
-use iced::widget::{Space, button, container, responsive, text, text_input};
+use iced::widget::{Space, container, responsive, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Size, Subscription, Task};
 use iced::{event, keyboard, mouse};
 use std::time::{Duration, Instant};
@@ -371,10 +371,10 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
 
     container(
         iced::widget::column![
-            text(date).font(label_font()).size(14).color(p.muted),
             clock,
+            text(date).font(label_font()).size(18).color(p.text),
             text(format!("{} · {}", s.readout.system, s.readout.power)).size(14).color(p.muted),
-            Space::new().height(24),
+            Space::new().height((size.height * 0.085).min(100.)),
             container(
                 iced::widget::column![
                     iced::widget::row![
@@ -384,27 +384,30 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
                     .spacing(10)
                     .align_y(Alignment::Center),
                     text(format!("{} · {} · {}", s.readout.model, s.readout.next, s.layout)).size(13).color(p.muted),
-                    container(field).padding(Padding {
-                        left: shake.max(0.0),
-                        right: (-shake).max(0.0),
-                        ..Padding::ZERO
-                    }),
-                    kit::rule(p.line_strong),
-                    container(hint).padding(Padding { top: 8.0, ..Padding::ZERO }),
-                    button(text("Unlock").font(ui_bold()).size(15).color(p.on_signal))
-                        .padding(Padding::from([11, 18]))
-                        .style(move |_, _| button::Style {
-                            background: Some(Background::Color(p.signal)),
-                            ..Default::default()
-                        })
-                        .on_press(Msg::Submit),
+                    iced::widget::row![
+                        container(field).width(Length::Fill).padding(Padding {
+                            left: shake.max(0.0),
+                            right: (-shake).max(0.0),
+                            ..Padding::ZERO
+                        }),
+                        kit::ikey(kit::Icon::Forward, "Unlock", Key::Solid, Some(Msg::Submit), p)
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    kit::rule(p.line),
+                    hint
                 ]
-                .spacing(8)
+                .spacing(10)
                 .width(Length::Fill),
             )
             .width(Length::Fill)
-            .max_width(520)
-            .padding(24),
+            .max_width(414)
+            .padding([18, 24])
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.panel)),
+                border: iced::border::rounded(16),
+                ..Default::default()
+            }),
             Space::new().height(24),
             keys,
         ]

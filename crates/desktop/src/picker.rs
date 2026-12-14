@@ -9,6 +9,46 @@ use iced::widget::{column, container, row, scrollable, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
 use trip::providers::{self, RemoteModel};
 
+/// Trusted local marks only. A custom server never gets an automatic network lookup.
+fn brand(id: &str) -> Option<&'static [u8]> {
+    Some(match id {
+        "anthropic" => include_bytes!("../assets/providers/anthropic.svg"),
+        "openai" => include_bytes!("../assets/providers/openai.svg"),
+        "gemini" => include_bytes!("../assets/providers/googlegemini.svg"),
+        "openrouter" => include_bytes!("../assets/providers/openrouter.svg"),
+        "huggingface" => include_bytes!("../assets/providers/huggingface.svg"),
+        "mistral" => include_bytes!("../assets/providers/mistralai.svg"),
+        "deepseek" => include_bytes!("../assets/providers/deepseek.svg"),
+        "sarvam" => include_bytes!("../assets/providers/sarvam.svg"),
+        "groq" => include_bytes!("../assets/providers/groq.svg"),
+        "xai" => include_bytes!("../assets/providers/xai.svg"),
+        "together" => include_bytes!("../assets/providers/together.svg"),
+        _ => return None,
+    })
+}
+
+pub fn provider_mark<'a, M: 'a>(id: &str, size: f32, p: &'static Palette) -> El<'a, M> {
+    use iced::widget::svg;
+    use std::sync::OnceLock;
+    static MARKS: OnceLock<std::collections::HashMap<&'static str, svg::Handle>> = OnceLock::new();
+    let marks = MARKS.get_or_init(|| {
+        providers::PROVIDERS.iter().filter_map(|pr| Some((pr.id, svg::Handle::from_memory(brand(pr.id)?)))).collect()
+    });
+    match marks.get(id) {
+        Some(mark) => {
+            svg(mark.clone()).width(size).height(size).style(move |_, _| svg::Style { color: Some(p.text) }).into()
+        }
+        None => kit::icon(Icon::Terminal, size, p.muted),
+    }
+}
+
+#[test]
+fn every_named_service_has_an_embedded_mark() {
+    for pr in providers::PROVIDERS {
+        assert_eq!(brand(pr.id).is_some(), pr.id != "own", "{}", pr.id);
+    }
+}
+
 /// Rows drawn at once; a longer list says how many more a search would show.
 const SHOWN: usize = 60;
 

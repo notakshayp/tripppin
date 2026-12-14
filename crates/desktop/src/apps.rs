@@ -1133,12 +1133,12 @@ fn full_view(s: &Apps) -> El<'_, Msg> {
                 if lay.cols == 2 && group.len() == 1 {
                     r = r.push(kit::vrule(p.line)).push(Space::new().width(Length::Fill));
                 }
-                col = col.push(r.height(76));
+                col = col.push(r.height(86));
                 col = col.push(kit::rule(p.line));
             }
             scrollable(col).width(Length::Fill).height(Length::Fill).into()
         };
-        column![tabs(s, size.width < 900.0, p), kit::rule(p.line_strong), list, footer(s, p)].into()
+        column![tabs(s, size.width < 900.0, p), kit::rule(p.line), list, footer(s, p)].into()
     });
     container(body)
         .width(Length::Fill)
@@ -1173,7 +1173,7 @@ fn is_installed(s: &Apps, r: &Row) -> bool {
 fn tabs<'a>(s: &'a Apps, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
     let tab = |t: Tab, name: String, accent: bool| {
         let on = s.tab == t;
-        let bg = Color::TRANSPARENT;
+        let bg = if on { p.inset } else { Color::TRANSPARENT };
         let fg = if accent && !on {
             p.signal
         } else if on {
@@ -1203,7 +1203,7 @@ fn tabs<'a>(s: &'a Apps, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
                 ..Default::default()
             })
             .on_press(Msg::Tab(t)),
-            kit::vrule(p.line_strong),
+            Space::new().width(4),
         ]
     };
     let n_inst = s.lists.installed.len();
@@ -1348,7 +1348,7 @@ fn cell<'a>(s: &'a Apps, r: &'a Row, lay: Layout, p: &'static Palette) -> El<'a,
     if lay.meta {
         let source = column![
             text(r.source.word().caps()).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.muted),
-            text(r.source.note().caps()).font(theme::label_font()).size(11).color(p.dim),
+            text(r.source.note().caps()).font(theme::label_font()).size(13).color(p.dim),
         ]
         .spacing(2)
         .width(90);

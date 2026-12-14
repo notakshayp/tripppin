@@ -1660,10 +1660,7 @@ fn tabs<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     for (i, t) in s.tabs.iter().enumerate() {
         let on = i == s.active;
         let label = row![
-            text(crate::theme::shown(format!("{:02}", i + 1)))
-                .font(theme::label_font())
-                .size(crate::theme::T_LABEL)
-                .color(p.dim),
+            kit::icon(kit::Icon::Folder, 16., if on { p.signal } else { p.muted }),
             text(crate::theme::shown(ellipsize(&t.name(), if s.win_w < 760.0 { 10 } else { 18 })))
                 .font(theme::label_font())
                 .size(crate::theme::T_LABEL)
@@ -1707,7 +1704,7 @@ fn tabs<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
 
 fn seg_key(p: &'static Palette, narrow: bool, label: &'static str, on: bool, i: usize) -> El<'static, Msg> {
     flat(
-        container(text(crate::theme::shown(label)).font(theme::label_font()).size(12).color(if on {
+        container(text(crate::theme::shown(label)).font(theme::label_font()).size(14).color(if on {
             p.text
         } else {
             p.muted
@@ -1747,7 +1744,7 @@ fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         let last = i + 1 == n;
         path = path.push(flat(
             container(
-                text(crate::theme::shown(ellipsize(&name, 18))).font(theme::label_font()).size(12).color(if last {
+                text(crate::theme::shown(ellipsize(&name, 18))).font(theme::label_font()).size(14).color(if last {
                     p.text
                 } else {
                     p.muted
@@ -1766,7 +1763,7 @@ fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
             container(
                 text(crate::theme::shown(if narrow { "" } else { "CLICK TO TYPE A PATH" }))
                     .font(theme::label_font())
-                    .size(11)
+                    .size(13)
                     .color(p.dim),
             )
             .padding(Padding::from([0, 12]))
@@ -1786,7 +1783,7 @@ fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
                 .on_input(Msg::PathInput)
                 .on_submit(Msg::PathSubmit)
                 .font(theme::label_font())
-                .size(12)
+                .size(14)
                 .padding(0)
                 .style(bare_input(p)),
         ]
@@ -1802,7 +1799,7 @@ fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
             .id(iced::widget::Id::new("files-find"))
             .on_input(Msg::Find)
             .font(theme::label_font())
-            .size(12)
+            .size(14)
             .padding(0)
             .style(bare_input(p)),
     ]
@@ -1811,21 +1808,21 @@ fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
     .padding(Padding::from([0, 14]));
     let mut top = row![
         arrow(kit::Icon::Back, "Back", t.hist.can_back(), Msg::Back),
-        kit::vrule(p.line),
+        Space::new().width(4),
         arrow(kit::Icon::Forward, "Forward", t.hist.can_forward(), Msg::Forward),
-        kit::vrule(p.line),
+        Space::new().width(4),
         arrow(kit::Icon::Up, "Up", t.path.parent().is_some(), Msg::Up),
-        kit::vrule(p.line),
+        Space::new().width(4),
         container(path).padding(Padding::from([0, 8])).center_y(44).width(Length::Fill).clip(true),
     ];
     let mut below = None;
     if !narrow {
-        top = top.push(kit::vrule(p.line)).push(container(find).width(340).center_y(44));
+        top = top.push(Space::new().width(4)).push(container(find).width(340).center_y(44));
     } else {
         below = Some(find);
     }
-    top = top.push(kit::vrule(p.line));
-    top = top.push(seg_key(p, narrow, "GRID", !s.list_view, 0)).push(kit::vrule(p.line)).push(seg_key(
+    top = top.push(Space::new().width(4));
+    top = top.push(seg_key(p, narrow, "GRID", !s.list_view, 0)).push(Space::new().width(4)).push(seg_key(
         p,
         narrow,
         "LIST",
@@ -1833,7 +1830,7 @@ fn toolbar<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
         1,
     ));
     // The window strip slides down over the top right corner.
-    let top = top.push(kit::vrule(p.line)).push(kit::strip_room()).height(44).align_y(Alignment::Center);
+    let top = top.push(Space::new().width(4)).push(kit::strip_room()).height(44).align_y(Alignment::Center);
     match below {
         Some(find) => {
             column![top, kit::rule(p.line), container(find).height(36).width(Length::Fill).center_y(36)].into()
@@ -2060,7 +2057,7 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
                         container(
                             text(crate::theme::shown(c.display().to_string()))
                                 .font(theme::label_font())
-                                .size(12)
+                                .size(14)
                                 .color(if on { p.text } else { p.muted }),
                         )
                         .padding(Padding::from([8, 14]))
@@ -2120,7 +2117,7 @@ fn content<'a>(s: &'a Files, p: &'static Palette) -> El<'a, Msg> {
                             .on_input(Msg::Input)
                             .on_submit(Msg::Submit)
                             .font(theme::label_font())
-                            .size(12)
+                            .size(14)
                             .padding(0)
                             .style(bare_input(p)),
                         kit::ikey(kit::Icon::Check, "OK", Key::Solid, Some(Msg::Submit), p),

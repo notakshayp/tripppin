@@ -52,7 +52,9 @@ value, max), cells (value, max, count), spark (values), line_chart (values, heig
 $source or $source.field (inside a list: $item, $index; $state.key for state). Actions: {do: refresh|run|open|set_state, ...}. \
 Use kind script ONLY for custom logic or drawing: script is JavaScript defining render(state, data) that returns a ui tree or \
 {canvas: {w, h, cmds}} (rect, circle, line, path, text) and optionally update(state, event); no DOM, no network, 50 ms and 8 MB \
-limits. The Tripppin look (Inter, flat widgets, fine separators, one accent) is applied for you and follows \
+limits. Lead with one primary value or action, one short supporting line and a small chart only if useful. Use \
+sentence case, Inter, 8-12 px gaps, spare space, no nested cards, no repeated title, no frames, shadows or decorative badges. \
+Keep controls compact and labels readable when resized. Use mono only for code. The host applies one accent and follows \
 light and dark, so never set colours except by tone. If widget_create returns an error, it names what to fix: fix and call again. \
 Call widget_create once it works, then reply with one short line about what the widget shows. ";
 
@@ -1900,9 +1902,9 @@ fn focus_view(a: &Ask) -> El<'_, Msg> {
     let body = iced::widget::responsive(move |size| {
         let w = size.width.min(FOCUS_W);
         kit::set_layout(w < COMPACT_AT, w < COMPACT_AT);
-        let pad = if w < COMPACT_AT { 12.0 } else { 24.0 };
+        let pad = if w < COMPACT_AT { 14.0 } else { 28.0 };
         let column = column![conversation(t, a.now, true, p), notice_and_composer(a, w, p)]
-            .spacing(16)
+            .spacing(22)
             .padding(Padding { top: pad, right: pad, bottom: 16.0, left: pad })
             .max_width(FOCUS_W)
             .height(Length::Fill);
@@ -1926,9 +1928,9 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
         let compact = size.width < COMPACT_AT || (a.show_side(narrow, t) && size.width - 300.0 < COMPACT_AT);
         kit::set_layout(compact, compact);
         let pad = if compact {
-            Padding { top: 12.0, right: 12.0, bottom: 10.0, left: 12.0 }
+            Padding { top: 14.0, right: 14.0, bottom: 12.0, left: 14.0 }
         } else {
-            Padding { top: 24.0, right: 32.0, bottom: 16.0, left: 32.0 }
+            Padding { top: 26.0, right: 36.0, bottom: 20.0, left: 36.0 }
         };
         let show_side = a.show_side(narrow, t);
         let main_w = if show_side && !narrow { size.width - 300.0 } else { size.width };
@@ -1939,11 +1941,16 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
                 .center(Length::Fill)
                 .into()
         } else {
-            column![conversation(t, a.now, !show_side, p), notice_and_composer(a, main_w, p)]
-                .spacing(16)
-                .padding(pad)
-                .width(Length::Fill)
-                .into()
+            container(
+                column![conversation(t, a.now, !show_side, p), notice_and_composer(a, main_w, p)]
+                    .spacing(22)
+                    .width(Length::Fill)
+                    .max_width(FOCUS_W),
+            )
+            .padding(pad)
+            .width(Length::Fill)
+            .center_x(Length::Fill)
+            .into()
         };
         let inner: El<'_, Msg> = if narrow {
             if show_side { sidebar(t, Length::Fill, p) } else { main }
@@ -1958,7 +1965,7 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
         }
         layout
             .push(tab_bar(a, narrow, size.width, p))
-            .push(kit::rule(p.line_strong))
+            .push(kit::rule(p.line))
             .push(container(inner).height(Length::Fill))
             .into()
     });
@@ -2016,7 +2023,30 @@ fn popover<'a>(pop: &'a Pop, p: &'static Palette) -> El<'a, Msg> {
     ]
     .spacing(8)
     .align_y(Alignment::Center);
-    let tabs = scrollable(kit::segmented(&names, pop.tab, Msg::PickTab, p))
+    let mut choices = row![].spacing(4).align_y(Alignment::Center);
+    for (i, name) in names.iter().enumerate() {
+        let mark: El<'a, Msg> = if i == 0 {
+            kit::icon(kit::Icon::Display, 17., p.text)
+        } else {
+            picker::provider_mark(providers::for_url(&pop.sources[i - 1].url).id, 17., p)
+        };
+        let selected = pop.tab == i;
+        choices = choices.push(
+            button(
+                row![mark, text((*name).to_owned()).font(label_font()).size(14).color(p.text)]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+            )
+            .padding([9, 12])
+            .on_press(Msg::PickTab(i))
+            .style(move |_, st| button::Style {
+                background: (selected || matches!(st, button::Status::Hovered)).then_some(Background::Color(p.inset)),
+                border: iced::border::rounded(9),
+                ..Default::default()
+            }),
+        );
+    }
+    let tabs = scrollable(choices)
         .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3).scroller_width(3)));
     let body: El<'a, Msg> = if pop.tab == 0 {
         let mut rows = column![].width(Length::Fill);
@@ -2189,7 +2219,7 @@ fn history<'a>(a: &'a Ask, h: &'a Hist, p: &'static Palette) -> El<'a, Msg> {
 }
 
 fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> El<'a, Msg> {
-    let mut r = row![].height(40).align_y(Alignment::Center);
+    let mut r = row![].spacing(4).height(40).align_y(Alignment::Center);
     for (i, t) in a.tabs.iter().enumerate() {
         let on = i == a.active;
         let v = t.born.value;
@@ -2207,12 +2237,20 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
             )
             .center_y(Length::Fill),
         )
-        .padding(Padding { top: 0.0, right: 6.0, bottom: 0.0, left: 16.0 })
+        .padding(Padding { top: 0.0, right: 11.0, bottom: 0.0, left: 13.0 })
         .height(Length::Fill)
-        .style(|_, _| button::Style::default())
+        .style(move |_, s| button::Style {
+            background: if on || matches!(s, button::Status::Hovered) {
+                Some(Background::Color(p.raised))
+            } else {
+                None
+            },
+            border: iced::border::rounded(8),
+            ..Default::default()
+        })
         .on_press(Msg::Select(i));
         let close = button(container(kit::icon(kit::Icon::Close, 11.0, p.dim)).center_y(Length::Fill))
-            .padding(Padding { top: 0.0, right: 16.0, bottom: 0.0, left: 6.0 })
+            .padding(Padding { top: 0.0, right: 10.0, bottom: 0.0, left: 3.0 })
             .height(Length::Fill)
             .style(move |_, s| button::Style {
                 text_color: if matches!(s, button::Status::Hovered) { p.signal } else { p.dim },
@@ -2222,7 +2260,7 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
         let close = kit::tip(close, "Close chat", p);
         let face: El<'a, Msg> = if t.title.is_empty() { face.into() } else { kit::tip(face, t.title.trim(), p) };
         let cell = container(row![face, close].align_y(Alignment::Center)).height(Length::Fill);
-        r = r.push(cell).push(kit::vrule(p.line_strong));
+        r = r.push(cell);
     }
     let plus = button(container(kit::icon(kit::Icon::Plus, 14.0, p.text)).center(Length::Fill))
         .width(40)
@@ -2301,90 +2339,20 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
     let hist = kit::tip(hist, "History: past chats (Ctrl H)", p);
     // Keep New visible when the tab list scrolls. A second line clears the floating
     // window strip on a narrow tile, where reserving its full width would hide the tabs.
-    let mut bar = row![tabs, kit::vrule(p.line_strong), plus, focus, hist].extend(end).height(40);
+    let mut bar = row![tabs, plus, focus, hist].extend(end).spacing(3).height(40);
     if total_w >= 740.0 {
         bar = bar.push(kit::strip_room());
     }
     container(bar)
         .height(40)
-        .style(move |_| container::Style { background: Some(Background::Color(p.inset)), ..Default::default() })
+        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
         .into()
 }
 
-/// The beat of the working indicator: one lap of the border, and one breath of the mark.
-const LAP: f32 = 2.4;
+/// The beat of the working indicator's mark.
 const BREATH: f32 = 1.6;
-
-/// The working indicator's border: a hairline box with a short bright segment running round it.
-struct Runner {
-    phase: f32,
-    line: Color,
-    lit: Color,
-}
-
-impl<M> iced::widget::canvas::Program<M> for Runner {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &(),
-        renderer: &iced::Renderer,
-        _theme: &iced::Theme,
-        bounds: iced::Rectangle,
-        _cursor: iced::mouse::Cursor,
-    ) -> Vec<iced::widget::canvas::Geometry> {
-        use iced::widget::canvas::{Frame, Path, Stroke};
-        let mut f = Frame::new(renderer, bounds.size());
-        let (w, h) = (bounds.width - 1.0, bounds.height - 1.0);
-        f.stroke(
-            &Path::rectangle(iced::Point::new(0.5, 0.5), iced::Size::new(w, h)),
-            Stroke::default().with_color(self.line).with_width(1.0),
-        );
-        let lap = 2.0 * (w + h);
-        let seg = runner_points(self.phase * lap, lap * 0.12, w, h);
-        let path = Path::new(|b| {
-            for (k, pt) in seg.iter().enumerate() {
-                if k == 0 { b.move_to(*pt) } else { b.line_to(*pt) }
-            }
-        });
-        f.stroke(&path, Stroke::default().with_color(self.lit).with_width(2.0));
-        vec![f.into_geometry()]
-    }
-}
-
-/// The points of a stretch `len` long that starts `from` along a `w` x `h` box's edge
-/// (clockwise from the top left), with a point at each corner it turns.
-fn runner_points(from: f32, len: f32, w: f32, h: f32) -> Vec<iced::Point> {
-    let lap = 2.0 * (w + h);
-    let at = |d: f32| {
-        let d = d.rem_euclid(lap);
-        let (x, y) = if d < w {
-            (d, 0.0)
-        } else if d < w + h {
-            (w, d - w)
-        } else if d < 2.0 * w + h {
-            (w - (d - w - h), h)
-        } else {
-            (0.0, h - (d - 2.0 * w - h))
-        };
-        iced::Point::new(x + 0.5, y + 0.5)
-    };
-    let start = from.rem_euclid(lap);
-    let mut pts = vec![at(start)];
-    for c in [w, w + h, 2.0 * w + h, lap, lap + w, lap + w + h, lap + 2.0 * w + h] {
-        if c > start && c < start + len {
-            pts.push(at(c));
-        }
-    }
-    pts.push(at(start + len));
-    pts
-}
-
-/// What the chat is doing now, in a hairline box with a segment running round it and the spark
-/// mark breathing; a retry shows in the signal colour with its countdown.
 fn working<'a>(t: &'a Tab, now: Instant, p: &'static Palette) -> El<'a, Msg> {
     let secs = now.saturating_duration_since(t.since).as_secs_f32();
-    let phase = (secs / LAP).fract();
     let breath = 0.55 + 0.45 * (secs / BREATH * std::f32::consts::TAU).cos();
     let retry = t.retry_at.and_then(|r| r.checked_duration_since(now));
     let (words, c) = match retry {
@@ -2393,19 +2361,13 @@ fn working<'a>(t: &'a Tab, now: Instant, p: &'static Palette) -> El<'a, Msg> {
         None => (format!("{} · {}s", t.waiting, secs as u64), p.muted),
     };
     let lit = if retry.is_some() { p.signal } else { p.spark };
-    // Long status lines (a prompt being read, a retry) wrap: the box grows to its words and is
-    // never wider than the conversation.
+    // Long status lines (a prompt being read, a retry) wrap within the conversation width.
     let words =
         text(words).font(label_font()).size(crate::theme::T_LABEL).color(c).wrapping(text::Wrapping::WordOrGlyph);
-    let inside = container(
-        row![kit::icon(kit::Icon::Spark, 14.0, fade(lit, breath)), words].spacing(10).align_y(Alignment::Center),
-    )
-    .padding(Padding::from([9, 12]))
-    .max_width(806);
-    // The words set the box's size (a stack takes its first layer's); the border is drawn over it.
-    let border =
-        iced::widget::canvas(Runner { phase, line: p.line_strong, lit }).width(Length::Fill).height(Length::Fill);
-    stack![inside, border].into()
+    container(row![kit::icon(kit::Icon::Spark, 14.0, fade(lit, breath)), words].spacing(10).align_y(Alignment::Center))
+        .padding(Padding { left: 23.0, top: 2.0, bottom: 2.0, right: 0.0 })
+        .max_width(FOCUS_W)
+        .into()
 }
 
 /// The plan in the conversation when the side pane is hidden: each step with its box ticked off.
@@ -2425,13 +2387,7 @@ fn plan_card<'a>(plan: &'a [PlanStep], p: &'static Palette) -> El<'a, Msg> {
                 .padding(Padding::from([6, 12])),
         );
     }
-    container(col)
-        .max_width(860)
-        .style(move |_| container::Style {
-            border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
-            ..Default::default()
-        })
-        .into()
+    container(col).max_width(FOCUS_W).into()
 }
 
 fn plan_ink(s: &PlanStep, current: bool, p: &'static Palette) -> Color {
@@ -2544,8 +2500,8 @@ fn state_label(s: Status) -> &'static str {
 }
 
 fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Palette) -> El<'a, Msg> {
-    let mut col = column![].spacing(16).width(Length::Fill);
-    // "TRIP" labels the first thing after a request; later pieces line up under it.
+    let mut col = column![].spacing(26).width(Length::Fill);
+    // Label the first reply after each request; later pieces continue in the same voice.
     let mut after_you = false;
     let mut i = 0;
     while i < t.items.len() {
@@ -2598,7 +2554,7 @@ fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Pal
                 col = col.push(who("", p.spark, body, shift, v));
             }
             Kind::Tool(_) => {
-                // A run of steps is one bordered table.
+                // A run of steps shares one compact activity disclosure.
                 let start = i;
                 while i + 1 < t.items.len() && matches!(t.items[i + 1].kind, Kind::Tool(_)) {
                     i += 1;
@@ -2615,7 +2571,7 @@ fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Pal
                     if expanded { "Hide activity" } else { "Show activity" },
                     if count == 1 { "step" } else { "steps" }
                 );
-                let mut table = column![kit::key(&summary, Key::Ghost, Some(Msg::Activity(start)), p)];
+                let mut table = column![kit::key(&summary, Key::Ghost, Some(Msg::Activity(start)), p)].spacing(3);
                 if expanded {
                     for (n, (j, nested, status)) in nest_order(&t.items, start, i, t.running).into_iter().enumerate() {
                         let it = &t.items[j];
@@ -2624,10 +2580,7 @@ fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Pal
                         }
                     }
                 }
-                let table = container(table).max_width(860).style(move |_| container::Style {
-                    border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
-                    ..Default::default()
-                });
+                let table = container(table).max_width(FOCUS_W);
                 col = col.push(who(if after_you { "TRIP" } else { "" }, p.spark, table.into(), shift, v));
                 after_you = false;
             }
@@ -2953,18 +2906,26 @@ fn who<'a>(name: &'static str, c: Color, body: El<'a, Msg>, shift: f32, v: f32) 
     if name.is_empty() {
         return body;
     }
-    if kit::compact() {
-        return column![kit::label_c(name, fade(c, v)), body].spacing(4).into();
+    let shift = Padding { left: shift, ..Padding::ZERO };
+    if name == "YOU" {
+        let label = text("You").font(label_font()).size(crate::theme::T_LABEL).color(fade(c, v));
+        let group = column![container(label).width(Length::Fill).align_x(Alignment::End), body]
+            .spacing(5)
+            .width(Length::Fill)
+            .max_width(680);
+        return container(row![Space::new().width(Length::Fill), group].width(Length::Fill)).padding(shift).into();
     }
-    let tag = container(
-        text(crate::theme::shown(if name == "YOU" { "You" } else { "Tripppin" }))
-            .font(label_font())
-            .size(crate::theme::T_LABEL)
-            .color(fade(c, v)),
-    )
-    .width(62)
-    .padding(Padding { top: 3.0, ..Padding::ZERO });
-    row![tag, body].spacing(12).padding(Padding { left: shift, ..Padding::ZERO }).into()
+    let header = row![
+        kit::icon(kit::Icon::Spark, 15.0, fade(c, v)),
+        text("Tripppin").font(label_bold()).size(crate::theme::T_LABEL).color(fade(c, v)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    column![header, container(body).padding(Padding { left: 23.0, ..Padding::ZERO })]
+        .spacing(7)
+        .width(Length::Fill)
+        .padding(shift)
+        .into()
 }
 
 /// Which agent a step belongs to: `Some((n, true))` for agent n's own row ("agent 2"),
@@ -3090,7 +3051,8 @@ fn step_row<'a>(
     let mut col = column![
         row![face, container(copy_key(index, p)).padding(Padding { top: 6.0, right: 6.0, ..Padding::ZERO })]
             .align_y(Alignment::Start)
-    ];
+    ]
+    .spacing(2);
     // Opened: the whole detail and the output, as text you can select.
     let pad = Padding { top: 4.0, right: 10.0, bottom: 10.0, left: if kit::compact() { 10.0 } else { 144.0 } };
     if t.expanded && item.stamp.0 > 0 && item.stamp.0 != usize::MAX {
@@ -3103,11 +3065,10 @@ fn step_row<'a>(
             .push(container(selectable(item, index, 1, label_font(), crate::theme::T_LABEL, p.muted, p)).padding(pad));
     }
     if nested {
-        // A sub-agent's step: indented under its agent, behind a green hairline.
-        let body = column![col, kit::rule(p.line)].width(Length::Fill);
-        return row![Space::new().width(26), kit::vrule(fade(p.spark, v)), body].height(Length::Shrink).into();
+        // A sub-agent's step sits just beneath its agent, behind a green hairline.
+        return row![Space::new().width(26), kit::vrule(fade(p.spark, v)), col].height(Length::Shrink).into();
     }
-    column![col, kit::rule(p.line)].into()
+    col.into()
 }
 
 fn ok_box<'a>(req: &'a Confirm, instead: Option<&'a str>, p: &'static Palette) -> El<'a, Msg> {
@@ -3302,22 +3263,27 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
     }
     let (glyph, msg, word) =
         if t.running { (kit::Icon::Stop, Msg::Stop, "Stop") } else { (kit::Icon::Send, Msg::Send, "Send") };
+    let is_running = t.running;
     let send =
         button(container(kit::icon(glyph, 19.0, if t.running { p.danger } else { p.spark })).center(Length::Fill))
             .width(cm.btn_w)
             .height(Length::Fill)
             .padding(0)
-            .style(move |_, s| button::Style {
-                background: hover(s),
-                border: iced::border::rounded(7),
+            .style(move |_, _| button::Style {
+                background: Some(Background::Color(if is_running { p.raised } else { mix(p.signal, p.panel, 0.82) })),
+                border: iced::border::rounded(9),
                 ..Default::default()
             })
             .on_press(msg);
     let send = kit::tip(send, word, p);
-    let composer = column![
-        row![prompt, input, model, mic, talk, send].height(54).align_y(Alignment::Center),
-        kit::rule(p.line_strong)
-    ];
+    let composer = container(row![prompt, input, model, mic, talk, send].height(54).align_y(Alignment::Center))
+        .padding(Padding::from([4, 7]))
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(p.inset)),
+            border: Border { color: p.line, width: 1.0, radius: 12.0.into() },
+            ..Default::default()
+        });
     if t.widget {
         col = col.push(
             text(crate::theme::shown("DESCRIBE A WIDGET · e.g. 'CPU graph with refresh', 'bitcoin price', 'pomodoro timer', 'battery and Wi-Fi'"))
@@ -3452,15 +3418,10 @@ mod tests {
     }
 
     #[test]
-    fn the_runner_turns_corners() {
-        // A 100 x 20 box: a stretch from 90 along the top, 30 long, ends 20 down the right side.
-        let pts = runner_points(90.0, 30.0, 100.0, 20.0);
-        assert_eq!(pts.len(), 3);
-        assert_eq!((pts[1].x, pts[1].y), (100.5, 0.5));
-        assert_eq!((pts[2].x, pts[2].y), (100.5, 20.5));
-        // Past the end of the lap it wraps to the start.
-        let pts = runner_points(235.0, 10.0, 100.0, 20.0);
-        assert_eq!((pts[1].x, pts[1].y), (0.5, 0.5));
+    fn widget_prompt_matches_the_desktop() {
+        for phrase in ["Inter", "one primary value", "no nested cards", "light and dark"] {
+            assert!(WIDGET_BRIEF.contains(phrase));
+        }
     }
 
     #[test]

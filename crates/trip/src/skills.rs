@@ -61,6 +61,8 @@ need several searches.",
 widget_update check their own result and print it: errors, what each source returned, and a preview image path. \
 Fix every error with widget_update and read the check again. Run `trip check <name>` in exec to see it any time \
 (exit 0 fine, 1 errors). widget_logs shows errors from the running desktop.\n\
+Use a calm, flat style: warm muted light/dark colors, mint accents, generous spacing, clean sans-serif type, \
+and no enclosing cards or decorative borders. Make the main value easy to scan and use a clear line_chart for trends. \
 Write a declarative widget (JSON, no code) unless you need logic. Example, a clock and disk bar: sources \
 [{\"name\":\"t\",\"builtin\":\"time\"},{\"name\":\"d\",\"cmd\":\"df / | awk 'NR==2{print $5}'\",\"every_secs\":60}], ui \
 {\"type\":\"col\",\"children\":[{\"type\":\"label\",\"text\":\"$t.hhmm\",\"size\":\"huge\"},{\"type\":\"bar\",\"value\":\"$d\"}]}. \

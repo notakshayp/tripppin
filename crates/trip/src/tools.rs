@@ -127,7 +127,9 @@ pub fn exec_pattern(command: &str) -> String {
 }
 
 /// What `widget_create` tells the model. Strict and complete, for a small model.
-pub const WIDGET_HELP: &str = "Put a widget on the desktop with ONE call; nothing needs installing. \
+pub const WIDGET_HELP: &str = "Put a widget on the desktop with ONE call; nothing needs installing. Style it with warm muted light/dark colors, \
+mint accents, generous spacing, clean sans-serif typography, and a flat open layout without enclosing cards or decorative borders. \
+Use a clear line_chart for trends and keep the main value easy to scan. \
 Prefer kind \"declarative\" (the default): you give JSON, no code. Fields: title, w, h (40 px cells), \"sources\" (where data \
 comes from), \"ui\" (a tree of nodes), optional \"state\" (named values the person can change) and \"permissions\" ({net: \
 [bare hosts]}, commands: [{name, cmd}]}). A source is {\"name\", \"cmd\" (ONE busybox shell line that prints a value and exits; \
@@ -216,7 +218,7 @@ cupsd, power-profiles-daemon or docker (these ask first).",
         ),
         t(
             "widget_update",
-            "Change a widget that is already on the desktop (same fields as widget_create; the ones you leave out stay as they \
+            "Change a widget that is already on the desktop (same fields and warm, flat visual guidance as widget_create; the ones you leave out stay as they \
 are). Its place on the desktop is kept.",
             &[
                 ("title", "string", "Short title, letters, numbers, spaces, dashes."),

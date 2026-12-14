@@ -36,9 +36,11 @@ Reordered on 2026-11-20: the AI comes before the desktop. The AI shell runs in a
 
 ## Desktop design refresh (2026-12-14)
 
-- The shell, launcher, Ask, Trippers, Files, Apps, Settings, lock screen, setup and installer share quieter controls and a flat visual style. Widget previews and the widget hosts follow the same palette.
-- New profiles use a plain background, sans type and mint accents. Saved appearance choices keep their existing meanings. Destructive installer actions use a separate danger colour.
-- Tested the release build in an isolated Alpine session with demo disks. Check physical window dragging and the full login and install flow before release.
+- The shell adds an Ask field on the desktop, a compact icon toolbar, rounded windows and lighter shadows. New profiles use plain, sans, mint and a hidden dock. Saved preferences take precedence.
+- Ask uses a centered conversation and composer. Settings and the model picker share local SVGs for all eleven cloud providers. Licenses are under `crates/desktop/assets/providers`.
+- Apps, Trippers, Files, Settings, setup, lock and installer use the shared layout and type conventions. Installer disk erasure keeps a dedicated danger treatment.
+- Widget creation and editing prompts, the native renderer and legacy web styles follow [the widget design guide](WIDGET-DESIGN.md). Grip drags only fetch the cursor during motion and label the projected half.
+- [ ] Verify the physical drag feel, power and login controls, then run an end-to-end installation on a disposable disk before release.
 
 ## Desktop and voice preview (2026-12-14)
 

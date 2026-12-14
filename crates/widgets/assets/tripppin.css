@@ -4,7 +4,7 @@
 @font-face { font-family: "JetBrains Mono"; src: url("/_/fonts/JetBrainsMono.ttf"); font-weight: 100 800; }
 
 :root, :root[data-theme="dark"] {
-  --ground: #131514; --grid: #252925; --panel: #1c1f1d; --inset: #171a18; --raised: #2b302d;
+  --ground: #131514; --grid: #252925; --panel: #242725; --inset: #171a18; --raised: #2b302d;
   --line: #363c39; --line-strong: #757f79; --text: #f4f4ef; --muted: #b6bcb8; --dim: #9ca59e;
   --signal: #89d7ae; --spark: #89d7ae; --on-signal: #131514;
   --ok: #89d7ae; --warn: #ffbf78; --bad: #ff918a;
@@ -12,14 +12,14 @@
   --ui: "Inter", system-ui, sans-serif; --mono: "JetBrains Mono", ui-monospace, monospace;
 }
 :root[data-theme="light"] {
-  --ground: #eeede7; --grid: #dadbd4; --panel: #f7f6f1; --inset: #eeede7; --raised: #fffffc;
+  --ground: #eeede7; --grid: #dadbd4; --panel: #fcfbf7; --inset: #eeede7; --raised: #fffffc;
   --line: #d9dbd3; --line-strong: #858c86; --text: #212523; --muted: #545d58; --dim: #606861;
   --signal: #246744; --spark: #246744; --on-signal: #f7faf7;
   --ok: #246744; --warn: #8f5100; --bad: #ae3129;
 }
 
 * { box-sizing: border-box; border-radius: 0; }
-html { background: transparent; color-scheme: dark; }
+html { background: var(--ground); color-scheme: dark; }
 html[data-theme="light"] { color-scheme: light; }
 body {
   margin: 0; height: 100vh; overflow: hidden; padding: 14px;
@@ -97,3 +97,18 @@ input:focus, select:focus, textarea:focus { border-color: var(--signal); }
 .chart .line { fill: none; stroke: var(--signal); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 .chart .area { fill: var(--signal); opacity: 0.12; stroke: none; }
 .chart .grid { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
+
+/* Give older HTML widgets a soft surface and space, while keeping their content open and flat. */
+body { margin: 5px; height: calc(100vh - 10px); padding: 16px; background: var(--panel); border: 0; border-radius: 14px; font-size: 15px; line-height: 1.5; }
+.card, .inset { background: transparent; border: 0; padding: 12px 0; }
+.label { font: 500 12px/1.2 var(--ui); text-transform: none; letter-spacing: 0; }
+.big { font: 600 42px/1.05 var(--ui); letter-spacing: -0.04em; }
+.huge { font: 600 64px/1 var(--ui); letter-spacing: -0.05em; }
+.bar { height: 7px; background: var(--inset); border: 0; border-radius: 999px; }
+.bar > i { border-radius: inherit; background: var(--spark); }
+.spark { gap: 4px; border-color: var(--line); }
+.spark > i { background: var(--spark); border-radius: 3px 3px 0 0; }
+.chart { height: 96px; border-color: var(--line); }
+.chart .line { stroke: var(--spark); stroke-width: 2; }
+button, .btn { font: 500 13px/1.2 var(--ui); text-transform: none; letter-spacing: 0; border-radius: 8px; }
+input, select, textarea { background: var(--inset); border-color: var(--line); border-radius: 8px; font: 14px var(--ui); }
