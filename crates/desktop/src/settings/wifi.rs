@@ -158,11 +158,15 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let here: El<'_, Msg> = match &d.current {
         Some(c) => {
             let bars = d.nets.iter().find(|n| n.connected).map_or(4, |n| n.bars);
-            ui::line(vec![
-                ui::cell(ui::name(c, "", p), Length::Fill),
-                ui::cell(kit::cells(4, usize::from(bars), p.spark, p), 70),
-                kit::key("Forget", Key::Ghost, Some(Msg::Forget(c.clone())), p),
-            ])
+            let name =
+                ui::cell(ui::name(&kit::ellipsize(c, if kit::stacked() { 22 } else { 34 }), "", p), Length::Fill);
+            let signal = ui::cell(kit::cells(4, usize::from(bars), p.spark, p), 70);
+            let forget = kit::key("Forget", Key::Ghost, Some(Msg::Forget(c.clone())), p);
+            if kit::stacked() {
+                column![name, ui::line(vec![signal, forget])].spacing(8).width(Length::Fill).into()
+            } else {
+                ui::line(vec![name, signal, forget])
+            }
         }
         None => ui::muted(if s.loaded { "not connected" } else { "looking..." }, p),
     };
@@ -170,12 +174,16 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
 
     let mut list = Vec::new();
     for n in d.nets.iter().filter(|n| !n.connected) {
-        list.push(ui::line(vec![
-            ui::cell(ui::name(&n.name, "", p), Length::Fill),
-            ui::cell(ui::muted(if n.secured { "secured" } else { "open" }, p), 90),
-            ui::cell(kit::cells(4, usize::from(n.bars), p.muted, p), 70),
-            kit::key("Connect", Key::Ghost, Some(Msg::Connect(n.name.clone())), p),
-        ]));
+        let name =
+            ui::cell(ui::name(&kit::ellipsize(&n.name, if kit::stacked() { 22 } else { 34 }), "", p), Length::Fill);
+        let secured = ui::cell(ui::muted(if n.secured { "secured" } else { "open" }, p), 90);
+        let signal = ui::cell(kit::cells(4, usize::from(n.bars), p.muted, p), 70);
+        let connect = kit::key("Connect", Key::Ghost, Some(Msg::Connect(n.name.clone())), p);
+        list.push(if kit::stacked() {
+            column![name, ui::line(vec![secured, signal, connect])].spacing(8).width(Length::Fill).into()
+        } else {
+            ui::line(vec![name, secured, signal, connect])
+        });
         if s.pw_for.as_deref() == Some(n.name.as_str()) {
             list.push(ui::line(vec![
                 ui::muted("password", p),

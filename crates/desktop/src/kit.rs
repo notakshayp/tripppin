@@ -240,6 +240,9 @@ pub fn ellipsize(s: &str, max: usize) -> String {
 /// The icon set: 24-unit grid, 2-unit square-capped strokes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
+    Sleep,
+    Restart,
+    Power,
     Close,
     Maximise,
     Restore,
@@ -284,7 +287,10 @@ pub enum Icon {
     Up,
 }
 
-const ICONS: [Icon; 42] = [
+const ICONS: [Icon; 45] = [
+    Icon::Sleep,
+    Icon::Restart,
+    Icon::Power,
     Icon::Close,
     Icon::Maximise,
     Icon::Restore,
@@ -333,6 +339,9 @@ impl Icon {
     /// The SVG path data (`d`), on a 24 x 24 grid.
     pub fn path(self) -> &'static str {
         match self {
+            Icon::Sleep => "M20 15A9 9 0 0 1 9 4A9 9 0 1 0 20 15Z",
+            Icon::Restart => "M4 5V10H9M4 10A8 8 0 1 1 5 16",
+            Icon::Power => "M12 2V11M7 5A9 9 0 1 0 17 5",
             Icon::Close => "M5 5L19 19M19 5L5 19",
             Icon::Maximise => "M5 5H19V19H5Z",
             Icon::Restore => "M8 8H19V19H8ZM5 15V5H15",

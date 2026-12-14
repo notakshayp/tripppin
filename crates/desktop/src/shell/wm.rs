@@ -224,11 +224,30 @@ fn is_popup(title: &str) -> bool {
     title == "Ask quick" || title.starts_with("Install")
 }
 
-pub fn framed(w: &Win) -> bool {
+/// Old processes survive an atomic upgrade. Keep their shell controls until
+/// the app is reopened with the same executable as this shell.
+pub fn native_app(w: &Win) -> bool {
     matches!(
         w.class.as_str(),
         "tripppin-ask" | "tripppin-files" | "tripppin-settings" | "tripppin-trippers" | "tripppin-apps"
     )
+}
+
+pub fn framed(w: &Win) -> bool {
+    #[cfg(target_os = "linux")]
+    if !native_app(w) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(app) = std::fs::metadata(format!("/proc/{}/exe", w.pid)) else { return false };
+        std::fs::metadata("/proc/self/exe").is_ok_and(|me| me.dev() == app.dev() && me.ino() == app.ino())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        native_app(w)
+    }
 }
 
 /// Clients without native controls retain the shell fallback.
@@ -554,19 +573,10 @@ pub fn edge_of(c: (f32, f32), mon: &Mon) -> i32 {
     }
 }
 
-/// The desktop a window dragged off the `dir` edge goes to: the next or previous one, or a new
-/// one past the last. None when there is nothing before the first.
+/// Only move to occupied neighbours. Creating a workspace is an explicit + action.
 pub fn edge_ws(wins: &[Win], cur: i64, dir: i32) -> Option<i64> {
-    let ids = wins.iter().map(|w| w.ws).filter(|&w| w > 0);
-    if dir > 0 {
-        Some(ids.filter(|&w| w > cur).min().unwrap_or(cur.max(ids_max(wins)) + 1))
-    } else {
-        ids.filter(|&w| w < cur).max().or((cur > 1).then_some(cur - 1))
-    }
-}
-
-fn ids_max(wins: &[Win]) -> i64 {
-    wins.iter().map(|w| w.ws).filter(|&w| w > 0).max().unwrap_or(0)
+    let ids = wins.iter().map(|w| w.ws).filter(|&id| id > 0);
+    if dir > 0 { ids.filter(|&id| id > cur).min() } else { ids.filter(|&id| id < cur).max() }
 }
 
 pub fn edge_cmds(src: &str, ws: i64) -> Vec<String> {
@@ -794,7 +804,11 @@ impl Wm {
         let mut cmds = Vec::new();
         if let Some(d) = &mut self.drag {
             let t = drop_target(&self.f.wins, self.f.ws, &d.src, c);
-            let dwelt = dwell_step(&mut d.edge, &mut d.edge_since, &mut d.switched, edge_of(c, &self.f.mon), now);
+            let mut edge = edge_of(c, &self.f.mon);
+            if !d.switched && (t.is_some() || edge_ws(&self.f.wins, self.f.ws, edge).is_none()) {
+                edge = 0;
+            }
+            let dwelt = dwell_step(&mut d.edge, &mut d.edge_since, &mut d.switched, edge, now);
             d.zone = t
                 .map(|w| {
                     Zone::at(
@@ -857,7 +871,7 @@ impl Wm {
             }
             let settled = self.focus_since.is_some_and(|t| now.duration_since(t) >= SHOW_AFTER);
             let gone = self.outside_since.is_some_and(|t| now.duration_since(t) >= HIDE_AFTER);
-            self.want = settled && !gone;
+            self.want = self.cand_win().is_some_and(native_app) || (settled && !gone);
         }
         self.reveal.to(if self.want { 1.0 } else { 0.0 });
     }
@@ -936,7 +950,12 @@ mod tests {
 
     #[test]
     fn controls_for_every_app_but_popups() {
-        assert!(!wants_controls(&Win { class: "tripppin-ask".into(), ws: 1, ..Default::default() }));
+        assert!(!wants_controls(&Win {
+            pid: std::process::id(),
+            class: "tripppin-ask".into(),
+            ws: 1,
+            ..Default::default()
+        }));
         assert!(wants_controls(&Win { class: "tripppin-desktop".into(), ws: 1, ..Default::default() }));
         assert!(!wants_controls(&Win { title: "Ask quick".into(), ws: 1, ..Default::default() }));
         assert!(wants_controls(&win("0x1", 1, (0, 0), (1, 1))));
@@ -982,7 +1001,11 @@ mod tests {
 
     #[test]
     fn holding_a_grip_drag_on_the_edge_switches_desktop_and_carries_on() {
-        let mut wm = on_screen(vec![win("0xa", 1, (8, 48), (900, 900)), win("0xb", 1, (912, 48), (900, 900))]);
+        let mut wm = on_screen(vec![
+            win("0xa", 1, (8, 48), (900, 900)),
+            win("0xb", 1, (912, 48), (900, 900)),
+            win("0xc", 2, (8, 48), (900, 900)),
+        ]);
         wm.drag = Some(Drag::new("0xa".into(), 1));
         let t0 = Instant::now();
         let at = |ms| t0 + Duration::from_millis(ms);
@@ -1006,7 +1029,11 @@ mod tests {
 
     #[test]
     fn super_drag_finds_its_window_and_dwells_too() {
-        let mut wm = on_screen(vec![win("0xa", 1, (8, 48), (900, 900)), win("0xb", 1, (912, 48), (900, 900))]);
+        let mut wm = on_screen(vec![
+            win("0xa", 1, (8, 48), (900, 900)),
+            win("0xb", 1, (912, 48), (900, 900)),
+            win("0xc", 2, (8, 48), (900, 900)),
+        ]);
         wm.hold = Some(Hold::default());
         assert!(wm.polling());
         let t0 = Instant::now();
@@ -1020,6 +1047,12 @@ mod tests {
         assert_eq!(wm.pending, vec!["movetoworkspace 2,address:0xb".to_string()]);
     }
 
+    #[test]
+    fn edges_do_not_create_workspaces() {
+        let wins = [win("0xa", 3, (8, 48), (900, 900))];
+        assert_eq!(edge_ws(&wins, 3, 1), None);
+        assert_eq!(edge_ws(&wins, 3, -1), None);
+    }
     #[test]
     fn key_names_are_short_and_whole() {
         assert_eq!(short_name("bitwarden"), "BITWRD");

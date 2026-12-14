@@ -90,28 +90,31 @@ pub fn parse_active_workspace(s: &str) -> i64 {
     json(s)["id"].as_i64().unwrap_or(1)
 }
 
-/// Keep the first five numeric shortcuts in their physical positions even when
-/// Hyprland drops an empty desktop between occupied ones.
+/// A number is a workspace address. Gaps do not represent empty desktops.
 pub fn visible_desktops(mut ids: Vec<i64>, current: i64) -> Vec<i64> {
     ids.push(current);
-    ids.retain(|i| *i > 0);
-    let end = ids.iter().copied().max().unwrap_or(1).min(5);
-    ids.extend(1..=end);
+    ids.retain(|id| *id > 0);
     ids.sort_unstable();
     ids.dedup();
     ids
 }
-
 #[test]
-fn desktop_gaps_keep_shortcut_positions() {
-    assert_eq!(visible_desktops(vec![1, 3], 3), vec![1, 2, 3]);
-    assert_eq!(visible_desktops(vec![-1, 42], 1), vec![1, 2, 3, 4, 5, 42]);
+fn no_phantom_desktops() {
+    assert_eq!(visible_desktops(vec![3], 3), vec![3]);
+    assert_eq!(visible_desktops(vec![1, 3, -99], 3), vec![1, 3]);
+    assert_eq!(visible_desktops(vec![], 4), vec![4]);
 }
 
 /// Ids of the real workspaces (special ones, like the scratchpad, have negative ids).
 pub fn parse_workspaces(s: &str) -> Vec<i64> {
-    let mut ids: Vec<i64> =
-        json(s).as_array().into_iter().flatten().filter_map(|w| w["id"].as_i64()).filter(|id| *id > 0).collect();
+    let mut ids: Vec<i64> = json(s)
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|w| w["windows"].as_u64() != Some(0))
+        .filter_map(|w| w["id"].as_i64())
+        .filter(|id| *id > 0)
+        .collect();
     ids.sort_unstable();
     ids
 }

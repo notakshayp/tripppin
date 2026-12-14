@@ -106,8 +106,6 @@ struct Lock {
     swings: Vec<f32>,
     /// Caps lock looks to be on (guessed from the letters typed).
     caps: bool,
-    /// Short name of the active keyboard layout, e.g. "US".
-    layout: String,
 }
 
 #[cfg_attr(target_os = "linux", iced_sessionlock::to_session_message)]
@@ -151,7 +149,6 @@ impl Lock {
             shake: Spring::new(0.0),
             swings: Vec::new(),
             caps: false,
-            layout: layout_name(),
         };
         (lock, Task::batch([iced::widget::operation::focus(field_id()), crate::shot::take(Msg::Shot)]))
     }
@@ -252,24 +249,6 @@ fn check(_user: &str, password: &str) -> bool {
     password == "tripppin"
 }
 
-/// The active keyboard layout as a short code ("US"), from Hyprland; "--" when unknown.
-fn layout_name() -> String {
-    let out = std::process::Command::new("hyprctl").args(["devices", "-j"]).output().ok();
-    let json = out.and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok());
-    let name = json
-        .as_ref()
-        .and_then(|v| v["keyboards"].as_array())
-        .and_then(|k| k.iter().find(|k| k["main"].as_bool() == Some(true)).or_else(|| k.first()))
-        .and_then(|k| k["active_keymap"].as_str().map(str::to_string));
-    match name {
-        Some(n) => match (n.find('('), n.find(')')) {
-            (Some(a), Some(b)) if b > a + 1 => n[a + 1..b].caps(),
-            _ => n.chars().take(2).collect::<String>().caps(),
-        },
-        None => "--".into(),
-    }
-}
-
 fn subscription(s: &Lock) -> Subscription<Msg> {
     let mut subs = vec![
         iced::time::every(Duration::from_secs(2)).map(|_| Msg::Tick),
@@ -332,21 +311,21 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
         ..Default::default()
     });
     let hint = match s.phase {
-        Phase::Wrong => text(crate::theme::shown("Wrong password")).font(label_bold()).size(13).color(p.danger),
-        Phase::Checking => text(crate::theme::shown("Checking…")).font(label_font()).size(13).color(p.muted),
-        Phase::Typing => {
-            if s.caps {
-                text(crate::theme::shown("Caps Lock is on")).font(label_bold()).size(13).color(p.signal)
-            } else {
-                text(crate::theme::shown("Enter your password to unlock")).font(label_font()).size(13).color(p.dim)
-            }
-        }
+        Phase::Wrong => Some(text("Wrong password").font(label_bold()).size(13).color(p.danger)),
+        Phase::Checking => Some(text("Checking…").font(label_font()).size(13).color(p.muted)),
+        Phase::Typing if s.caps => Some(text("Caps Lock is on").font(label_bold()).size(13).color(p.signal)),
+        Phase::Typing => None,
     };
     let shake = s.shake.value.clamp(-24.0, 24.0);
     let keys = iced::widget::row![
-        kit::key("Sleep", Key::Ghost, Some(Msg::Run("loginctl suspend || doas -n /usr/bin/trip-root suspend")), p),
-        kit::key("Restart", Key::Ghost, Some(Msg::Run("doas -n /usr/bin/trip-root reboot")), p),
-        kit::key("Power off", Key::Ghost, Some(Msg::Run("doas -n /usr/bin/trip-root poweroff")), p),
+        kit::icon_button(
+            kit::Icon::Sleep,
+            "Sleep",
+            Some(Msg::Run("loginctl suspend || doas -n /usr/bin/trip-root suspend")),
+            p
+        ),
+        kit::icon_button(kit::Icon::Restart, "Restart", Some(Msg::Run("doas -n /usr/bin/trip-root reboot")), p),
+        kit::icon_button(kit::Icon::Power, "Power off", Some(Msg::Run("doas -n /usr/bin/trip-root poweroff")), p),
     ]
     .spacing(8)
     .wrap();
@@ -364,7 +343,6 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
-                    (s.layout != "--").then(|| text(format!("Keyboard · {}", s.layout)).size(13).color(p.muted)),
                     iced::widget::row![
                         container(field).width(Length::Fill).padding(Padding {
                             left: shake.max(0.0),
@@ -373,7 +351,7 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
                         }),
                         kit::ikey(
                             kit::Icon::Forward,
-                            "Unlock",
+                            "",
                             Key::Solid,
                             (s.phase != Phase::Checking).then_some(Msg::Submit),
                             p
@@ -381,7 +359,6 @@ fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
-                    kit::rule(p.line),
                     hint
                 ]
                 .spacing(10)

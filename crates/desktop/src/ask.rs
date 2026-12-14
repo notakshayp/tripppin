@@ -1887,6 +1887,15 @@ fn focus_view(a: &Ask) -> El<'_, Msg> {
     .padding(0)
     .style(move |_, s| button::Style {
         background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
+        border: Border {
+            color: if matches!(s, button::Status::Hovered | button::Status::Pressed) {
+                p.line_strong
+            } else {
+                Color::TRANSPARENT
+            },
+            width: 1.0,
+            radius: 8.0.into(),
+        },
         ..Default::default()
     })
     .on_press(Msg::FocusMode(false));
@@ -2586,6 +2595,9 @@ fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Pal
     } else if t.running {
         col = col.push(who("", p.spark, working(t, now, p), 0.0, 1.0));
     }
+    // Reserve a small gutter for the vertical scrollbar so it never sits over selectable
+    // message text or the copy controls at compact widths.
+    let col = container(col).padding(Padding { right: 16.0, ..Padding::ZERO });
     crate::elastic::elastic(scrollable(col).anchor_bottom().height(Length::Fill).width(Length::Fill)).into()
 }
 
@@ -2890,7 +2902,16 @@ fn message<'a>(item: &'a Item, i: usize, p: &'static Palette) -> El<'a, Msg> {
             .on_press(Msg::Raw(i));
         keys = keys.push(kit::tip(b, if item.raw { "Show formatted" } else { "Show as text to select" }, p));
     }
-    row![container(content).max_width(760), keys].spacing(8).align_y(Alignment::Start).into()
+    let face = container(content).max_width(760).padding(Padding::from([12, 15])).style(move |_| container::Style {
+        background: Some(Background::Color(if reply { p.raised } else { p.inset })),
+        border: Border {
+            color: if reply { p.line } else { mix(p.signal, p.panel, 0.58) },
+            width: 1.0,
+            radius: 16.0.into(),
+        },
+        ..Default::default()
+    });
+    row![face, keys].spacing(8).align_y(Alignment::Start).into()
 }
 
 fn who<'a>(name: &'static str, c: Color, body: El<'a, Msg>, shift: f32, v: f32) -> El<'a, Msg> {
@@ -3209,12 +3230,21 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
     let model_face: El<'a, Msg> = if !a.has_model {
         kit::icon(kit::Icon::Settings, 16.0, p.muted)
     } else if kit::compact() {
-        kit::mono(if a.model.1 { "Local" } else { "Cloud" }, crate::theme::T_LABEL, p.muted)
+        picker::model_mark(&a.model.0, 18., p)
     } else {
-        kit::mono(kit::ellipsize(&label, cm.model_chars), crate::theme::T_LABEL, p.muted)
+        row![
+            picker::model_mark(&a.model.0, 17., p),
+            text(kit::ellipsize(&a.model.0, cm.model_chars.saturating_sub(3)))
+                .font(theme::ui())
+                .size(13)
+                .color(p.muted)
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
     };
-    let model = button(container(model_face).center_y(Length::Fill))
-        .padding(Padding::from([0, cm.model_pad]))
+    let model = button(container(model_face).center_y(Length::Fill).clip(true))
+        .padding(Padding::from([0, if kit::compact() { 6 } else { cm.model_pad }]))
         .height(Length::Fill)
         .style(move |_, s| button::Style { background: hover(s), ..Default::default() })
         .on_press(Msg::PickOpen);

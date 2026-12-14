@@ -20,11 +20,57 @@ fn brand(id: &str) -> Option<&'static [u8]> {
         "mistral" => include_bytes!("../assets/providers/mistralai.svg"),
         "deepseek" => include_bytes!("../assets/providers/deepseek.svg"),
         "sarvam" => include_bytes!("../assets/providers/sarvam.svg"),
+        "meta" => include_bytes!("../assets/providers/meta.svg"),
+        "nvidia" => include_bytes!("../assets/providers/nvidia.svg"),
+        "alibaba" => include_bytes!("../assets/providers/alibaba.svg"),
         "groq" => include_bytes!("../assets/providers/groq.svg"),
         "xai" => include_bytes!("../assets/providers/xai.svg"),
         "together" => include_bytes!("../assets/providers/together.svg"),
         _ => return None,
     })
+}
+
+/// A locally embedded mark inferred from a model ID. Unknown or custom models have no mark.
+/// This keeps the picker useful for OpenRouter and other catalogs that mix model makers.
+fn model_brand(id: &str) -> Option<&'static [u8]> {
+    let id = id.to_ascii_lowercase();
+    let provider = if id.contains("llama") || id.contains("meta-") || id.starts_with("meta/") {
+        "meta"
+    } else if id.contains("nvidia") {
+        "nvidia"
+    } else if id.contains("gemini") {
+        "gemini"
+    } else if id.contains("gpt-") || id.starts_with("openai/") || id.contains("chatgpt") {
+        "openai"
+    } else if id.contains("sarvam") {
+        "sarvam"
+    } else if id.contains("claude") || id.starts_with("anthropic/") {
+        "anthropic"
+    } else if id.contains("deepseek") {
+        "deepseek"
+    } else if id.contains("mistral") || id.contains("mixtral") {
+        "mistral"
+    } else if id.contains("grok") {
+        "xai"
+    } else if id.contains("qwen") {
+        "alibaba"
+    } else {
+        return None;
+    };
+    brand(provider)
+}
+
+/// Model maker mark for model picker rows. Falls back to the neutral terminal glyph.
+pub fn model_mark<'a, M: 'a>(id: &str, size: f32, p: &'static Palette) -> El<'a, M> {
+    use iced::widget::svg;
+    match model_brand(id) {
+        Some(bytes) => svg(svg::Handle::from_memory(bytes))
+            .width(size)
+            .height(size)
+            .style(move |_, _| svg::Style { color: Some(p.text) })
+            .into(),
+        None => kit::icon(Icon::Terminal, size, p.muted),
+    }
 }
 
 pub fn provider_mark<'a, M: 'a>(id: &str, size: f32, p: &'static Palette) -> El<'a, M> {
@@ -42,6 +88,14 @@ pub fn provider_mark<'a, M: 'a>(id: &str, size: f32, p: &'static Palette) -> El<
     }
 }
 
+#[test]
+fn common_catalog_models_have_marks() {
+    for id in
+        ["meta-llama/llama-3", "nvidia/nemotron", "google/gemini-2", "openai/gpt-4", "sarvam-ai/sarvam", "qwen/qwen3"]
+    {
+        assert!(model_brand(id).is_some(), "{id}");
+    }
+}
 #[test]
 fn every_named_service_has_an_embedded_mark() {
     for pr in providers::PROVIDERS {
@@ -305,7 +359,7 @@ pub fn list<'a, M: Clone + 'a>(
         let on = m.id == current;
         let title = if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() };
         let facts = m.badges();
-        let sub = if title == m.id { facts.join(" · ") } else { format!("{} · {}", m.id, facts.join(" · ")) };
+        let sub = facts.join(" · ");
         let key: El<'a, M> = if on {
             row![kit::led(p.spark, 8.0), kit::mono("IN USE", theme::T_LABEL, p.text)]
                 .spacing(8)
@@ -315,22 +369,33 @@ pub fn list<'a, M: Clone + 'a>(
             kit::ikey(Icon::Check, "Use", Key::Ghost, Some(on_use(m.id.clone())), p)
         };
         let name = column![
-            text(kit::ellipsize(title, 60)).font(theme::ui()).size(theme::T_BODY).color(p.text),
-            text(crate::theme::shown(kit::ellipsize(sub.trim_end_matches(" · "), 120)))
-                .font(theme::label_font())
-                .size(theme::T_LABEL)
-                .color(p.muted)
+            text(kit::ellipsize(title, if kit::compact() { 22 } else { 38 }))
+                .wrapping(text::Wrapping::None)
+                .font(theme::ui())
+                .size(theme::T_BODY)
+                .color(p.text),
+            text(crate::theme::shown(kit::ellipsize(
+                sub.trim_end_matches(" · "),
+                if kit::compact() { 26 } else { 44 }
+            )))
+            .font(theme::label_font())
+            .size(theme::T_LABEL)
+            .color(p.muted)
         ]
         .spacing(3)
         .width(Length::Fill);
         rows = rows.push(
-            container(row![name, key].spacing(14).align_y(Alignment::Center))
-                .padding(Padding { top: 9.0, bottom: 9.0, left: 12.0, right: 20.0 })
-                .width(Length::Fill)
-                .style(move |_| container::Style {
-                    background: on.then_some(Background::Color(p.raised)),
-                    ..Default::default()
-                }),
+            container(
+                row![model_mark(&m.id, 20.0, p), container(name).width(Length::Fill).clip(true), key]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+            )
+            .padding(Padding { top: 9.0, bottom: 9.0, left: 12.0, right: 20.0 })
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: on.then_some(Background::Color(p.raised)),
+                ..Default::default()
+            }),
         );
         rows = rows.push(kit::rule(p.line));
     }

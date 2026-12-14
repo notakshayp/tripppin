@@ -113,12 +113,25 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
                         w.permissions.commands.len(),
                         if w.permissions.net.is_empty() { "none".to_string() } else { w.permissions.net.join(", ") }
                     );
-                    ui::line(vec![
-                        ui::cell(ui::name(&w.title, &cmd, p), Length::Fill),
-                        ui::cell(ui::muted(format!("{} · {}×{}", w.kind.name(), w.w, w.h), p), 150),
-                        ui::cell(ui::muted(w.id.clone(), p), 100),
-                        kit::key("Hide", Key::Ghost, Some(Msg::Hide(w.id.clone())), p),
-                    ])
+                    let title = ui::cell(
+                        ui::name(
+                            &kit::ellipsize(&w.title, if kit::stacked() { 22 } else { 38 }),
+                            &kit::ellipsize(&cmd, if kit::stacked() { 34 } else { 52 }),
+                            p,
+                        ),
+                        Length::Fill,
+                    );
+                    let meta = ui::cell(ui::muted(format!("{} · {}×{}", w.kind.name(), w.w, w.h), p), 150);
+                    let id = ui::cell(ui::muted(kit::ellipsize(&w.id, 18), p), 100);
+                    let hide = kit::key("Hide", Key::Ghost, Some(Msg::Hide(w.id.clone())), p);
+                    if kit::stacked() {
+                        iced::widget::column![title, ui::line(vec![meta, id]), hide]
+                            .spacing(8)
+                            .width(Length::Fill)
+                            .into()
+                    } else {
+                        ui::line(vec![title, meta, id, hide])
+                    }
                 })
                 .collect(),
             p,
@@ -132,20 +145,28 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
                 .iter()
                 .map(|e| {
                     let how = if e.hidden { "hidden" } else { "built in" };
-                    let mut cells = vec![
-                        ui::cell(ui::name(&e.title, how, p), Length::Fill),
-                        ui::cell(ui::muted(format!("{} · {}×{}", e.kind, e.w, e.h), p), 150),
-                        kit::key("Add", Key::Signal, Some(Msg::Add(e.id.clone())), p),
-                    ];
+                    let title = ui::cell(
+                        ui::name(&kit::ellipsize(&e.title, if kit::stacked() { 22 } else { 38 }), how, p),
+                        Length::Fill,
+                    );
+                    let meta = ui::cell(ui::muted(format!("{} · {}×{}", e.kind, e.w, e.h), p), 150);
+                    let add = kit::key("Add", Key::Signal, Some(Msg::Add(e.id.clone())), p);
+                    let mut actions = vec![add];
                     if e.hidden {
                         if s.confirm.as_deref() == Some(e.id.as_str()) {
-                            cells.push(kit::key("Delete for good?", Key::Solid, Some(Msg::Delete(e.id.clone())), p));
-                            cells.push(kit::key("No", Key::Ghost, Some(Msg::CancelDelete), p));
+                            actions.push(kit::key("Delete for good?", Key::Solid, Some(Msg::Delete(e.id.clone())), p));
+                            actions.push(kit::key("No", Key::Ghost, Some(Msg::CancelDelete), p));
                         } else {
-                            cells.push(kit::key("Trash", Key::Ghost, Some(Msg::AskDelete(e.id.clone())), p));
+                            actions.push(kit::key("Trash", Key::Ghost, Some(Msg::AskDelete(e.id.clone())), p));
                         }
                     }
-                    ui::line(cells)
+                    if kit::stacked() {
+                        iced::widget::column![title, meta, ui::line(actions)].spacing(8).width(Length::Fill).into()
+                    } else {
+                        let mut cells = vec![title, meta];
+                        cells.extend(actions);
+                        ui::line(cells)
+                    }
                 })
                 .collect(),
             p,

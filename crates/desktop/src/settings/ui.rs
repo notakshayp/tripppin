@@ -59,7 +59,7 @@ pub fn spec<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette) ->
     };
     container(body)
         .width(Length::Fill)
-        .padding(Padding::from(if kit::stacked() { [16, 16] } else { [18, 22] }))
+        .padding(Padding::from(if kit::stacked() { [12, 12] } else { [16, 20] }))
         .style(move |_| container::Style {
             background: Some(Background::Color(p.panel)),
             border: Border { color: p.line, width: 1.0, radius: 16.0.into() },
@@ -72,7 +72,7 @@ pub fn spec<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette) ->
 pub fn block<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
     container(column![kit::label(k, p), v.into()].spacing(12).width(Length::Fill))
         .width(Length::Fill)
-        .padding(Padding::from(if kit::stacked() { [16, 16] } else { [18, 22] }))
+        .padding(Padding::from(if kit::stacked() { [12, 12] } else { [16, 20] }))
         .style(move |_| container::Style {
             background: Some(Background::Color(p.panel)),
             border: Border { color: p.line, width: 1.0, radius: 16.0.into() },
@@ -93,20 +93,23 @@ pub fn note<'a, M: 'a>(msg: &str, p: &'static Palette) -> El<'a, M> {
 
 /// One line of a list: its cells side by side.
 pub fn line<'a, M: 'a>(cells: Vec<El<'a, M>>) -> El<'a, M> {
-    row(cells).spacing(16).align_y(Alignment::Center).into()
+    row(cells).spacing(12).align_y(Alignment::Center).wrap().into()
 }
 
 /// Lines with hairlines between.
 pub fn table<'a, M: 'a>(lines: Vec<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
     let mut c = column![].width(Length::Fill);
     for l in lines {
-        c = c.push(container(l).width(Length::Fill).padding(Padding::from([12, 14])).style(move |_| {
-            container::Style {
-                background: Some(Background::Color(p.panel)),
-                border: Border { color: p.line, width: 1.0, radius: 14.0.into() },
-                ..Default::default()
-            }
-        }));
+        c = c.push(
+            container(l)
+                .width(Length::Fill)
+                .padding(Padding::from(if kit::stacked() { [8, 10] } else { [10, 12] }))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(p.panel)),
+                    border: Border { color: p.line, width: 1.0, radius: 14.0.into() },
+                    ..Default::default()
+                }),
+        );
     }
     column![c].spacing(8).into()
 }
@@ -118,9 +121,18 @@ pub fn cell<'a, M: 'a>(e: impl Into<El<'a, M>>, w: impl Into<Length>) -> El<'a, 
 
 /// A name with a muted second line under it.
 pub fn name<'a, M: 'a>(title: &str, sub: &str, p: &'static Palette) -> El<'a, M> {
-    let mut c = column![text(title.to_string()).font(theme::ui()).size(crate::theme::T_BODY).color(p.text)].spacing(3);
+    let mut c =
+        column![text(title.to_string()).width(Length::Fill).font(theme::ui()).size(crate::theme::T_BODY).color(p.text)]
+            .spacing(3)
+            .width(Length::Fill);
     if !sub.is_empty() {
-        c = c.push(text(crate::theme::shown(sub)).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.muted));
+        c = c.push(
+            text(crate::theme::shown(sub))
+                .width(Length::Fill)
+                .font(theme::label_font())
+                .size(crate::theme::T_LABEL)
+                .color(p.muted),
+        );
     }
     c.into()
 }

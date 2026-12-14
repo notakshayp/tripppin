@@ -303,11 +303,7 @@ impl Overview {
             return None;
         };
         let ids = self.data.workspaces.iter().copied().filter(|&w| w > 0);
-        let t = if dir > 0 {
-            ids.clone().filter(|&w| w > d.from_ws).min().unwrap_or(d.from_ws.max(ids.max().unwrap_or(0)) + 1)
-        } else {
-            ids.filter(|&w| w < d.from_ws).max().or((d.from_ws > 1).then_some(d.from_ws - 1))?
-        };
+        let t = if dir > 0 { ids.filter(|&w| w > d.from_ws).min()? } else { ids.filter(|&w| w < d.from_ws).max()? };
         Some(t)
     }
 

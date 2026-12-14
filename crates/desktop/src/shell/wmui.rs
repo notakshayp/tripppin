@@ -225,7 +225,9 @@ pub fn win_key<'a>(
 pub fn shelf_view<'a>(wm: &'a Wm, icons: &HashMap<String, Option<PathBuf>>, p: &'static Palette) -> El<'a, Ev> {
     let head = button(
         container(
-            column![glyph(0, 16.0, p.signal), kit::mono("LEAVE", 9.0, p.signal)].spacing(4).align_x(Alignment::Center),
+            column![glyph(0, 16.0, p.signal), text("Exit").font(crate::theme::label_bold()).size(12).color(p.text)]
+                .spacing(4)
+                .align_x(Alignment::Center),
         )
         .center(Length::Fill),
     )
@@ -235,7 +237,7 @@ pub fn shelf_view<'a>(wm: &'a Wm, icons: &HashMap<String, Option<PathBuf>>, p: &
     .style(move |_, st| button::Style {
         background: Some(Background::Color(if matches!(st, button::Status::Hovered) { p.raised } else { p.inset })),
         text_color: p.text,
-        border: hair(p.signal),
+        border: Border { radius: 12.0.into(), ..hair(p.line) },
         ..Default::default()
     })
     .on_press(Ev::FocusToggle);
@@ -335,7 +337,7 @@ pub fn tray_view<'a>(wm: &'a Wm, icons: &HashMap<String, Option<PathBuf>>, p: &'
                         p.panel
                     })),
                     text_color: p.text,
-                    border: hair(p.signal),
+                    border: Border { radius: 12.0.into(), ..hair(p.line) },
                     ..Default::default()
                 })
                 .on_press(Ev::TrayMore),

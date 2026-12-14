@@ -75,6 +75,44 @@ fn append_unique_to(p: &std::path::Path, n: &Note) {
     append_to(p, n);
 }
 
+/// Blank just the matching complete record without moving the tail offset or
+/// replacing a file other processes may be appending to.
+pub fn dismiss(note: &Note) -> bool {
+    dismiss_at(&path(), note).unwrap_or(false)
+}
+
+fn dismiss_at(path: &std::path::Path, note: &Note) -> std::io::Result<bool> {
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let mut data = String::new();
+    f.read_to_string(&mut data)?;
+    let mut end = data.len();
+    for line in data.split_inclusive('\n').rev() {
+        end -= line.len();
+        if line.ends_with('\n') && parse_line(line).as_ref() == Some(note) {
+            f.seek(SeekFrom::Start(end as u64))?;
+            f.write_all(&vec![b' '; line.len() - 1])?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[test]
+fn dismiss_preserves_siblings_and_live_tail() {
+    let path = std::env::temp_dir().join(format!("trip-dismiss-{}", std::process::id()));
+    let a = Note { body: "First".into(), ..Default::default() };
+    let b = Note { body: "Second".into(), ..Default::default() };
+    append_to(&path, &a);
+    append_to(&path, &b);
+    let mut tail = Tail::default();
+    assert_eq!(tail.read(&path).len(), 2);
+    assert!(dismiss_at(&path, &a).unwrap());
+    assert_eq!(Tail::default().read(&path), vec![b]);
+    append_to(&path, &a);
+    assert_eq!(tail.read(&path), vec![a]);
+    let _ = std::fs::remove_file(path);
+}
+
 /// Empties the log.
 pub fn clear() {
     let _ = std::fs::write(path(), "");

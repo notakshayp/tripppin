@@ -10,6 +10,11 @@ The full picture, with diagrams, is in `site/roadmap.html`. This file is the wor
 - [x] Remove model and placeholder state from the lock screen. Check PAM off the UI thread, reject overlapping submissions and restore keyboard focus on failure.
 - [ ] Confirm pointer drop zones, multi-monitor workspace changes and password retry timing on the physical session before release.
 
+### Preview follow-up
+- [x] Keep shell controls available for older running app binaries after a live update. Use the built-in title bar on new windows.
+- [x] Show occupied desktops and the current one, leave creation to explicit actions, and keep the active split target when the pointer meets a screen edge.
+- [x] Add message bubbles and scroll clearance, model maker symbols, narrow network and widget layouts, icon-only lock actions and individual notification dismissal.
+
 ## Decisions in force
 
 | Area | Decision |

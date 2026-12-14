@@ -672,12 +672,12 @@ fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
                 .spacing(8)
                 .into()
             } else {
-                // Full-width row: name and note take what is left, the rest keep their size.
-                ui::line(vec![
+                // Let provider metadata and actions wrap when the settings pane narrows.
+                ui::wrap_row(vec![
                     picker::provider_mark(pr.id, 23., p),
-                    ui::cell(ui::name(pr.name, pr.about, p), Length::Fill),
-                    ui::cell(ui::muted(pr.tag.label(), p), Length::Shrink),
-                    ui::cell(state, 130),
+                    ui::cell(ui::name(pr.name, pr.about, p), 220),
+                    ui::muted(pr.tag.label(), p),
+                    state,
                     open,
                 ])
             }

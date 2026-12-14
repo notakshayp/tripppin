@@ -523,6 +523,7 @@ enum Msg {
     FaderAt(usize, f32),
     FaderRelease,
     PowerRow,
+    DismissNote(Note),
     ClearLog,
     Dict(dictate::Event),
     DictTick(Instant),
@@ -1142,6 +1143,13 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
         Msg::PowerRow => {
             s.power = !s.power;
         }
+        Msg::DismissNote(note) => {
+            if let Some(i) = s.notes.iter().position(|n| n == &note)
+                && notify::dismiss(&note)
+            {
+                s.notes.remove(i);
+            }
+        }
         Msg::ClearLog => {
             diag::log("shell", "LOG", "clear", "");
             notify::clear();
@@ -1678,8 +1686,6 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
             let cmds = if end && d.edge != 0 && d.switched {
                 // It already went there while held: drop it where it is.
                 vec![format!("focuswindow address:{}", d.src)]
-            } else if end && d.edge != 0 {
-                wm::edge_ws(&s.wm.f.wins, s.wm.f.ws, d.edge).map(|ws| wm::edge_cmds(&d.src, ws)).unwrap_or_default()
             } else if end {
                 match d.target {
                     Some(t) if s.wm.win(&t).is_some_and(|w| w.ws == s.wm.f.ws) => {
@@ -1857,7 +1863,7 @@ fn panel_view<'a>(s: &'a Shell) -> El<'a, Msg> {
     let absorb = |w: El<'a, Msg>| -> El<'a, Msg> { mouse_area(w).on_press(Msg::Noop).on_right_press(Msg::Noop).into() };
     let Some(o) = &s.open else { return catcher.into() };
     // Panels slide out a little from the bar (or up from the dock) on a soft spring.
-    let slide = (12.0 * (1.0 - s.panel_in.value)).max(0.0);
+    let slide = (18.0 * (1.0 - s.panel_in.value)).max(0.0);
     let overlay: El<'_, Msg> = match o.kind {
         PanelKind::QuickLog => responsive(move |size| {
             let max_log_h =
@@ -1968,8 +1974,7 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     let menu = flat(container(svg(kit::logo(p)).width(16).height(19)).center(Length::Fill), p, Some(Msg::OpenMenu))
         .width(BAR_H as f32 - 1.)
         .height(Length::Fill);
-    let mut ids = s.snap.workspaces.clone();
-    ids.extend_from_slice(&s.pinned_ws);
+    let ids = s.snap.workspaces.clone();
     let ids = hypr::visible_desktops(ids, s.snap.workspace);
     let key = |label: String, on: bool, bold: bool, msg: Msg, right: Option<Msg>| -> El<'_, Msg> {
         let (fg, bg) = if on { (p.on_signal, p.signal) } else { (p.muted, Color::TRANSPARENT) };
@@ -2010,7 +2015,8 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     let mut squares = row![].spacing(4).align_y(Alignment::Center);
     for &n in &ids {
         let on = n == s.snap.workspace;
-        squares = squares.push(key(n.to_string(), on, on, Msg::Workspace(n), Some(Msg::WsMenu(n))));
+        squares =
+            squares.push(key(if on { "●" } else { "○" }.to_owned(), on, on, Msg::Workspace(n), Some(Msg::WsMenu(n))));
     }
     squares = squares.push(key("+".into(), false, true, Msg::WsAdd, None));
     // A name the owner gave the desktop in view shows beside the keys.
@@ -2022,13 +2028,22 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     let tool = |icon, _label: &'static str, msg| {
         flat(container(kit::icon(icon, 17., p.text)).center(Length::Fill), p, Some(msg)).width(36).height(36)
     };
-    let tools = row![
+    let mut tools = row![
         tool(kit::Icon::Apps, "Apps", Msg::AppsToggle),
         tool(kit::Icon::Widgets, "Arrange widgets · Super+W", Msg::Desk(desk::Msg::Edit)),
         tool(kit::Icon::Windows, "Window overview", Msg::OvToggle),
         tool(kit::Icon::Search, "Ask · Super+Space", Msg::Desk(desk::Msg::Ask))
     ]
     .align_y(Alignment::Center);
+    if s.wm.focus.is_some() {
+        tools = tools.push(kit::ikey(
+            kit::Icon::Restore,
+            "Exit focus",
+            kit::Key::Ghost,
+            Some(Msg::Wm(WmEv::FocusToggle)),
+            p,
+        ));
+    }
     let mut status_row = row![].height(Length::Fill);
     if s.updates > 0 {
         status_row = status_row.push(cell(
@@ -2523,35 +2538,40 @@ fn log(s: &Shell, max_h: f32) -> El<'_, Msg> {
                 Some("signal") => p.signal,
                 _ => p.text,
             };
-            let mut body =
-                column![kit::mono(&note.src, 10.5, tone), text(note.body.clone()).font(ui()).size(14).color(p.text),]
-                    .spacing(6);
-            if let Some(a) = &note.action {
-                let cmd = note.cmd.clone();
-                body = body.push(
-                    button(kit::mono(a, 10.5, p.text))
-                        .padding(Padding::from([5.0, 10.0]))
-                        .style(move |_, st| button::Style {
-                            background: matches!(st, button::Status::Hovered).then_some(Background::Color(p.raised)),
-                            text_color: p.text,
-                            border: line(p.line_strong),
-                            ..Default::default()
-                        })
-                        .on_press_maybe(cmd.map(Msg::Run)),
-                );
+            let close = flat(
+                container(kit::icon(kit::Icon::Close, 14., p.muted)).center(Length::Fill),
+                p,
+                Some(Msg::DismissNote(note.clone())),
+            )
+            .width(30)
+            .height(30);
+            let header = row![
+                text(kit::ellipsize(&note.src, 30)).font(label_bold()).size(13).color(tone).width(Length::Fill),
+                text(notify::age(s.unix, note.t)).font(label_font()).size(12).color(p.muted),
+                close
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            let preview = kit::ellipsize(&note.body.split_whitespace().collect::<Vec<_>>().join(" "), 134);
+            let mut body = column![
+                header,
+                text(preview)
+                    .font(ui())
+                    .size(14)
+                    .color(p.text)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph)
+            ]
+            .spacing(6);
+            if let (Some(action), Some(cmd)) = (&note.action, &note.cmd) {
+                body = body.push(kit::key(kit::ellipsize(action, 32), kit::Key::Ghost, Some(Msg::Run(cmd.clone())), p));
             }
-            entries = entries.push(
-                container(row![
-                    container(kit::mono(notify::age(s.unix, note.t), 10.5, tone)).width(52).padding(Padding {
-                        left: 14.0,
-                        top: 12.0,
-                        ..Padding::ZERO
-                    }),
-                    container(body).width(Length::Fill).padding(Padding { right: 14.0, top: 12.0, ..Padding::ZERO })
-                ])
-                .height(NOTE_H)
-                .clip(true),
-            );
+            entries = entries.push(container(body).width(Length::Fill).padding(Padding {
+                top: 6.,
+                bottom: 12.,
+                left: 16.,
+                right: 24.,
+            }));
             entries = entries.push(kit::rule(p.line));
         }
         col = col.push(container(scrollable(entries).height(Length::Shrink)).max_height((max_h - 42.0).max(NOTE_H)));
