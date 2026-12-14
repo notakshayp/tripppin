@@ -47,12 +47,28 @@ impl Catalog {
     /// The catalog built into this binary.
     pub fn builtin() -> Result<Self> {
         let mut catalog = Self::parse(include_str!("../../../models/catalog.toml"))?;
+        for tier in &catalog.tiers {
+            let pinned = tier
+                .url
+                .strip_prefix("https://huggingface.co/")
+                .and_then(|url| url.split_once("/resolve/"))
+                .and_then(|(_, artifact)| artifact.split_once('/'))
+                .is_some_and(|(revision, file)| {
+                    revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit()) && file == tier.file
+                });
+            if !pinned || tier.license.trim().is_empty() || tier.size_bytes == 0 {
+                bail!("missing source pin, size or license for {}", tier.id);
+            }
+        }
         // Models the person imported from a file (see `custom.toml` in the models folder).
         let dir = std::env::var_os("TRIPPPIN_MODELS")
             .map_or_else(|| "/var/lib/tripppin/models".into(), std::path::PathBuf::from);
         if let Some(extra) = std::fs::read_to_string(dir.join("custom.toml")).ok().and_then(|t| Self::parse(&t).ok()) {
             for t in extra.tiers {
-                if !catalog.tiers.iter().any(|c| c.id == t.id) {
+                if t.id.starts_with("custom-")
+                    && t.url == format!("https://local.invalid/{}", t.file)
+                    && !catalog.tiers.iter().any(|c| c.id == t.id || c.file == t.file)
+                {
                     catalog.tiers.push(Tier { choice: true, ..t });
                 }
             }
@@ -72,7 +88,11 @@ impl Catalog {
             if !t.url.starts_with("https://") || !t.url.ends_with(&t.file) {
                 bail!("tier {}: url must be https and end with the file name", t.id);
             }
-            if t.file.contains('/') {
+            if t.file.is_empty()
+                || !t.file.ends_with(".gguf")
+                || t.file.contains('/')
+                || t.file.contains(char::is_control)
+            {
                 bail!("tier {}: file must be a plain file name", t.id);
             }
         }

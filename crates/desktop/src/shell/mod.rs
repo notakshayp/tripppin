@@ -58,12 +58,6 @@ pub fn signal_widgets_web(line: &str) -> bool {
     overview::signal("tripppin-widgets-web", line)
 }
 
-/// The pointer position in a `j/cursorpos` answer.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn cursor_pos(s: &str) -> Option<(f32, f32)> {
-    wm::parse_cursor(s)
-}
-
 /// Focuses the first Hyprland window whose title matches `title_regex`.
 #[cfg(target_os = "linux")]
 pub fn focus_window(title_regex: &str) {

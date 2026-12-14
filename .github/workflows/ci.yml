@@ -27,11 +27,12 @@ jobs:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: 1.100.0
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # The desktop (Wayland, layer shell, session lock, PAM) and the widget host (GTK 4,
       # WebKitGTK 6, gtk4-layer-shell) link these system libraries.
       - name: System libraries
@@ -42,7 +43,7 @@ jobs:
             libgtk-4-dev libwebkitgtk-6.0-dev
       - name: gtk4-layer-shell cache
         id: gls
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: /tmp/gls-root
           key: gtk4-layer-shell-1.3.0-${{ runner.os }}-${{ runner.arch }}-${{ matrix.os }}
@@ -62,6 +63,12 @@ jobs:
           sudo ldconfig
       - name: Format
         run: cargo fmt --all --check
+      - name: Check dependency and model inventory
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          cargo run --locked -q -p trip --example inventory > /tmp/trip-inventory.md
+          diff -u docs/THIRD_PARTY.md /tmp/trip-inventory.md
+          grep -Fq "$(sha256sum alpine/keys/tripppin.rsa.pub | cut -d' ' -f1)" alpine/packages/tripppin-base/trip-update
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
@@ -74,7 +81,7 @@ jobs:
     name: shell scripts
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Syntax and shellcheck
         run: |
           files=$(git ls-files 'alpine/*.sh' 'alpine/mkimage/*.sh' 'scripts/*.sh' \
@@ -88,8 +95,8 @@ jobs:
     name: alpine (musl) build and ui smoke
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/cache@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: alpine/out/shot-cache
           key: musl-${{ hashFiles('Cargo.lock') }}
@@ -104,7 +111,7 @@ jobs:
     name: vulnerabilities and licenses
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check advisories bans licenses sources

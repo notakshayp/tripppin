@@ -24,6 +24,23 @@ depends="
 	libxkbcommon
 	wayland-libs-client
 	font-jetbrains-mono
+	font-inter
+	adwaita-fonts
+	font-awesome-free
+	font-noto-bengali
+	font-noto-gujarati
+	font-noto-gurmukhi
+	font-noto-kannada
+	font-noto-malayalam
+	font-noto-oriya
+	font-noto-tamil
+	font-noto-telugu
+	font-noto-thai
+	font-noto-sinhala
+	font-noto-myanmar
+	font-noto-khmer
+	espeak-ng
+	libnotify
 	font-dejavu
 	font-noto
 	font-noto-devanagari
@@ -44,6 +61,7 @@ depends="
 	pipewire
 	pipewire-pulse
 	pipewire-tools
+	pipewire-echo-cancel
 	wireplumber
 	brightnessctl
 	doas

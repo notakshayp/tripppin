@@ -14,6 +14,7 @@ use iced::{Alignment, Background, Border, Color, Length, Padding, Point, Rectang
 pub enum Msg {
     /// The + key: the shell opens Ask in widget mode.
     Add,
+    Edit,
     /// The wheel turned over the empty desktop: scroll the widgets by this many pixels.
     Scroll(i32),
 }
@@ -36,7 +37,10 @@ pub fn view<'a>(
         None => iced::widget::canvas(Blueprint { p, scroll, cache }).width(Length::Fill).height(Length::Fill).into(),
     };
     let top = iced::widget::stack![ground, add_key(p)];
-    iced::widget::mouse_area(top).on_scroll(|d| Msg::Scroll(-crate::widgets::scroll_px(d))).into()
+    iced::widget::mouse_area(top)
+        .on_right_press(Msg::Edit)
+        .on_scroll(|d| Msg::Scroll(-crate::widgets::scroll_px(d)))
+        .into()
 }
 
 /// Dots every third of a widget cell, so the lattice lines up with the 40 px grid widgets snap to.
@@ -257,7 +261,8 @@ fn add_key<'a>(p: &'static Palette) -> El<'a, Msg> {
         ..Default::default()
     })
     .on_press(Msg::Add);
-    container(key)
+    let edit = kit::key("Edit widgets", kit::Key::Ghost, Some(Msg::Edit), p);
+    container(iced::widget::row![edit, key].spacing(6).align_y(Alignment::Center))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::End)

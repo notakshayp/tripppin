@@ -190,6 +190,10 @@ pub fn full_message(from: i64, to: i64) -> String {
 /// Runs when a window opens: moves it on when its desktop is at the limit. Returns the desktops
 /// it was moved from and to.
 pub fn enforce_limit(address: &str) -> Option<(i64, i64)> {
+    let cfg = crate::settings::windows::Cfg::load();
+    if !cfg.auto_tile || cfg.manual_split {
+        return None;
+    }
     let f = fetch()?;
     let w = f.wins.iter().find(|w| w.addr == address)?;
     if !limited(w) {
@@ -440,13 +444,9 @@ pub struct Drag {
     pub src: String,
     pub target: Option<String>,
     pub zone: Zone,
-    /// The split or swap already applied to the real layout as a live preview.
-    pub live: Option<(String, Zone)>,
-    /// Where the window sat before the drag, to put it back on cancel.
-    pub orig: Option<(String, Zone)>,
-    /// The drop the pointer has settled on, and since when.
-    pub cand: Option<(String, Zone)>,
-    pub since: Option<Instant>,
+    pub started: Instant,
+    pub from_ws: i64,
+    center_radius: f32,
     /// -1 or 1 while the pointer is on the left or right screen edge.
     pub edge: i32,
     /// Since when the pointer has rested on that edge.
@@ -457,15 +457,14 @@ pub struct Drag {
 }
 
 impl Drag {
-    pub fn new(src: String, orig: Option<(String, Zone)>) -> Drag {
+    pub fn new(src: String, from_ws: i64) -> Drag {
         Drag {
             src,
+            from_ws,
+            center_radius: crate::settings::windows::Cfg::load().snap.center_radius(),
+            started: Instant::now(),
             target: None,
             zone: Zone::Swap,
-            live: None,
-            orig,
-            cand: None,
-            since: None,
             edge: 0,
             edge_since: None,
             switched: false,
@@ -525,8 +524,6 @@ pub fn dwell_ws(wins: &[Win], cur: i64, dir: i32, src: &str) -> Option<i64> {
     (exists || !alone).then_some(ws)
 }
 
-/// How long the pointer rests on a drop before the layout reflows to show it.
-const PREVIEW_AFTER: Duration = Duration::from_millis(110);
 const EDGE_PX: f32 = 3.0;
 
 /// -1 or 1 when the pointer is on the left or right edge of the monitor, else 0.
@@ -560,33 +557,6 @@ pub fn edge_cmds(src: &str, ws: i64) -> Vec<String> {
     vec![format!("movetoworkspace {ws},address:{src}")]
 }
 
-/// The tile `src` sits beside and which side of it, so a preview can be undone.
-pub fn anchor(wins: &[Win], ws: i64, src: &str) -> Option<(String, Zone)> {
-    let s = wins.iter().find(|w| w.addr == src)?;
-    let (sx, sy, sr, sb) = (s.at.0, s.at.1, s.at.0 + s.size.0, s.at.1 + s.size.1);
-    let ov = |a0: i32, a1: i32, b0: i32, b1: i32| (a1.min(b1) - a0.max(b0)).max(0);
-    wins.iter()
-        .filter(|w| w.ws == ws && w.addr != src && !w.floating)
-        .filter_map(|w| {
-            let (wr, wb) = (w.at.0 + w.size.0, w.at.1 + w.size.1);
-            let (vo, ho) = (ov(sy, sb, w.at.1, wb), ov(sx, sr, w.at.0, wr));
-            let near = |a: i32, b: i32| (a - b).abs() <= 30;
-            if near(sr, w.at.0) && vo > 0 {
-                Some((vo, w.addr.clone(), Zone::Left))
-            } else if near(sx, wr) && vo > 0 {
-                Some((vo, w.addr.clone(), Zone::Right))
-            } else if near(sb, w.at.1) && ho > 0 {
-                Some((ho, w.addr.clone(), Zone::Up))
-            } else if near(sy, wb) && ho > 0 {
-                Some((ho, w.addr.clone(), Zone::Down))
-            } else {
-                None
-            }
-        })
-        .max_by_key(|c| c.0)
-        .map(|(_, a, z)| (a, z))
-}
-
 /// Where on the target window a dragged window is dropped: the middle swaps, an edge splits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Zone {
@@ -600,9 +570,9 @@ pub enum Zone {
 
 impl Zone {
     /// The zone at a point given as fractions (0 to 1) of the target's width and height.
-    pub fn at(fx: f32, fy: f32) -> Zone {
+    pub fn at(fx: f32, fy: f32, center_radius: f32) -> Zone {
         let (dx, dy) = (fx - 0.5, fy - 0.5);
-        if dx.abs() < 0.25 && dy.abs() < 0.25 {
+        if dx.abs() < center_radius && dy.abs() < center_radius {
             Zone::Swap
         } else if dx.abs() >= dy.abs() {
             if dx < 0.0 { Zone::Left } else { Zone::Right }
@@ -610,6 +580,17 @@ impl Zone {
             Zone::Up
         } else {
             Zone::Down
+        }
+    }
+
+    /// Pixel rectangle selected before the compositor is asked to retile.
+    pub fn projection(self, w: f32, h: f32) -> (f32, f32, f32, f32) {
+        match self {
+            Self::Swap => (0., 0., w, h),
+            Self::Left => (0., 0., w / 2., h),
+            Self::Right => (w / 2., 0., w / 2., h),
+            Self::Up => (0., 0., w, h / 2.),
+            Self::Down => (0., h / 2., w, h / 2.),
         }
     }
 
@@ -746,7 +727,9 @@ impl Wm {
     /// How often to look at the pointer: fast while something moves, slowly while a focused
     /// window just waits for the pointer to come near (#126).
     pub fn poll_every(&self) -> std::time::Duration {
-        let ms = if self.drag.is_some() || self.hold.is_some() {
+        let ms = if self.drag.is_some() {
+            16
+        } else if self.hold.is_some() {
             33
         } else if self.reveal.value > 0.01 || self.want {
             100
@@ -795,18 +778,13 @@ impl Wm {
         let mut cmds = Vec::new();
         if let Some(d) = &mut self.drag {
             let t = drop_target(&self.f.wins, self.f.ws, &d.src, c);
-            let in_src = self.f.wins.iter().find(|w| w.addr == d.src).is_some_and(|w| {
-                c.0 >= w.at.0 as f32
-                    && c.0 < (w.at.0 + w.size.0) as f32
-                    && c.1 >= w.at.1 as f32
-                    && c.1 < (w.at.1 + w.size.1) as f32
-            });
             let dwelt = dwell_step(&mut d.edge, &mut d.edge_since, &mut d.switched, edge_of(c, &self.f.mon), now);
             d.zone = t
                 .map(|w| {
                     Zone::at(
                         (c.0 - w.at.0 as f32) / w.size.0.max(1) as f32,
                         (c.1 - w.at.1 as f32) / w.size.1.max(1) as f32,
+                        d.center_radius,
                     )
                 })
                 .unwrap_or_default();
@@ -818,23 +796,9 @@ impl Wm {
                     w.ws = ws;
                 }
                 self.f.ws = ws;
-                (d.live, d.orig, d.cand, d.since, d.switched) = (None, None, None, None, true);
+                d.target = None;
+                d.switched = true;
                 d.edge_since = Some(now);
-            }
-            let cand = if d.edge != 0 || (in_src && d.live.is_some()) {
-                d.live.clone()
-            } else {
-                d.target.clone().map(|a| (a, d.zone))
-            };
-            if cand != d.cand {
-                d.cand = cand;
-                d.since = Some(now);
-            }
-            if d.edge == 0 && d.since.is_some_and(|t| now.duration_since(t) >= PREVIEW_AFTER) && d.cand != d.live {
-                if let Some((t, z)) = d.cand.clone().or_else(|| d.orig.clone().filter(|_| d.live.is_some())) {
-                    cmds = drop_cmds(&d.src, &t, z, self.f.ws);
-                }
-                d.live = d.cand.clone();
             }
         }
         if let Some(h) = &mut self.hold {
@@ -909,11 +873,13 @@ mod tests {
 
     #[test]
     fn drop_zones_split_by_edge_and_swap_in_the_middle() {
-        assert_eq!(Zone::at(0.5, 0.5), Zone::Swap);
-        assert_eq!(Zone::at(0.1, 0.5), Zone::Left);
-        assert_eq!(Zone::at(0.9, 0.4), Zone::Right);
-        assert_eq!(Zone::at(0.5, 0.1), Zone::Up);
-        assert_eq!(Zone::at(0.6, 0.95), Zone::Down);
+        assert_eq!(Zone::at(0.5, 0.5, 0.25), Zone::Swap);
+        assert_eq!(Zone::at(0.25, 0.5, 0.34), Zone::Swap);
+        assert_eq!(Zone::at(0.25, 0.5, 0.16), Zone::Left);
+        assert_eq!(Zone::at(0.1, 0.5, 0.25), Zone::Left);
+        assert_eq!(Zone::at(0.9, 0.4, 0.25), Zone::Right);
+        assert_eq!(Zone::at(0.5, 0.1, 0.25), Zone::Up);
+        assert_eq!(Zone::at(0.6, 0.95, 0.25), Zone::Down);
         assert_eq!(drop_cmds("a", "b", Zone::Left, 2)[1], "layoutmsg preselect l");
     }
 
@@ -979,9 +945,28 @@ mod tests {
     }
 
     #[test]
+    fn preview_is_immediate_and_never_moves_windows() {
+        let mut wm = on_screen(vec![win("a", 1, (0, 0), (800, 800)), win("b", 1, (800, 0), (800, 800))]);
+        wm.drag = Some(Drag::new("a".into(), 1));
+        let now = Instant::now();
+        for (i, (x, y, z)) in
+            [(850., 400., Zone::Left), (1200., 780., Zone::Down), (1200., 400., Zone::Swap)].into_iter().enumerate()
+        {
+            for dt in [0, 300] {
+                wm.pointer((x, y), None, now + Duration::from_millis(i as u64 * 500 + dt));
+                let d = wm.drag.as_ref().unwrap();
+                assert_eq!(d.target.as_deref(), Some("b"));
+                assert_eq!(d.zone, z);
+                assert!(wm.pending.is_empty());
+            }
+        }
+        assert_eq!(Zone::Down.projection(800., 800.), (0., 400., 800., 400.));
+    }
+
+    #[test]
     fn holding_a_grip_drag_on_the_edge_switches_desktop_and_carries_on() {
         let mut wm = on_screen(vec![win("0xa", 1, (8, 48), (900, 900)), win("0xb", 1, (912, 48), (900, 900))]);
-        wm.drag = Some(Drag::new("0xa".into(), None));
+        wm.drag = Some(Drag::new("0xa".into(), 1));
         let t0 = Instant::now();
         let at = |ms| t0 + Duration::from_millis(ms);
         wm.pointer((1919.0, 500.0), None, at(0));

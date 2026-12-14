@@ -597,6 +597,10 @@ fn kind(v: &Value) -> &'static str {
 pub trait Ui {
     /// A piece of the model's answer, as it streams.
     fn text(&mut self, piece: &str);
+    /// A cooperative pause boundary. Consume any user steering received during the last action.
+    fn checkpoint(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     /// A tool call starting: what kind, and what it works on (one line).
     fn step(&mut self, label: &str, detail: &str);
     /// A line of output from a running command.
@@ -614,10 +618,9 @@ pub trait Ui {
     fn usage(&mut self, _usage: &crate::model::Usage) {}
     /// The task plan changed: the steps and which are done.
     fn plan(&mut self, _steps: &[crate::model::PlanStep]) {}
-    /// A risky call is about to run: ask the person. The default allows it (the terminal and
-    /// the orb rely on sudo's own prompt); the full-screen interface shows a box.
+    /// A UI without a confirmation mechanism must fail closed.
     fn confirm(&mut self, _label: &str, _detail: &str, _req: &crate::tools::Confirm) -> crate::tools::Decision {
-        crate::tools::Decision::Allow
+        crate::tools::Decision::Deny
     }
     /// What the step that just ran returned, in full (what the model was told).
     fn result(&mut self, _text: &str) {}
@@ -681,7 +684,7 @@ struct Profile {
 
 impl Profile {
     fn main() -> Self {
-        Profile { tools: None, max_steps: MAX_STEPS, helpers: true, depth: 0, tokens: None }
+        Profile { tools: None, max_steps: MAX_PLAN_TOTAL, helpers: true, depth: 0, tokens: None }
     }
 
     fn research() -> Self {
@@ -703,8 +706,9 @@ impl Profile {
 
     fn sub(spec: &Spec, depth: usize) -> Self {
         let mut only = spec.tools.clone();
-        if depth < MAX_DEPTH && !only.is_empty() {
-            only.push("spawn_agent".into());
+        if depth >= MAX_DEPTH && !only.is_empty() {
+            only.retain(|name| name != "spawn_agent");
+            only.push("reply".into());
         }
         let tools = (!only.is_empty()).then(|| Value::Array(tools_named(&only)));
         Profile { tools, max_steps: SUB_STEPS, helpers: false, depth, tokens: Some(spec.budget) }
@@ -714,7 +718,7 @@ impl Profile {
 /// Every tool's schema (with `load_skill`), or only those named in `only` plus the ones every
 /// task needs.
 fn tools_named(only: &[String]) -> Vec<Value> {
-    let always = ["reply", "plan", "done", "note"];
+    let always = ["reply", "plan", "done", "note", "blocked"];
     let mut all: Vec<Value> = tools().as_array().cloned().unwrap_or_default();
     all.push(crate::skills::schema());
     if only.is_empty() {
@@ -917,7 +921,9 @@ fn run_agents(
         for (n, i, spec) in &numbered {
             let tx = tx.clone();
             let (n, i) = (*n, *i);
+            let local_only = model::local_only();
             scope.spawn(move || {
+                model::set_local_only(local_only);
                 let Some(_slot) = Slot::take(limit, cancel) else {
                     let _ = tx.send(Sub::Done(n, i, Err("stopped".into()), 0));
                     return;
@@ -1183,13 +1189,31 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &P
         ui.plan(&session.plan);
     }
     let mut step = 0;
-    while step < max_steps(session).min(profile.max_steps.max(MAX_STEPS * usize::from(profile.helpers))) {
+    let mut steering = Vec::new();
+    let mut allowance = MAX_STEPS;
+    while step < max_steps(session).max(allowance).min(profile.max_steps) {
+        steering.extend(ui.checkpoint());
+        if cancel.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        if !steering.is_empty() {
+            let instruction = steering.join("\n");
+            steering.clear();
+            session.history.push(Message::user(&instruction));
+            if let Some(turn) = session.turns.last_mut() {
+                turn.request.push_str(&format!("\nUpdated request: {instruction}"));
+            }
+            watch = Watch::default();
+            runs.clear();
+            session.save();
+            ui.note("Following your updated instructions");
+        }
         step += 1;
         // A small local model that is stuck hands the task to the bigger model set up for that.
         if watch.must_answer()
             && !escalated
             && profile.helpers
-            && params.tier == Tier::Small
+            && !info.remote
             && let Some(big) = model::escalation()
         {
             escalated = true;
@@ -1270,6 +1294,13 @@ try asking for something smaller, or a model that writes more at once.",
                 budget.reply
             );
         }
+        steering.extend(ui.checkpoint());
+        if cancel.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        if !steering.is_empty() {
+            continue;
+        }
         let reply_stats = reply.stats();
         let history = &mut session.history;
         let mut calls = reply.calls;
@@ -1287,12 +1318,37 @@ try asking for something smaller, or a model that writes more at once.",
             }
         }
         history.push(Message::assistant_calls(&reply.text, &calls));
+        // Tool schemas are guidance. Enforce explicit grants again at dispatch,
+        // including before starting parallel helpers and on a forced final answer.
+        let checked = |c: &ToolCall| -> Result<Action, String> {
+            if answer_now && c.name.trim() != "reply" {
+                return Err("Only a final reply is available now.".into());
+            }
+            if let Some(granted) = profile.tools.as_ref().and_then(Value::as_array)
+                && !granted.iter().any(|t| t["function"]["name"].as_str() == Some(c.name.trim()))
+            {
+                return Err("This tool is outside the agent's permissions.".into());
+            }
+            verify(c)
+        };
         // The sub-agents this reply asks for start together, in parallel, before the rest.
         let specs: Vec<(usize, Spec)> = calls
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| match verify(c) {
-                Ok(Action::Spawn { prompt, tools, budget }) => Some((i, Spec { prompt, tools, budget })),
+            .filter_map(|(i, c)| match checked(c) {
+                Ok(Action::Spawn { prompt, mut tools, budget }) => {
+                    if let Some(granted) = profile.tools.as_ref().and_then(Value::as_array) {
+                        let names = granted.iter().filter_map(|t| t["function"]["name"].as_str());
+                        tools = names
+                            .filter(|name| tools.is_empty() || tools.iter().any(|n| n.as_str() == *name))
+                            .map(str::to_string)
+                            .collect();
+                        if tools.is_empty() {
+                            tools.push("reply".into());
+                        }
+                    }
+                    Some((i, Spec { prompt, tools, budget }))
+                }
                 _ => None,
             })
             .take(MAX_SPAWN)
@@ -1307,11 +1363,19 @@ try asking for something smaller, or a model that writes more at once.",
         let mut broken = false;
         let mut answer: Option<String> = None;
         for (ci, call) in calls.iter().enumerate() {
-            let result = match verify(call) {
+            steering.extend(ui.checkpoint());
+            if cancel.load(Ordering::Relaxed) {
+                bail!("stopped");
+            }
+            if !steering.is_empty() {
+                session.history.push(Message::tool(&call.id, "Skipped: user changed instructions."));
+                answer = None;
+                continue;
+            }
+            let result = match checked(call) {
                 Ok(Action::Spawn { .. }) => match spawned.remove(&ci) {
                     Some(r) => {
-                        watch.step(Some(!r.starts_with("Error")));
-                        watch.progress();
+                        watch.observe("helper", &r, Some(!r.starts_with("Error")));
                         r
                     }
                     None if profile.depth >= MAX_DEPTH => {
@@ -1339,8 +1403,8 @@ again. Take the next step of your plan, rewrite the plan, or tell the person wha
                 Ok(Action::Plan { steps }) => {
                     show_step(ui, "plan", &steps.join(" · "));
                     session.step_started("plan", &steps.join("; "));
+                    watch.step(None);
                     if session.set_plan(&steps) {
-                        watch.progress();
                         ui.plan(&session.plan);
                     }
                     session.step_finished(Some(true), "");
@@ -1420,7 +1484,7 @@ mark it blocked with the reason, or update the plan if it no longer applies; the
                     let text = found.unwrap_or_else(|e| format!("Error: the research didn't finish: {e:#}"));
                     session.step_finished(Some(ok), &text);
                     ui.step_done(ok);
-                    watch.step(Some(ok));
+                    watch.observe("research", &text, Some(ok));
                     text
                 }
                 Ok(Action::Research { .. }) => "Error: you are the research helper; search and read yourself.".into(),
@@ -1464,7 +1528,17 @@ mark it blocked with the reason, or update the plan if it no longer applies; the
                     session.save();
                     let result = match approval(&action, &label, &detail, ui) {
                         Some(no) => no,
-                        None => clip(&perform(&action, cancel, ui), params.result_chars),
+                        None => {
+                            steering.extend(ui.checkpoint());
+                            if cancel.load(Ordering::Relaxed) {
+                                bail!("stopped");
+                            }
+                            if steering.is_empty() {
+                                clip(&perform(&action, cancel, ui), params.result_chars)
+                            } else {
+                                "Error: skipped because user changed instructions".into()
+                            }
+                        }
                     };
                     ui.result(&result);
                     let ok = outcome(&result);
@@ -1472,7 +1546,10 @@ mark it blocked with the reason, or update the plan if it no longer applies; the
                     if let Some(ok) = ok {
                         ui.step_done(ok);
                     }
-                    watch.step(ok);
+                    watch.observe(&label, &result, ok);
+                    if ok == Some(true) && watch.since_progress == 0 {
+                        allowance = allowance.max((step + 10).min(MAX_PLAN_TOTAL));
+                    }
                     session.step_finished(ok, &result);
                     // An app it installed opens as a step of its own, checked by its window.
                     match &action {
@@ -1592,17 +1669,37 @@ impl Budget {
 /// Signs that the model is stuck, and what to tell it.
 #[derive(Default)]
 struct Watch {
-    /// Steps that ran something since the plan last moved (written, rewritten, a step done).
+    /// Distinct outcomes, excluding volatile command metadata.
+    seen: std::collections::HashSet<(String, u64)>,
+    same_result: usize,
+    /// Actions since the last useful result or completed plan step.
     since_progress: usize,
-    /// Steps that ran something, in all.
-    steps: usize,
     failures_in_row: usize,
     told_to_stop: bool,
 }
 
 impl Watch {
+    fn observe(&mut self, label: &str, result: &str, ok: Option<bool>) {
+        use std::hash::{Hash, Hasher};
+        // Job waits and model thinking don't count as failed attempts.
+        if ok.is_none() {
+            return;
+        }
+        self.step(ok);
+        let body = result.split_once("output:\n").map_or(result, |(_, b)| b);
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        body.split_whitespace().for_each(|word| word.hash(&mut hash));
+        if self.seen.insert((label.into(), hash.finish())) {
+            self.same_result = 0;
+            if ok == Some(true) {
+                self.progress();
+            }
+        } else {
+            self.same_result += 1;
+        }
+    }
+
     fn step(&mut self, ok: Option<bool>) {
-        self.steps += 1;
         self.since_progress += 1;
         match ok {
             Some(false) => self.failures_in_row += 1,
@@ -1631,7 +1728,10 @@ blocking you, and ask how to go on."
             );
             return out;
         }
-        if session.plan.is_empty() && self.steps >= 3 && params.nudges {
+        if self.same_result >= 2 {
+            out.push("The last actions returned information you already have. Check the actual goal, use a different tool or explain the blocker. Don't repeat the operation.".into());
+        }
+        if session.plan.is_empty() && self.since_progress >= 3 && params.nudges {
             out.push(
                 "This task is taking several steps. Write a short plan with the plan tool, then work through it one \
 step at a time."
@@ -2526,6 +2626,23 @@ mod tests {
     }
 
     #[test]
+    fn outcomes_govern_recovery() {
+        let mut w = Watch::default();
+        for i in 0..60 {
+            w.observe("read", &format!("file content {i}"), Some(true));
+        }
+        assert!(!w.must_answer());
+        for _ in 0..50 {
+            w.observe("job", "is still running", None);
+        }
+        assert_eq!(w.since_progress, 0);
+        for _ in 0..20 {
+            w.observe("exec", "unchanged", Some(true));
+        }
+        assert!(w.must_answer());
+    }
+
+    #[test]
     fn notices_a_stuck_model() {
         let mut s = Session::new("test");
         s.ask("x");
@@ -2628,14 +2745,18 @@ mod tests {
         assert!(
             verify(&call("spawn_agent", r#"{"prompt": "x", "tools": "teleport"}"#)).unwrap_err().contains("teleport")
         );
-        // A sub-agent with a tool list still has what every task needs, and can go one deeper.
+        // A sub-agent gets only its grants and the tools every task needs; no nested helpers.
         let spec = Spec { prompt: "x".into(), tools: vec!["exec".into()], budget: 1 };
         let names = |p: &Profile| -> Vec<String> {
             let all = p.tools.as_ref().and_then(|t| t.as_array()).cloned().unwrap_or_default();
             all.iter().map(|t| t["function"]["name"].as_str().unwrap_or("").to_string()).collect()
         };
         let one = names(&Profile::sub(&spec, 1));
-        assert!(["exec", "reply", "plan", "spawn_agent"].iter().all(|n| one.iter().any(|m| m == n)), "{one:?}");
+        assert!(
+            ["exec", "reply", "plan", "done", "note", "blocked"].iter().all(|n| one.iter().any(|m| m == n)),
+            "{one:?}"
+        );
+        assert!(!one.iter().any(|m| m == "spawn_agent"));
         assert!(!names(&Profile::sub(&spec, MAX_DEPTH)).iter().any(|m| m == "spawn_agent"));
         assert_eq!(sub_label(2, "exec"), "agent 2 · exec");
     }

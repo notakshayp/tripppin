@@ -69,7 +69,9 @@ for p in $PKGS; do
 	cd /work/aport/tripppin/$p
 	# CI numbers our own packages by run, so every published build is an upgrade.
 	case $p in trip|tripppin-base) [ -z "$PKGREL" ] || sed -i "s/^pkgrel=.*/pkgrel=$PKGREL/" APKBUILD;; esac
-	abuild checksum
+	# Only locally produced inputs need a fresh checksum. Never rewrite the
+	# reviewed source archive pins for third-party packages during a build.
+	case $p in trip|tripppin-base) abuild checksum ;; esac
 	flags="-f"; case $p in tripppin-base) flags="-f -d";; esac
 	abuild $flags -r -P /work/repo
 	cd /work

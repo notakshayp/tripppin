@@ -197,6 +197,9 @@ pub enum Ev {
 struct Tab {
     id: u64,
     session: Option<Session>,
+    paused: bool,
+    control_pending: bool,
+    expanded_groups: std::collections::HashSet<usize>,
     items: Vec<Item>,
     plan: Vec<PlanStep>,
     usage: Usage,
@@ -230,6 +233,9 @@ impl Tab {
         Tab {
             id,
             session: None,
+            paused: false,
+            control_pending: false,
+            expanded_groups: Default::default(),
             items: Vec::new(),
             plan: Vec::new(),
             usage: Usage::default(),
@@ -248,6 +254,12 @@ impl Tab {
             step_at: None,
             retry_at: None,
             since: Instant::now(),
+        }
+    }
+
+    fn toggle_group(&mut self, i: usize) {
+        if !self.expanded_groups.remove(&i) {
+            self.expanded_groups.insert(i);
         }
     }
 
@@ -553,6 +565,8 @@ fn spawn_agent(
     job: impl FnOnce(&AtomicBool, &mut AgentUi, u64) -> (String, anyhow::Result<agent::Done>) + Send + 'static,
 ) {
     t.running = true;
+    t.paused = false;
+    t.control_pending = false;
     t.done = false;
     t.since = Instant::now();
     t.waiting = "thinking".into();
@@ -634,6 +648,7 @@ impl Trace {
     /// Opens rows, selects and copies; the rest of Ask's messages mean nothing here.
     pub fn update(&mut self, m: Msg) -> Task<Msg> {
         match m {
+            Msg::Activity(i) => self.tab.toggle_group(i),
             Msg::Toggle(i) => match self.tab.items.get_mut(i).map(|x| &mut x.kind) {
                 Some(Kind::Tool(t)) => t.expanded = !t.expanded,
                 Some(Kind::Thinking(th)) => th.open = !th.open,
@@ -755,12 +770,19 @@ pub enum Msg {
     Send,
     Retry,
     Launch {
+        quick: bool,
+        draft: Option<String>,
         widget: bool,
         prompt: Option<String>,
         /// A saved chat to open (a Tripper's run, say).
         chat: Option<String>,
     },
     Stop,
+    Pause,
+    Controlled(u64, String, Result<Control, String>),
+    Activity(usize),
+    Talk,
+    TalkStatus(bool),
     Decide(Decision),
     /// "Deny, do this instead": opens the note, edits it, sends it.
     InsteadOpen,
@@ -861,7 +883,14 @@ struct Pop {
     using: Option<(String, String)>,
 }
 
+#[derive(Clone, Debug)]
+pub enum Control {
+    Pause(bool),
+    Steer(String),
+}
+
 pub struct Ask {
+    talking: bool,
     pop: Option<Pop>,
     mode: Mode,
     tabs: Vec<Tab>,
@@ -890,65 +919,101 @@ pub struct Ask {
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct LaunchReq {
+    #[serde(default)]
+    quick: bool,
+    #[serde(default)]
+    draft: Option<String>,
     widget: bool,
     prompt: Option<String>,
     #[serde(default)]
     chat: Option<String>,
 }
 
+// The dictation receiver uses tripppin-ask.sock and a different protocol.
+// Serialise launcher election so two concurrent opens cannot unlink each other's socket.
 fn ask_sock_path() -> std::path::PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("tripppin-ask.sock")
+        .unwrap_or_else(trip::paths::cache_dir)
+        .join("tripppin-launch.sock")
 }
 
-/// Hands off a launch request to an already-running Ask window, if one is listening.
-fn signal_existing(prompt: Option<&str>, widget: bool, chat: Option<&str>) -> bool {
-    let path = ask_sock_path();
-    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&path) else {
-        return false;
-    };
-    let req = LaunchReq { widget, prompt: prompt.map(str::to_string), chat: chat.map(str::to_string) };
-    let Ok(mut line) = serde_json::to_string(&req) else {
-        return false;
-    };
-    line.push('\n');
-    use std::io::Write;
-    stream.write_all(line.as_bytes()).is_ok() && stream.flush().is_ok()
-}
-
-/// Listens on `$XDG_RUNTIME_DIR/tripppin-ask.sock` so repeated `tripppin-desktop ask` calls
-/// focus this window and open a tab instead of spawning another process.
-fn listen_launch() {
+fn hand_off(req: &LaunchReq) -> anyhow::Result<bool> {
+    use std::os::unix::fs::OpenOptionsExt;
     let path = ask_sock_path();
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        std::fs::create_dir_all(dir)?;
     }
-    let _ = std::fs::remove_file(&path);
-    let Ok(listener) = std::os::unix::net::UnixListener::bind(&path) else { return };
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    let mut stream = match std::os::unix::net::UnixStream::connect(&path) {
+        Ok(s) => s,
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {
+            if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                std::fs::remove_file(&path)?;
+            }
+            let listener = std::os::unix::net::UnixListener::bind(&path)?;
+            trip::paths::private(&path);
+            listen_launch(listener);
+            return Ok(false);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    use std::io::{Read, Write};
+    let timeout = Some(std::time::Duration::from_secs(2));
+    stream.set_write_timeout(timeout)?;
+    stream.set_read_timeout(timeout)?;
+    writeln!(stream, "{}", serde_json::to_string(req)?)?;
+    let mut ack = [0];
+    stream.read_exact(&mut ack)?;
+    anyhow::ensure!(ack == [1], "Ask could not accept this request");
+    Ok(true)
+}
+
+fn listen_launch(listener: std::os::unix::net::UnixListener) {
     std::thread::spawn(move || {
-        use std::io::{BufRead, BufReader};
-        for stream in listener.incoming().flatten() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
             let mut line = String::new();
-            if BufReader::new(stream).read_line(&mut line).is_ok()
+            if BufReader::new((&stream).take(1024 * 1024)).read_line(&mut line).is_ok()
                 && let Ok(req) = serde_json::from_str::<LaunchReq>(&line)
+                && bus()
+                    .tx
+                    .unbounded_send(Msg::Launch {
+                        quick: req.quick,
+                        draft: req.draft,
+                        widget: req.widget,
+                        prompt: req.prompt,
+                        chat: req.chat,
+                    })
+                    .is_ok()
             {
-                let _ = bus().tx.unbounded_send(Msg::Launch { widget: req.widget, prompt: req.prompt, chat: req.chat });
+                let _ = stream.write_all(&[1]);
             }
         }
     });
 }
 
-pub fn run(prompt: Option<String>, widget: bool, chat: Option<String>) -> anyhow::Result<()> {
+pub fn run(
+    prompt: Option<String>,
+    widget: bool,
+    chat: Option<String>,
+    quick: bool,
+    draft: Option<String>,
+) -> anyhow::Result<()> {
     let singleton = std::env::var_os("TRIPPPIN_ASK_DEMO").is_none() && crate::shot::target().is_none();
-    if singleton && signal_existing(prompt.as_deref(), widget, chat.as_deref()) {
+    if singleton
+        && hand_off(&LaunchReq { quick, draft: draft.clone(), prompt: prompt.clone(), widget, chat: chat.clone() })?
+    {
         #[cfg(target_os = "linux")]
         crate::shell::focus_window("^(Ask)$");
         return Ok(());
-    }
-    if singleton {
-        listen_launch();
     }
     let prompt = std::cell::RefCell::new(prompt);
     iced::application(
@@ -956,19 +1021,12 @@ pub fn run(prompt: Option<String>, widget: bool, chat: Option<String>) -> anyhow
             let mut a = Ask::start();
             let mut tasks = vec![iced::widget::operation::focus(COMPOSER), crate::shot::take(Msg::Shot)];
             let text = prompt.borrow_mut().take();
-            if text.is_some() || widget {
-                a.new_tab();
-                if widget {
-                    a.widget_tab();
-                }
-            }
-            if let Some(text) = text {
-                a.tabs[a.active].draft = text;
-                tasks.push(a.send());
-            }
             if let Some(sid) = &chat {
                 a.open_chat(sid);
+            } else {
+                tasks.push(a.apply_launch(widget, text, quick, draft.clone()));
             }
+            a.remember_tabs();
             a.sync();
             (a, Task::batch(tasks))
         },
@@ -995,6 +1053,7 @@ pub fn run(prompt: Option<String>, widget: bool, chat: Option<String>) -> anyhow
 impl Ask {
     fn start() -> Self {
         let mut a = Ask {
+            talking: false,
             pop: None,
             mode: Mode::load(),
             tabs: Vec::new(),
@@ -1011,9 +1070,12 @@ impl Ask {
             remember: std::env::var_os("TRIPPPIN_ASK_DEMO").is_none() && crate::shot::target().is_none(),
             remembered: String::new(),
         };
-        trip::dictate::listen_at(trip::dictate::ask_socket_path(), a.focused.clone(), |p| {
-            bus().tx.unbounded_send(Msg::Dictated(p)).is_ok()
-        });
+        if a.remember {
+            a.talking = trip::talk::active();
+            trip::dictate::listen_at(trip::dictate::ask_socket_path(), a.focused.clone(), |p| {
+                bus().tx.unbounded_send(Msg::Dictated(p)).is_ok()
+            });
+        }
         if std::env::var_os("TRIPPPIN_ASK_DEMO").is_some() {
             a.demo();
             return a;
@@ -1022,18 +1084,27 @@ impl Ask {
         let open = OpenTabs::parse(&std::fs::read_to_string(tabs_file()).unwrap_or_default());
         let mut front = None;
         for sid in &open.open {
-            let Some(s) = session::load(sid).filter(|s| s.source == "gui" && !s.turns.is_empty()) else { continue };
+            if a.tabs.iter().any(|t| t.session.as_ref().is_some_and(|s| &s.id == sid)) {
+                continue;
+            }
+            let Some(s) = session::load(sid)
+                .filter(|s| &s.id == sid && matches!(s.source.as_str(), "gui" | "tripper") && !s.turns.is_empty())
+            else {
+                continue;
+            };
             if open.active.as_ref() == Some(sid) {
                 front = Some(a.tabs.len());
             }
             let id = a.id();
             a.tabs.push(Tab::resume(id, s));
         }
-        if a.tabs.is_empty() {
+        if let Some(i) = front {
+            a.active = i;
+        } else {
+            // A previously empty tab (or missing saved chat) must not become an unrelated session.
             a.new_tab();
         }
-        a.active = front.unwrap_or(a.tabs.len() - 1);
-        a.remembered = a.open_tabs_json();
+        a.remembered = serde_json::to_string(&open).unwrap_or_default();
         let live = trip::daemon::running();
         for i in 0..a.tabs.len() {
             if a.tabs[i].session.as_ref().is_some_and(|s| live.contains(&s.id)) {
@@ -1071,28 +1142,60 @@ impl Ask {
         if let Some(dir) = file.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if std::fs::write(&file, &now).is_ok() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
+        let result = std::fs::OpenOptions::new()
+            .mode(0o600)
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(now.as_bytes()))
+            .and_then(|_| std::fs::rename(&tmp, &file));
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
+        } else {
             self.remembered = now;
         }
     }
 
     /// Opens a saved chat in a tab, or goes to the tab that already has it.
     fn open_chat(&mut self, sid: &str) {
+        self.hist = None;
+        self.pop = None;
+        self.side_open = None;
+        self.focus_mode = false;
         if let Some(i) = self.tabs.iter().position(|t| t.session.as_ref().is_some_and(|s| s.id == sid)) {
             self.active = i;
             return;
         }
-        let Some(s) = session::load(sid) else { return };
-        let id = self.id();
-        self.tabs.push(Tab::resume(id, s));
-        self.active = self.tabs.len() - 1;
+        self.fresh_prompt();
+        let t = &mut self.tabs[self.active];
+        let Some(s) = session::load(sid).filter(|s| s.id == sid) else {
+            t.title = "Conversation unavailable".into();
+            t.items.push(Item::old(Kind::Note(
+                "This conversation is no longer available. You can still read the original run in Trippers.".into(),
+            )));
+            return;
+        };
+        *t = Tab::resume(t.id, s);
         // Still working in tripd (a Tripper waiting for an ok, say): follow it live.
         if trip::daemon::running().iter().any(|r| r == sid) {
             self.attach(self.active);
         }
     }
 
+    fn fresh_prompt(&mut self) {
+        let t = &self.tabs[self.active];
+        if t.running || t.widget || t.session.is_some() || !t.items.is_empty() || !t.draft.is_empty() {
+            self.new_tab();
+        }
+    }
+
     fn new_tab(&mut self) {
+        self.side_open = None;
+        self.hist = None;
+        self.pop = None;
         let id = self.id();
         self.tabs.push(Tab::new(id));
         self.active = self.tabs.len() - 1;
@@ -1116,6 +1219,7 @@ impl Ask {
         }
         // Cancelling also denies a question the agent is blocked on.
         self.tabs[i].cancel.store(true, Ordering::Relaxed);
+        self.side_open = None;
         self.tabs.remove(i);
         if self.tabs.is_empty() {
             self.new_tab();
@@ -1126,11 +1230,31 @@ impl Ask {
         self.active = self.active.min(self.tabs.len() - 1);
     }
 
+    fn control(&mut self, action: Control) -> Task<Msg> {
+        let t = &mut self.tabs[self.active];
+        let Some(s) = t.session.as_ref().filter(|_| t.running && !t.control_pending && t.pending.is_none()) else {
+            return Task::none();
+        };
+        let id = t.id;
+        let sid = s.id.clone();
+        t.control_pending = true;
+        picker::work(move || {
+            let r = match &action {
+                Control::Pause(on) => trip::daemon::pause(&sid, *on),
+                Control::Steer(text) => trip::daemon::steer(&sid, text),
+            };
+            Msg::Controlled(id, sid, r.map(|_| action).map_err(|e| e.to_string()))
+        })
+    }
+
     /// Sends the active tab's draft: a slash command, or a request for the agent.
     fn send(&mut self) -> Task<Msg> {
         let text = self.tabs[self.active].draft.trim().to_string();
         if text.is_empty() {
             return Task::none();
+        }
+        if self.tabs[self.active].running {
+            return self.control(Control::Steer(text));
         }
         if let Some(cmd) = text.strip_prefix('/') {
             self.tabs[self.active].draft.clear();
@@ -1188,18 +1312,36 @@ impl Ask {
     }
 
     fn show_side(&self, narrow: bool, t: &Tab) -> bool {
+        if t.plan.is_empty() {
+            return false;
+        }
         match self.side_open {
             Some(v) => v,
             None => !narrow && !t.plan.is_empty(),
         }
     }
 
-    fn apply_launch(&mut self, widget: bool, prompt: Option<String>) -> Task<Msg> {
-        if widget || prompt.is_some() {
-            self.new_tab();
+    fn apply_launch(&mut self, widget: bool, prompt: Option<String>, quick: bool, draft: Option<String>) -> Task<Msg> {
+        if widget || prompt.is_some() || quick || draft.is_some() {
+            self.hist = None;
+            self.pop = None;
+            self.focus_mode = false;
+            self.side_open = None;
+            if widget {
+                self.new_tab();
+            } else {
+                self.fresh_prompt();
+            }
             if widget {
                 self.widget_tab();
             }
+        }
+        if let Some(text) = draft {
+            self.tabs[self.active].draft = text;
+            self.tabs[self.active]
+                .items
+                .push(Item::old(Kind::Note("Review the voice request below. Press Send to run it.".into())));
+            return Task::none();
         }
         if let Some(text) = prompt {
             self.tabs[self.active].draft = text;
@@ -1304,6 +1446,7 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
     match m {
         Msg::Select(i) if i < a.tabs.len() => {
             a.active = i;
+            a.side_open = None;
             return iced::widget::operation::focus(COMPOSER);
         }
         Msg::Select(_) => {}
@@ -1316,23 +1459,53 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
         Msg::CloseActive => a.close(a.active),
         Msg::Next => {
             a.active = (a.active + 1) % a.tabs.len();
+            a.side_open = None;
             return iced::widget::operation::focus(COMPOSER);
         }
         Msg::Draft(s) => a.tabs[a.active].draft = s,
         Msg::Send => return a.send(),
         Msg::Retry => return a.retry(),
-        Msg::Launch { widget, prompt, chat } => {
+        Msg::Launch { widget, prompt, chat, quick, draft } => {
             if let Some(sid) = chat {
                 a.open_chat(&sid);
                 return window::oldest().and_then(window::gain_focus);
             }
-            let task = a.apply_launch(widget, prompt);
+            let task = a.apply_launch(widget, prompt, quick, draft);
             return Task::batch([
                 task,
                 window::oldest().and_then(window::gain_focus),
                 iced::widget::operation::focus(COMPOSER),
             ]);
         }
+        Msg::Activity(i) => a.tabs[a.active].toggle_group(i),
+        Msg::Pause => return a.control(Control::Pause(!a.tabs[a.active].paused)),
+        Msg::Controlled(id, sid, result) => {
+            if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id && t.session.as_ref().is_some_and(|s| s.id == sid)) {
+                t.control_pending = false;
+                match result {
+                    Ok(Control::Pause(on)) => t.paused = on && t.running,
+                    Ok(Control::Steer(words)) => {
+                        if t.draft.trim() == words {
+                            t.draft.clear();
+                        }
+                        t.items.push(Item::new(Kind::Note(format!("Guidance sent · {words}"))));
+                    }
+                    Err(e) => t.items.push(Item::new(Kind::Note(format!("Could not update this run · {e}")))),
+                }
+            }
+        }
+        Msg::Talk => {
+            return picker::work(|| {
+                if let Ok(mut child) = std::process::Command::new("trip").arg("talk").spawn() {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                Msg::TalkStatus(trip::talk::active())
+            });
+        }
+        Msg::TalkStatus(active) => a.talking = active,
         Msg::Stop => {
             let t = &mut a.tabs[a.active];
             if t.running {
@@ -1409,6 +1582,9 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
         }
         Msg::Dictated(_) => {}
         Msg::Focus(on) => {
+            if on && a.remember {
+                a.talking = trip::talk::active();
+            }
             a.focused.store(on, Ordering::Relaxed);
             a.win_focus = on;
         }
@@ -1650,6 +1826,9 @@ fn subscription(a: &Ask) -> Subscription<Msg> {
         kit::WinEvent::Escape => Msg::Win(kit::Win::Escape),
     });
     let mut subs = vec![Subscription::run(bus_stream), keys, focus, theme::watch().map(Msg::Look)];
+    if a.talking {
+        subs.push(iced::time::every(Duration::from_secs(3)).map(|_| Msg::TalkStatus(trip::talk::active())));
+    }
     if a.animating() {
         subs.push(window::frames().map(Msg::Frame));
     }
@@ -1744,7 +1923,7 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
     let t = &a.tabs[a.active];
     let body = iced::widget::responsive(move |size| {
         let narrow = size.width < SIDE_AT;
-        let compact = size.width < COMPACT_AT;
+        let compact = size.width < COMPACT_AT || (a.show_side(narrow, t) && size.width - 300.0 < COMPACT_AT);
         kit::set_layout(compact, compact);
         let pad = if compact {
             Padding { top: 12.0, right: 12.0, bottom: 10.0, left: 12.0 }
@@ -1764,7 +1943,14 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
         } else {
             main.into()
         };
-        column![tab_bar(a, narrow, size.width, p), kit::rule(p.line_strong), container(inner).height(Length::Fill)]
+        let mut layout = column![];
+        if size.width < 740.0 {
+            layout = layout.push(container(kit::label("Ask", p)).padding(Padding::from([9, 12])));
+        }
+        layout
+            .push(tab_bar(a, narrow, size.width, p))
+            .push(kit::rule(p.line_strong))
+            .push(container(inner).height(Length::Fill))
             .into()
     });
     let base = container(body)
@@ -1998,16 +2184,14 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
     for (i, t) in a.tabs.iter().enumerate() {
         let on = i == a.active;
         let v = t.born.value;
-        let name = if t.title.is_empty() { "NEW CHAT".to_string() } else { short_title(&t.title) };
+        let name = if t.title.is_empty() { "New chat".to_string() } else { short_title(&t.title) };
+        let name = kit::ellipsize(&name, if kit::compact() { 10 } else { 20 });
         let fg = fade(if on { p.text } else { p.muted }, v);
         let face = button(
             container(
                 row![
                     kit::led(fade(t.led(p), v), 6.0),
-                    text(crate::theme::shown(format!("{:02} {name}", i + 1)))
-                        .font(label_font())
-                        .size(crate::theme::T_LABEL)
-                        .color(fg),
+                    text(name).font(label_font()).size(crate::theme::T_LABEL).color(fg),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
@@ -2048,8 +2232,8 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
         .on_press(Msg::New);
     let plus = kit::tip(plus, "New chat (Ctrl T)", p);
     let tabs = container(
-        scrollable(r.push(plus).push(kit::vrule(p.line_strong)))
-            .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::hidden()))
+        scrollable(r)
+            .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3).scroller_width(3)))
             .width(Length::Fill),
     )
     .width(Length::Fill)
@@ -2088,25 +2272,8 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
     })
     .on_press(Msg::Side(!shown));
     let side_btn = kit::tip(side, if shown { "Hide plan pane" } else { "Show plan & memory" }, p);
-    let end: El<'a, Msg> = if narrow || total_w < 1120.0 {
-        side_btn
-    } else {
-        row![
-            container(kit::mono("CTRL T NEW · CTRL W CLOSE · /CLEAR", crate::theme::T_LABEL, p.dim))
-                .padding(Padding::from([0, 14]))
-                .center_y(Length::Fill),
-            kit::vrule(p.line_strong),
-            side_btn,
-        ]
-        .height(Length::Fill)
-        .align_y(Alignment::Center)
-        .into()
-    };
-    let mut frow = row![kit::icon(kit::Icon::Maximise, 13.0, p.text)].spacing(8).align_y(Alignment::Center);
-    if !narrow && !kit::compact() {
-        frow =
-            frow.push(text(crate::theme::shown("FOCUS")).font(label_font()).size(crate::theme::T_LABEL).color(p.text));
-    }
+    let end = (!active_tab.plan.is_empty()).then_some(side_btn);
+    let frow = row![kit::icon(kit::Icon::Maximise, 14.0, p.text)].align_y(Alignment::Center);
     let focus = button(container(frow).center_y(Length::Fill))
         .height(Length::Fill)
         .padding(Padding::from([0, 12]))
@@ -2117,10 +2284,7 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
         .on_press(Msg::FocusMode(true));
     let focus = kit::tip(focus, "Focus: just the conversation (Ctrl Shift F)", p);
     let hc = if a.hist.is_some() { p.signal } else { p.text };
-    let mut hrow = row![kit::icon(kit::Icon::History, 15.0, hc)].spacing(8).align_y(Alignment::Center);
-    if !narrow && !kit::compact() {
-        hrow = hrow.push(text(crate::theme::shown("HISTORY")).font(label_font()).size(crate::theme::T_LABEL).color(hc));
-    }
+    let hrow = row![kit::icon(kit::Icon::History, 15.0, hc)].align_y(Alignment::Center);
     let hist = button(container(hrow).center_y(Length::Fill))
         .width(Length::Shrink)
         .height(Length::Fill)
@@ -2131,23 +2295,16 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, total_w: f32, p: &'static Palette) -> E
         })
         .on_press(Msg::HistOpen);
     let hist = kit::tip(hist, "History: past chats (Ctrl H)", p);
-    // The window strip slides down over the top right corner: keep it clear.
-    container(
-        row![
-            tabs,
-            kit::vrule(p.line_strong),
-            focus,
-            kit::vrule(p.line_strong),
-            hist,
-            end,
-            kit::vrule(p.line_strong),
-            kit::strip_room()
-        ]
-        .height(40),
-    )
-    .height(40)
-    .style(move |_| container::Style { background: Some(Background::Color(p.inset)), ..Default::default() })
-    .into()
+    // Keep New visible when the tab list scrolls. A second line clears the floating
+    // window strip on a narrow tile, where reserving its full width would hide the tabs.
+    let mut bar = row![tabs, kit::vrule(p.line_strong), plus, focus, hist].extend(end).height(40);
+    if total_w >= 740.0 {
+        bar = bar.push(kit::strip_room());
+    }
+    container(bar)
+        .height(40)
+        .style(move |_| container::Style { background: Some(Background::Color(p.inset)), ..Default::default() })
+        .into()
 }
 
 /// The beat of the working indicator: one lap of the border, and one breath of the mark.
@@ -2227,17 +2384,15 @@ fn working<'a>(t: &'a Tab, now: Instant, p: &'static Palette) -> El<'a, Msg> {
     let breath = 0.55 + 0.45 * (secs / BREATH * std::f32::consts::TAU).cos();
     let retry = t.retry_at.and_then(|r| r.checked_duration_since(now));
     let (words, c) = match retry {
+        _ if t.paused => ("Paused at the next step boundary".into(), p.signal),
         Some(left) => (format!("model busy · retrying in {}s", left.as_secs() + 1), p.signal),
-        None => (format!("{}…", t.waiting), p.muted),
+        None => (format!("{} · {}s", t.waiting, secs as u64), p.muted),
     };
     let lit = if retry.is_some() { p.signal } else { p.spark };
     // Long status lines (a prompt being read, a retry) wrap: the box grows to its words and is
     // never wider than the conversation.
-    let words = text(crate::theme::shown(words.caps()))
-        .font(label_font())
-        .size(crate::theme::T_LABEL)
-        .color(c)
-        .wrapping(text::Wrapping::WordOrGlyph);
+    let words =
+        text(words).font(label_font()).size(crate::theme::T_LABEL).color(c).wrapping(text::Wrapping::WordOrGlyph);
     let inside = container(
         row![kit::icon(kit::Icon::Spark, 14.0, fade(lit, breath)), words].spacing(10).align_y(Alignment::Center),
     )
@@ -2318,15 +2473,15 @@ fn thinking_row<'a>(item: &'a Item, i: usize, th: &'a Thought, live: bool, p: &'
     .align_y(Alignment::Center);
     let mut col = column![head].spacing(4);
     if th.open {
-        col = col.push(selectable(item, i, 0, ui(), crate::theme::T_SMALL, fade(p.muted, v), p));
+        col = col.push(selectable(item, i, 0, ui(), crate::theme::T_BODY, fade(p.text, v), p));
     } else {
         let last = th.text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
         col = col.push(
-            text(kit::ellipsize(last, 140))
+            text(kit::ellipsize(last, if kit::compact() { 72 } else { 140 }))
                 .font(ui())
-                .size(crate::theme::T_SMALL)
-                .color(fade(p.dim, v))
-                .wrapping(text::Wrapping::None),
+                .size(crate::theme::T_BODY)
+                .color(fade(p.muted, v))
+                .wrapping(text::Wrapping::WordOrGlyph),
         );
     }
     let face = button(container(col).padding(Padding { top: 2.0, right: 8.0, bottom: 2.0, left: 12.0 }))
@@ -2387,7 +2542,7 @@ fn state_label(s: Status) -> &'static str {
 fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Palette) -> El<'a, Msg> {
     let mut col = column![].spacing(16).width(Length::Fill);
     if t.items.is_empty() && !t.running {
-        col = col.push(kit::label("Say what you want done. Trip shows each step and asks before anything risky.", p));
+        col = col.push(text("What would you like to do?").font(ui()).size(crate::theme::T_H2).color(p.text));
     }
     // "TRIP" labels the first thing after a request; later pieces line up under it.
     let mut after_you = false;
@@ -2447,11 +2602,25 @@ fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Pal
                 while i + 1 < t.items.len() && matches!(t.items[i + 1].kind, Kind::Tool(_)) {
                     i += 1;
                 }
-                let mut table = column![];
-                for (n, (j, nested, status)) in nest_order(&t.items, start, i, t.running).into_iter().enumerate() {
-                    let it = &t.items[j];
-                    if let Kind::Tool(tool) = &it.kind {
-                        table = table.push(step_row(j, n + 1, it, tool, (status, nested), it.born.value, p));
+                let count = i - start + 1;
+                let expanded = t.expanded_groups.contains(&start);
+                let failed = t.items[start..=i]
+                    .iter()
+                    .filter(|it| matches!(&it.kind,Kind::Tool(tool) if tool.status==Status::Fail))
+                    .count();
+                let failures = if failed > 0 { format!(" · {failed} failed") } else { String::new() };
+                let summary = format!(
+                    "{} · {count} {}{failures}",
+                    if expanded { "Hide activity" } else { "Show activity" },
+                    if count == 1 { "step" } else { "steps" }
+                );
+                let mut table = column![kit::key(&summary, Key::Ghost, Some(Msg::Activity(start)), p)];
+                if expanded {
+                    for (n, (j, nested, status)) in nest_order(&t.items, start, i, t.running).into_iter().enumerate() {
+                        let it = &t.items[j];
+                        if let Kind::Tool(tool) = &it.kind {
+                            table = table.push(step_row(j, n + 1, it, tool, (status, nested), it.born.value, p));
+                        }
                     }
                 }
                 let table = container(table).max_width(860).style(move |_| container::Style {
@@ -2492,7 +2661,7 @@ fn selectable<'a>(
         .size(size)
         .line_height(1.5)
         .padding(0)
-        .wrapping(text::Wrapping::Word)
+        .wrapping(text::Wrapping::WordOrGlyph)
         .style(move |_, _| text_editor::Style {
             background: Background::Color(Color::TRANSPARENT),
             border: Border::default(),
@@ -2617,7 +2786,7 @@ fn diff_body<'a>(
             .size(settings.code_size)
             .font(settings.style.code_block_font)
             .line_height(1.45)
-            .wrapping(text::Wrapping::None)
+            .wrapping(text::Wrapping::WordOrGlyph)
             .color(color);
         let sign =
             text(sign).font(settings.style.code_block_font).size(settings.code_size).line_height(1.45).color(ink);
@@ -2780,6 +2949,12 @@ fn message<'a>(item: &'a Item, i: usize, p: &'static Palette) -> El<'a, Msg> {
 }
 
 fn who<'a>(name: &'static str, c: Color, body: El<'a, Msg>, shift: f32, v: f32) -> El<'a, Msg> {
+    if kit::compact() {
+        if name.is_empty() {
+            return body;
+        }
+        return column![kit::label_c(name, c), body].spacing(5).into();
+    }
     let tag =
         container(text(crate::theme::shown(name)).font(label_font()).size(crate::theme::T_LABEL).color(fade(c, v)))
             .width(if kit::compact() { 34 } else { 40 })
@@ -2893,7 +3068,7 @@ fn step_row<'a>(
                     .font(label_font())
                     .size(crate::theme::T_LABEL)
                     .color(fade(p.dim, v))
-                    .wrapping(text::Wrapping::None),
+                    .wrapping(text::Wrapping::WordOrGlyph),
             ]
             .clip(true),
         );
@@ -2912,7 +3087,7 @@ fn step_row<'a>(
             .align_y(Alignment::Start)
     ];
     // Opened: the whole detail and the output, as text you can select.
-    let pad = Padding { top: 4.0, right: 10.0, bottom: 10.0, left: if kit::compact() { 44.0 } else { 144.0 } };
+    let pad = Padding { top: 4.0, right: 10.0, bottom: 10.0, left: if kit::compact() { 10.0 } else { 144.0 } };
     if t.expanded && item.stamp.0 > 0 && item.stamp.0 != usize::MAX {
         col = col.push(
             container(selectable(item, index, 0, label_font(), crate::theme::T_LABEL, fade(p.text, v), p)).padding(pad),
@@ -2947,20 +3122,20 @@ fn ok_box<'a>(req: &'a Confirm, instead: Option<&'a str>, p: &'static Palette) -
     let keys = row![
         kit::ikey(kit::Icon::Check, "Allow", Key::Solid, Some(Msg::Decide(Decision::Allow)), p),
         kit::ikey(kit::Icon::Close, "Deny", Key::Ghost, Some(Msg::Decide(Decision::Deny)), p),
-        Space::new().width(Length::Fill),
         kit::tip(
-            kit::key("Always allow this kind", Key::Ghost, always, p),
+            kit::key("Always allow", Key::Ghost, always, p),
             format!("Don't ask again for: {}. Review in Settings → Privacy", req.pattern),
             p
         ),
         kit::tip(
-            kit::key("Deny, do this instead", Key::Ghost, Some(Msg::InsteadOpen), p),
+            kit::key("Deny and redirect", Key::Ghost, Some(Msg::InsteadOpen), p),
             "Say no and tell Trip what to do instead",
             p
         ),
     ]
     .spacing(8)
-    .align_y(Alignment::Center);
+    .align_y(Alignment::Center)
+    .wrap();
     if !req.pattern.is_empty() {
         words = words.push(
             row![
@@ -3056,6 +3231,7 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
         (true, false) => "Ask anything, or / for commands",
         (false, false) => "Reply, or / for commands",
     };
+    let hint = if t.running { "Guide this task…" } else { hint };
     let input = text_input(hint, &t.draft)
         .id(COMPOSER)
         .on_input(Msg::Draft)
@@ -3072,12 +3248,12 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
             selection: Color { a: 0.35, ..p.signal },
         });
     let label = if a.has_model {
-        format!("{} · {}", a.model.0, if a.model.1 { "local" } else { "cloud" }).caps()
+        format!("{} · {}", if a.model.1 { "Local" } else { "Cloud" }, a.model.0)
     } else {
         "NO MODEL".into()
     };
     let model_face: El<'a, Msg> = if kit::compact() {
-        kit::icon(kit::Icon::Spark, 15.0, p.muted)
+        kit::mono(if a.model.1 { "Local" } else { "Cloud" }, crate::theme::T_LABEL, p.muted)
     } else {
         kit::mono(kit::ellipsize(&label, cm.model_chars), crate::theme::T_LABEL, p.muted)
     };
@@ -3094,6 +3270,32 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
         .style(move |_, s| button::Style { background: hover(s), ..Default::default() })
         .on_press(Msg::Dictate);
     let mic = kit::tip(mic, "Dictate", p);
+    let talk = button(
+        container(kit::icon(kit::Icon::Sound, 16.0, if a.talking { p.spark } else { p.text })).center(Length::Fill),
+    )
+    .width(cm.btn_w)
+    .height(Length::Fill)
+    .padding(0)
+    .style(move |_, s| button::Style { background: hover(s), ..Default::default() })
+    .on_press(Msg::Talk);
+    let talk = kit::tip(talk, if a.talking { "Stop voice conversation" } else { "Start voice conversation" }, p);
+    if t.running && t.session.is_some() && t.pending.is_none() {
+        let mut controls = row![kit::key(
+            if t.paused { "Resume" } else { "Pause" },
+            Key::Ghost,
+            (!t.control_pending).then_some(Msg::Pause),
+            p
+        )]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if !t.draft.trim().is_empty() {
+            controls =
+                controls.push(kit::key("Send guidance", Key::Solid, (!t.control_pending).then_some(Msg::Send), p));
+        } else if !kit::compact() {
+            controls = controls.push(kit::label("Guidance applies at the next model turn", p));
+        }
+        col = col.push(controls);
+    }
     let (glyph, msg, word) =
         if t.running { (kit::Icon::Stop, Msg::Stop, "Stop") } else { (kit::Icon::Send, Msg::Send, "Send") };
     let send = button(container(kit::icon(glyph, 18.0, p.on_signal)).center(Length::Fill))
@@ -3116,6 +3318,7 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
             model,
             kit::vrule(p.line_strong),
             mic,
+            talk,
             send,
         ]
         .align_y(Alignment::Center),
@@ -3132,7 +3335,7 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
                 .font(label_font())
                 .size(crate::theme::T_LABEL)
                 .color(p.muted)
-                .wrapping(text::Wrapping::Word),
+                .wrapping(text::Wrapping::WordOrGlyph),
         );
     }
     col.push(composer).into()
@@ -3286,6 +3489,7 @@ mod tests {
     #[test]
     fn closing_the_last_tab_leaves_a_fresh_one() {
         let mut a = Ask {
+            talking: false,
             pop: None,
             mode: Mode::Dark,
             tabs: vec![Tab::new(1)],
@@ -3319,6 +3523,7 @@ mod tests {
     #[test]
     fn plan_pane_auto_hides_without_plan_and_respects_toggle() {
         let mut a = Ask {
+            talking: false,
             pop: None,
             mode: Mode::Dark,
             tabs: vec![Tab::new(1)],
@@ -3366,6 +3571,7 @@ mod tests {
     #[test]
     fn launch_routing_and_retry_behave_cleanly() {
         let mut a = Ask {
+            talking: false,
             pop: None,
             mode: Mode::Dark,
             tabs: vec![Tab::new(1)],
@@ -3382,15 +3588,37 @@ mod tests {
             remember: false,
             remembered: String::new(),
         };
-        let req = LaunchReq { widget: true, prompt: Some("clock".into()), chat: None };
+        let req = LaunchReq { quick: false, draft: None, widget: true, prompt: Some("clock".into()), chat: None };
         let round: LaunchReq = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
         assert_eq!(round, req);
 
         // Plain focus launch doesn't spawn extra tabs.
-        let _ = a.apply_launch(false, None);
+        let _ = a.apply_launch(false, None, false, None);
         assert_eq!(a.tabs.len(), 1);
+        assert_ne!(ask_sock_path(), trip::dictate::ask_socket_path());
+        let _ = a.apply_launch(false, None, true, None);
+        assert_eq!(a.tabs.len(), 1);
+        a.tabs[0].draft = "keep this".into();
+        let _ = a.apply_launch(false, None, true, None);
+        assert_eq!(a.active, 1);
+        assert_eq!(a.tabs[0].draft, "keep this");
+        a.close(1);
+        let previous_id = a.tabs[0].id;
+        let _ = a.apply_launch(false, None, false, Some("open files".into()));
+        assert_eq!(a.active, 1);
+        assert_ne!(a.tabs[1].id, previous_id);
+        assert_eq!(a.tabs[1].draft, "open files");
+        assert!(!a.tabs[1].running);
+        assert!(a.tabs[1].session.is_none());
+        assert!(a.tabs[1].items.iter().any(|item| matches!(
+            &item.kind,
+            Kind::Note(note) if note == "Review the voice request below. Press Send to run it."
+        )));
+        assert!(!a.tabs[1].items.iter().any(|item| matches!(&item.kind, Kind::You(_))));
+        assert_eq!(a.tabs[0].draft, "keep this");
+        a.close(1);
         // Widget launch opens a new widget tab.
-        let _ = a.apply_launch(true, None);
+        let _ = a.apply_launch(true, None, false, None);
         assert_eq!((a.tabs.len(), a.active, a.tabs[1].widget), (2, 1, true));
 
         // Retry draft resends prompt before session exists, else continues interrupted session.

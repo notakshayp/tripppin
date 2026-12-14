@@ -55,7 +55,9 @@ pub fn wav_header(samples: usize) -> Vec<u8> {
 fn write_wav(path: &Path, samples: &[i16]) -> std::io::Result<()> {
     let mut bytes = wav_header(samples.len());
     bytes.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
-    std::fs::write(path, bytes)
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    f.write_all(&bytes)
 }
 
 /// Loudness of a chunk, 0 to 1.
@@ -146,7 +148,8 @@ pub fn physical_cores(cpuinfo: &str) -> Option<usize> {
 
 fn threads() -> usize {
     let cores = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|t| physical_cores(&t));
-    cores.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 2)).max(1)
+    crate::model::ResourceMode::current()
+        .voice_threads(cores.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 2)))
 }
 
 /// What the pill says when there is no speech model; the full-screen interface answers it by
@@ -168,7 +171,7 @@ pub fn pick_in(dirs: &[PathBuf]) -> Option<PathBuf> {
     for dir in dirs {
         let name = std::fs::read_to_string(dir.join("chosen")).unwrap_or_default();
         let f = dir.join(name.trim());
-        if !name.trim().is_empty() && f.is_file() {
+        if name.trim().split('/').count() == 1 && !name.trim().is_empty() && f.is_file() {
             return Some(f);
         }
     }
@@ -328,12 +331,19 @@ fn control_file(name: &str) -> PathBuf {
     runtime_dir().join(format!("tripppin-dictate.{name}"))
 }
 
+pub(crate) fn recording() -> bool {
+    std::fs::read_to_string(control_file("pid")).is_ok_and(|pid| alive(&pid))
+}
+
 fn alive(pid: &str) -> bool {
     pid.trim().parse::<u32>().is_ok() && Path::new("/proc").join(pid.trim()).exists()
 }
 
 /// The command: starts recording, or finishes (or with `cancel`, drops) the one that is.
 pub fn run(cancel: bool, from_ask: bool) -> anyhow::Result<()> {
+    if !cancel && crate::talk::active() {
+        anyhow::bail!("Finish the voice conversation before dictating.");
+    }
     let pid_file = control_file("pid");
     if let Ok(pid) = std::fs::read_to_string(&pid_file)
         && alive(&pid)
@@ -363,6 +373,7 @@ pub fn run(cancel: bool, from_ask: bool) -> anyhow::Result<()> {
 
 fn session(sink: &mut dyn Sink) -> anyhow::Result<()> {
     let model = model_path().ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
+    crate::voice::verify(&model)?;
     let samples = record(sink)?;
     if control_file("cancel").exists() {
         let _ = std::fs::remove_file(control_file("cancel"));
@@ -372,15 +383,50 @@ fn session(sink: &mut dyn Sink) -> anyhow::Result<()> {
         return Ok(());
     }
     sink.pill(&Pill::Transcribing);
-    let wav = runtime_dir().join(format!("tripppin-dictate-{}.wav", std::process::id()));
-    write_wav(&wav, &samples)?;
-    let text = transcribe(&model, &wav, sink);
-    let _ = std::fs::remove_file(&wav);
-    let text = text?;
+    let text = decode(&model, &samples, sink)?;
     if !text.is_empty() {
         sink.pill(&Pill::Text(text));
     }
     Ok(())
+}
+
+fn decode(model: &Path, samples: &[i16], sink: &mut dyn Sink) -> anyhow::Result<String> {
+    let wav = runtime_dir().join(format!("tripppin-dictate-{}.wav", std::process::id()));
+    write_wav(&wav, samples)?;
+    let text = transcribe(model, &wav, sink);
+    let _ = std::fs::remove_file(&wav);
+    text
+}
+
+pub(crate) struct Conversation {
+    model: PathBuf,
+    out: Out,
+}
+impl Conversation {
+    pub(crate) fn new() -> anyhow::Result<Self> {
+        let model = model_path().ok_or_else(|| anyhow::anyhow!(NO_MODEL))?;
+        crate::voice::verify(&model)?;
+        Ok(Self { model, out: Out::new(false) })
+    }
+    pub(crate) fn level(&mut self, rms: f32) {
+        self.out.pill(&Pill::Listening(rms));
+    }
+    pub(crate) fn finish(&mut self, samples: &[i16]) -> anyhow::Result<String> {
+        self.out.pill(&Pill::Transcribing);
+        let text = decode(&self.model, samples, &mut self.out);
+        self.clear();
+        text
+    }
+    pub(crate) fn clear(&mut self) {
+        if let Some(s) = &mut self.out.shell {
+            let _ = writeln!(s, "{}", Pill::Text(String::new()).to_line());
+        }
+    }
+}
+impl Drop for Conversation {
+    fn drop(&mut self) {
+        self.clear();
+    }
 }
 
 fn record(sink: &mut dyn Sink) -> anyhow::Result<Vec<i16>> {

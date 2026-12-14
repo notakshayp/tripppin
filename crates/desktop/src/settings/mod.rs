@@ -17,7 +17,7 @@ mod updates;
 mod voice;
 mod widgets;
 pub(crate) mod wifi;
-mod windows;
+pub(crate) mod windows;
 
 use crate::kit::{self, El, Key};
 use crate::theme::Caps;
@@ -117,10 +117,12 @@ impl Appearance {
         trip::paths::config_dir().join("appearance.json")
     }
     fn load() -> Self {
-        let a: Self = std::fs::read_to_string(Self::path())
+        let mut a: Self = std::fs::read_to_string(Self::path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(Appearance { grid: true, ..Default::default() });
+        a.motion = a.motion.min(2);
+        crate::spring::set_motion(a.motion);
         theme::set_type(a.weight, a.case, a.family);
         a
     }
@@ -386,9 +388,10 @@ fn update_page(s: &mut Settings, m: Msg) -> Task<Msg> {
             s.look.motion = i;
             s.look.save();
             persist::write();
-            let enabled = if i == 2 { "false" } else { "true" };
+            crate::spring::set_motion(i);
+            crate::shell::signal_look();
             return ui::work(move || {
-                let _ = ui::hypr("animations:enabled", enabled);
+                let _ = ui::reload();
             })
             .map(|()| Msg::Tick);
         }

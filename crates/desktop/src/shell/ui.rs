@@ -194,7 +194,7 @@ struct Shell {
     /// The app launcher, while it is open.
     apps: Option<(Id, Launcher)>,
     /// Shortcut assist: Super is down and the hold timer runs; its surface and list once shown.
-    assist_wait: bool,
+    assist_wait: Option<(Instant, std::time::Duration)>,
     assist: Option<(Id, Vec<assist::Group>, Instant)>,
     /// The dock surface when visible (`None` when hidden in Settings -> Desktop).
     dock_id: Option<Id>,
@@ -281,7 +281,7 @@ impl Shell {
             dict_id: None,
             ov: None,
             apps: None,
-            assist_wait: false,
+            assist_wait: None,
             assist: None,
             dock_id,
             dock_menu: None,
@@ -431,7 +431,7 @@ impl Shell {
     }
 
     fn desk_animating(&self) -> bool {
-        self.desk_style == theme::Desk::Topography && !self.locked && !self.desk_covered()
+        !crate::spring::reduced() && self.desk_style == theme::Desk::Topography && !self.locked && !self.desk_covered()
     }
 
     /// The look changed: redraw the ground in the new colours.
@@ -593,22 +593,26 @@ enum DockAct {
 fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
     let _span = diag::Span::start("shell", "update", format!("{m:?}").chars().take(64).collect::<String>(), 10);
     match m {
+        Msg::Wm(WmEv::HoldStart) => return Task::batch([update(s, Msg::AssistHide), wm_update(s, WmEv::HoldStart)]),
         Msg::Wm(ev) => return wm_update(s, ev),
         Msg::OvToggle => return ov_toggle(s),
         Msg::AppsToggle => return apps_toggle(s),
         Msg::AssistDown => {
-            s.assist_wait = s.assist.is_none() && s.ov.is_none() && s.apps.is_none() && assist::enabled();
+            if s.assist.is_none() && s.ov.is_none() && s.apps.is_none() && s.wm.drag.is_none() && s.wm.hold.is_none() {
+                s.assist_wait = assist::hold().map(|delay| (Instant::now(), delay));
+            }
             return Task::none();
         }
         Msg::AssistUp | Msg::AssistHide => {
-            s.assist_wait = false;
+            s.assist_wait = None;
             return s.assist.take().map_or_else(Task::none, |(id, ..)| window::close(id));
         }
         Msg::AssistShow => {
-            if !std::mem::take(&mut s.assist_wait) || s.assist.is_some() {
+            if !s.assist_wait.is_some_and(|(start, delay)| start.elapsed() >= delay) || s.assist.is_some() {
                 return Task::none();
             }
             let id = Id::unique();
+            s.assist_wait = None;
             s.surfaces.insert(id, Kind::Assist);
             s.assist = Some((id, assist::load(), Instant::now()));
             let settings = NewLayerShellSettings {
@@ -621,6 +625,10 @@ fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
                 ..Default::default()
             };
             return Task::done(Msg::NewLayerShell { settings, id });
+        }
+        Msg::HyprEvent if s.assist_wait.is_some() => {
+            s.assist_wait = None;
+            return update_main(s, Msg::HyprEvent);
         }
         Msg::HyprEvent if s.assist.as_ref().is_some_and(|a| a.2.elapsed() > std::time::Duration::from_millis(300)) => {
             return Task::batch([update_main(s, Msg::HyprEvent), update(s, Msg::AssistHide)]);
@@ -956,6 +964,10 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
         Msg::WindowClosed(id) => {
             diag::trace("shell", "window_closed", &format!("id={id:?}"));
             s.surfaces.remove(&id);
+            if s.drop_id == Some(id) {
+                s.drop_id = None;
+                s.wm.drag = None;
+            }
             if s.dict_id == Some(id) {
                 s.dict_id = None;
             }
@@ -1150,6 +1162,10 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             s.notes.clear();
             s.tail = notify::Tail::default();
         }
+        Msg::Desk(desk::Msg::Edit) => {
+            spawn(super::ARRANGE_CMD);
+            return Task::none();
+        }
         Msg::Desk(desk::Msg::Add) => {
             spawn("tripppin-desktop ask --widget");
             return Task::none();
@@ -1323,11 +1339,20 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
     if s.desk_animating() {
         subs.push(iced::time::every(DESK_FRAME).map(|_| Msg::DeskFrame));
     }
-    if s.assist_wait {
-        subs.push(iced::time::every(assist::HOLD).map(|_| Msg::AssistShow));
+    if let Some((_, delay)) = s.assist_wait {
+        subs.push(iced::time::every(delay).map(|_| Msg::AssistShow));
     }
     if s.assist.is_some() {
+        // Release bindings can be lost on a seat change or a missed IPC event.
+        subs.push(iced::time::every(std::time::Duration::from_secs(12)).map(|_| Msg::AssistHide));
+    }
+    if s.assist.is_some() || s.assist_wait.is_some() {
         subs.push(event::listen_with(|e, _, _| match e {
+            iced::Event::Keyboard(keyboard::Event::KeyReleased {
+                key: keyboard::Key::Named(keyboard::key::Named::Super | keyboard::key::Named::Meta),
+                ..
+            })
+            | iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_)) => Some(Msg::AssistHide),
             iced::Event::Keyboard(keyboard::Event::KeyPressed { key, repeat: false, .. })
                 if !matches!(key, keyboard::Key::Named(keyboard::key::Named::Super | keyboard::key::Named::Meta)) =>
             {
@@ -1559,6 +1584,9 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
             Task::perform(async { hypr::request("keyword unbind , mouse:272").ok() }, |_| Msg::Wm(WmEv::Noop))
         }
         WmEv::Poll => {
+            if s.wm.drag.as_ref().is_some_and(|d| d.started.elapsed() > std::time::Duration::from_secs(30)) {
+                return wm_update(s, WmEv::Cancel);
+            }
             if s.wm
                 .hold
                 .as_ref()
@@ -1603,8 +1631,10 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
                 wm::Act::Maximise => wm_run(vec![focus, wm::maximise_cmd(&w)]),
                 wm::Act::Close => wm_run(vec![format!("closewindow address:{}", w.addr)]),
                 wm::Act::Grip => {
-                    let orig = wm::anchor(&s.wm.f.wins, s.wm.f.ws, &w.addr);
-                    s.wm.drag = Some(wm::Drag::new(w.addr, orig));
+                    if s.wm.drag.is_some() || s.drop_id.is_some() {
+                        return Task::none();
+                    }
+                    s.wm.drag = Some(wm::Drag::new(w.addr, s.wm.f.ws));
                     let id = Id::unique();
                     s.drop_id = Some(id);
                     s.surfaces.insert(id, Kind::Drop);
@@ -1614,7 +1644,7 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
                             layer: Layer::Overlay,
                             anchor: Anchor::all(),
                             exclusive_zone: Some(-1),
-                            keyboard_interactivity: KeyboardInteractivity::None,
+                            keyboard_interactivity: KeyboardInteractivity::Exclusive,
                             namespace: Some("tripppin-drop".into()),
                             ..Default::default()
                         },
@@ -1637,16 +1667,16 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
             } else if end && d.edge != 0 {
                 wm::edge_ws(&s.wm.f.wins, s.wm.f.ws, d.edge).map(|ws| wm::edge_cmds(&d.src, ws)).unwrap_or_default()
             } else if end {
-                match d.cand.clone().filter(|c| Some(c) != d.live.as_ref()) {
-                    Some((t, z)) => wm::drop_cmds(&d.src, &t, z, s.wm.f.ws),
-                    None => vec![format!("focuswindow address:{}", d.src)],
+                match d.target {
+                    Some(t) if s.wm.win(&t).is_some_and(|w| w.ws == s.wm.f.ws) => {
+                        wm::drop_cmds(&d.src, &t, d.zone, s.wm.f.ws)
+                    }
+                    _ => vec![format!("focuswindow address:{}", d.src)],
                 }
+            } else if d.from_ws != s.wm.f.ws {
+                wm::edge_cmds(&d.src, d.from_ws)
             } else {
-                // Cancelled: put the window back where it was.
-                match (&d.live, &d.orig) {
-                    (Some(_), Some((t, z))) => wm::drop_cmds(&d.src, t, *z, s.wm.f.ws),
-                    _ => Vec::new(),
-                }
+                Vec::new()
             };
             Task::batch([close, wm_run(cmds)])
         }
@@ -1984,13 +2014,9 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     }
 
     let ask = button(
-        row![
-            kit::led(p.spark, 6.0),
-            text(crate::theme::shown("ASK")).font(label_font()).size(11.5).color(p.text),
-            text(crate::theme::shown("SUPER SPACE")).font(label_font()).size(11.5).color(p.dim)
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
+        row![kit::icon(kit::Icon::Spark, 15., p.spark), text("Ask").font(label_font()).size(13.).color(p.text)]
+            .spacing(10)
+            .align_y(Alignment::Center),
     )
     .padding(Padding::from([0.0, 12.0]))
     .style(move |_, st| button::Style {
@@ -1999,7 +2025,7 @@ fn bar(s: &Shell) -> El<'_, Msg> {
         border: line(p.line_strong),
         ..Default::default()
     })
-    .on_press(Msg::Run("tripppin-desktop ask".into()));
+    .on_press(Msg::Run("tripppin-desktop ask --quick".into()));
 
     let mut status_row = row![].height(Length::Fill);
     if s.updates > 0 {
@@ -2011,16 +2037,23 @@ fn bar(s: &Shell) -> El<'_, Msg> {
             p,
         ));
     }
-    status_row = status_row.push(cell(
-        t(format!("NET {}", s.st.net.as_deref().map_or("—".to_string(), str::to_uppercase))),
-        14.0,
-        p,
-    ));
+    status_row =
+        status_row.push(cell(kit::icon(kit::Icon::Wifi, 16., if s.st.net.is_some() { p.text } else { p.dim }), 10., p));
     if let Some((v, muted)) = s.st.vol {
-        status_row = status_row.push(cell(t(if muted { "VOL MUTE".into() } else { format!("VOL {v}") }), 14.0, p));
+        status_row = status_row.push(cell(
+            row![kit::icon(kit::Icon::Sound, 16., p.text), t(if muted { "Mute".into() } else { format!("{v}%") })]
+                .align_y(Alignment::Center)
+                .spacing(6),
+            10.,
+            p,
+        ));
     }
     if let Some(b) = s.st.bat {
-        status_row = status_row.push(cell(t(format!("BAT {b}")), 14.0, p));
+        status_row = status_row.push(cell(
+            row![kit::icon(kit::Icon::Battery, 16., p.text), t(format!("{b}%"))].align_y(Alignment::Center).spacing(6),
+            10.,
+            p,
+        ));
     }
     status_row = status_row.push(cell(
         row![
@@ -2087,7 +2120,17 @@ fn dock_key<'a>(s: &'a Shell, i: usize, k: &'a dock::Key) -> El<'a, Msg> {
     let p = s.p();
     let scale = s.scales[i].value.max(0.0);
     let size = 34.0 * scale;
-    let art: El<'a, Msg> = if let Some(g) = &k.glyph {
+    let builtin = match k.class.as_str() {
+        "tripppin-ask" => Some(kit::Icon::Spark),
+        "tripppin-trippers" => Some(kit::Icon::Widgets),
+        "tripppin-files" => Some(kit::Icon::Folder),
+        "tripppin-settings" => Some(kit::Icon::Settings),
+        "kitty" if k.glyph.is_some() => Some(kit::Icon::Terminal),
+        _ => None,
+    };
+    let art: El<'a, Msg> = if let Some(icon) = builtin {
+        kit::icon(icon, size, if k.class == "tripppin-ask" { p.spark } else { p.text })
+    } else if let Some(g) = &k.glyph {
         // Just the glyph, as large as an icon.
         container(text(crate::theme::shown(g.clone())).font(label_bold()).size(24.0 * scale.max(0.5)).color(p.text))
             .width(size)
@@ -2127,9 +2170,15 @@ fn dock_key<'a>(s: &'a Shell, i: usize, k: &'a dock::Key) -> El<'a, Msg> {
         p.line
     };
     let body = stack![
-        container(column![art, kit::mono(&k.label, 9.0, p.muted)].spacing(2).align_x(Alignment::Center))
-            .center(Length::Fill),
-        container(kit::mono(format!("F{}", i + 1), 9.0, p.dim)).padding(6),
+        container(
+            column![
+                art,
+                kit::mono(if k.class == "tripppin-trippers" { "Trippers" } else { k.label.as_str() }, 10.5, p.muted)
+            ]
+            .spacing(2)
+            .align_x(Alignment::Center)
+        )
+        .center(Length::Fill),
         container(kit::led(led, 5.0)).width(Length::Fill).align_x(Alignment::End).padding(7),
     ];
     let focused = k.focused;

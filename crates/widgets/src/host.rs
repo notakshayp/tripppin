@@ -2,7 +2,7 @@
 //! folder watch, the live theme, and the Hyprland arrange event.
 
 use crate::grid::Cells;
-use crate::{bridge, chrome, policy};
+use crate::{bridge, policy};
 use gtk4 as gtk;
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use std::cell::{Cell, RefCell};
@@ -206,7 +206,7 @@ impl Host {
         win.set_anchor(Edge::Left, true);
         win.set_exclusive_zone(-1);
         win.set_keyboard_mode(KeyboardMode::OnDemand);
-        win.set_child(Some(&chrome::wrap(self, &id, &meta.title, &win, &view)));
+        win.set_child(Some(&view));
 
         let live = Rc::new(Live {
             win,
@@ -333,7 +333,6 @@ impl Host {
             return;
         }
         *self.type_vars.borrow_mut() = tv.clone();
-        chrome::recase();
         self.theme.set(t);
         self.signal.set(s);
         diag::log("widgets", "THEME", "apply", &format!("{t} sig={s}"));
@@ -344,23 +343,6 @@ impl Host {
         let code = format!("{}(function(){{var s=document.documentElement;{tv}}})();", theme_js(t, s) + ";");
         for l in self.live.borrow().values() {
             bridge::js(&l.view, &code);
-        }
-    }
-
-    /// Writes a widget's new place and size to its `widget.json`.
-    pub fn save_geometry(&self, id: &str, c: Cells) {
-        let Some(live) = self.live.borrow().get(id).cloned() else { return };
-        let mut m = live.meta.borrow().clone();
-        (m.x, m.y, m.w, m.h) = (c.x, c.y, c.w, c.h);
-        if webwidget::save(&m).is_ok() {
-            *live.meta.borrow_mut() = m;
-            *live.stamp.borrow_mut() = stamp_of(id);
-        }
-    }
-
-    pub fn remove(&self, id: &str) {
-        if webwidget::remove(id) {
-            self.destroy(id);
         }
     }
 
@@ -377,10 +359,6 @@ impl Host {
         for live in self.live.borrow().values() {
             apply(live, cells(&live.meta.borrow()).clamp_in(b.cols as i32, b.top_cell, self.bottom()));
         }
-    }
-
-    pub fn bounds(&self) -> Bounds {
-        self.bounds.get()
     }
 
     /// Updates cached monitor bounds from a background event and reclamps live widgets if needed.
@@ -502,7 +480,13 @@ fn hypr_events(tx: async_channel::Sender<HostEvent>) {
 
 pub fn run() -> ExitCode {
     let app = gtk::Application::builder().application_id("in.trippp.widgets").build();
-    app.connect_activate(|app| {
+    // GApplication forwards every secondary invocation here. Only the first
+    // owns the control socket, folder watcher, heartbeat and web surfaces.
+    let active = Cell::new(false);
+    app.connect_activate(move |app| {
+        if active.replace(true) {
+            return;
+        }
         let Some(display) = gdk::Display::default() else { return };
         // Widgets are drawn for 96 dpi like the rest of the desktop; WebKit would otherwise scale pages by the
         // system font dpi (the whole page grew 1.6x on the laptop).

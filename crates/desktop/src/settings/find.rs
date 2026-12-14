@@ -22,7 +22,7 @@ const KEYWORDS: [&str; 14] = [
     "display scale zoom resolution brightness monitor screen refresh",
     "sound volume mute audio speaker microphone output",
     "appearance theme dark light mode graphite bone colour color signal accent motion animation grid corners lock",
-    "desktop windows dock gaps border workspace layout tiling",
+    "desktop windows dock gaps border workspace layout tiling snap zones floating manual split",
     "widgets widget",
     "ai models model local cloud key provider search web",
     "voice dictation speech whisper",

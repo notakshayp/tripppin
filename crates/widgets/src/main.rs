@@ -13,8 +13,6 @@ mod policy;
 #[cfg(target_os = "linux")]
 mod bridge;
 #[cfg(target_os = "linux")]
-mod chrome;
-#[cfg(target_os = "linux")]
 mod host;
 
 #[cfg(target_os = "linux")]
@@ -29,6 +27,20 @@ fn supervise() -> std::process::ExitCode {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
+    // Only one supervisor per session, even after a desktop restart. A second
+    // GTK activation used to allocate another WebKit view for every widget.
+    let Some(run) = std::env::var_os("XDG_RUNTIME_DIR") else { return std::process::ExitCode::FAILURE };
+    let Ok(lock) = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(std::path::Path::new(&run).join("tripppin-web-supervisor.lock"))
+    else {
+        return std::process::ExitCode::FAILURE;
+    };
+    if lock.try_lock().is_err() {
+        return std::process::ExitCode::SUCCESS;
+    }
     let Ok(exe) = std::env::current_exe() else {
         return host::run();
     };
@@ -50,7 +62,7 @@ fn supervise() -> std::process::ExitCode {
         }
         match cmd.status() {
             Ok(status) => {
-                if !wayland_alive() {
+                if status.success() || !wayland_alive() {
                     return if status.success() {
                         std::process::ExitCode::SUCCESS
                     } else {

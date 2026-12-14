@@ -122,6 +122,9 @@ pub fn render(c: &Conf) -> String {
         o.push_str(&format!("    touchpad {{\n        natural_scroll = {n}\n    }}\n"));
     }
     o.push_str("}\n");
+    if c.desk.auto_tile && c.desk.manual_split {
+        o.push_str("\ndwindle {\n    force_split = 0\n    smart_split = true\n}\n");
+    }
     if !c.desk.auto_tile {
         o.push_str("\n# Auto-tile is off: windows open floating.\nwindowrule = float on, match:class .*\n");
     }
@@ -325,6 +328,16 @@ mod tests {
         c.keys.layout = Some("us\nexec = x".into());
         let t = render(&c);
         assert!(!t.contains("bad") && !t.contains("exec"));
+    }
+
+    #[test]
+    fn manual_placement_keeps_the_cursor_split_rule_out_of_float_mode() {
+        let mut c =
+            Conf { screens: Screens::default(), keys: Keys::default(), desk: Cfg::default(), signal: 0, motion: 0 };
+        c.desk.manual_split = true;
+        assert!(render(&c).contains("smart_split = true"));
+        c.desk.auto_tile = false;
+        assert!(!render(&c).contains("smart_split"));
     }
 
     #[test]

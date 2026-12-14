@@ -338,6 +338,7 @@ impl Mode {
         fn get<T: serde::de::DeserializeOwned + Default>(v: &serde_json::Value, k: &str) -> T {
             serde_json::from_value(v[k].clone()).unwrap_or_default()
         }
+        crate::spring::set_motion(get(&v, "motion"));
         set_type(get(&v, "weight"), get(&v, "case"), get(&v, "family"));
         let mode: Mode = get(&v, "mode");
         LAST.store((mode == Mode::Light) as u8, Ordering::Relaxed);

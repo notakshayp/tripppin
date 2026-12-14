@@ -48,8 +48,11 @@ pub const KINDS: [(&str, &str); 5] = [
     ("settings", "changing settings"),
 ];
 
+// Older installations stored broad command prefixes and could disable arbitrary
+// shell writes by clearing one checkbox. Require fresh opt-in for the new policy.
+// Leave the old files untouched for rollback.
 fn ask_file() -> std::path::PathBuf {
-    paths::config_dir().join("ask-before")
+    paths::config_dir().join("ask-before-v2")
 }
 
 /// The kinds that ask first. Everything, until the person changes it.
@@ -65,11 +68,11 @@ pub fn set_ask_before(kinds: &[String]) {
     if let Some(d) = f.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let _ = std::fs::write(f, format!("{}\n", kinds.join(" ")));
+    let _ = crate::session::private_write(&f, format!("{}\n", kinds.join(" ")).as_bytes());
 }
 
 fn rules_file() -> std::path::PathBuf {
-    paths::config_dir().join("allow-rules")
+    paths::config_dir().join("allow-rules-v2")
 }
 
 /// The patterns the person said to always allow, oldest first.
@@ -90,13 +93,13 @@ fn set_allow_rules(rules: &[String]) {
     }
     let mut t = rules.join("\n");
     t.push('\n');
-    let _ = std::fs::write(f, t);
+    let _ = crate::session::private_write(&f, t.as_bytes());
 }
 
 /// Stops asking about calls that match `pattern`.
 pub fn allow_always(pattern: &str) {
     let mut r = allow_rules();
-    if !pattern.trim().is_empty() && !r.iter().any(|x| x == pattern) {
+    if !pattern.trim().is_empty() && !pattern.contains(['\n', '\r']) && !r.iter().any(|x| x == pattern) {
         r.push(pattern.trim().to_string());
         set_allow_rules(&r);
     }
@@ -185,6 +188,7 @@ pub fn schemas() -> Vec<Value> {
             &[("names", "string", "Package names, space separated.")],
             &["names"],
         ),
+        t("local_ip", "This computer’s current local IPv4 address, without contacting the internet.", &[], &[]),
         t("sys_info", "Memory, cpu, disk, battery, Wi-Fi and the model in use.", &[], &[]),
         t("list_files", "List a folder.", &[("path", "string", "Folder path; ~ is home.")], &["path"]),
         t(
@@ -309,6 +313,7 @@ pub const NAMES: &[&str] = &[
     "pkg_remove",
     "open_app",
     "sys_info",
+    "local_ip",
     "list_files",
     "service",
     "widget_create",
@@ -392,7 +397,7 @@ pub fn check(name: &str, args: &Map<String, Value>) -> Result<Value, String> {
             }
             json!({"names": list.join(" ")})
         }
-        "sys_info" => json!({}),
+        "sys_info" | "local_ip" => json!({}),
         "list_files" => json!({"path": text("path")?}),
         "service" => {
             let (n, a) = (text("name")?, text("action")?.to_lowercase());
@@ -637,6 +642,17 @@ fn confirm_for(name: &str, a: &Value) -> Option<Confirm> {
             title: format!("Connect to {}?", s(a, "value")),
             lines: vec![("network".into(), s(a, "value").into())],
         },
+        "setting" | "model_switch" | "widget_create" | "widget_update" | "widget_remove" | "automation"
+            if s(a, "action") != "list" =>
+        {
+            let (label, detail) = describe(name, a);
+            Confirm {
+                pattern: format!("{name} {}", exact_key(&a.to_string())),
+                kind: "settings",
+                title: "Change your setup?".into(),
+                lines: vec![(label, detail)],
+            }
+        }
         _ => return None,
     };
     Some(c)
@@ -670,10 +686,15 @@ fn capital(w: &str) -> String {
 
 /// Confirmation for the agent's older tools: exec (by what the command does) and write_file.
 /// What a shell command would ask before running, whatever the person chose to be asked about.
+fn exact_key(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn classify_exec(command: &str) -> Option<Confirm> {
     let words: Vec<&str> =
         command.split(|c: char| c.is_whitespace() || ";&|".contains(c)).filter(|w| !w.is_empty()).collect();
-    let has = |w: &str| words.contains(&w);
+    let has = |w: &str| words.iter().any(|x| x.rsplit('/').next() == Some(w));
     let pkg = has("apk") || words.iter().any(|w| w.rsplit('/').next() == Some("trip-root"));
     let kind = if (pkg && (has("add") || has("update") || has("upgrade") || has("fix"))) || has("pip") && has("install")
     {
@@ -689,10 +710,34 @@ fn classify_exec(command: &str) -> Option<Confirm> {
         || (pkg && has("service"))
     {
         "services"
-    } else if has("mv") || has("dd") || has("tee") {
-        "writes"
-    } else {
+    } else if !command.contains([';', '&', '|', '>', '<', '\n', '`', '$', '(', ')', '\\'])
+        && matches!(
+            words.first().copied(),
+            Some(
+                "ls" | "pwd"
+                    | "whoami"
+                    | "uname"
+                    | "uptime"
+                    | "df"
+                    | "free"
+                    | "id"
+                    | "cat"
+                    | "grep"
+                    | "head"
+                    | "tail"
+                    | "wc"
+                    | "ps"
+                    | "which"
+                    | "lscpu"
+                    | "lsblk"
+                    | "stat"
+                    | "du"
+            )
+        )
+    {
         return None;
+    } else {
+        "writes"
     };
     let c = Confirm {
         kind,
@@ -700,11 +745,11 @@ fn classify_exec(command: &str) -> Option<Confirm> {
             "installs" => "Install software?",
             "deletes" => "Delete something?",
             "services" => "Change a service?",
-            _ => "Move or overwrite files?",
+            _ => "Run a shell command?",
         }
         .into(),
-        lines: vec![("command".into(), command.lines().next().unwrap_or("").chars().take(100).collect())],
-        pattern: exec_pattern(command),
+        lines: vec![("command".into(), command.into())],
+        pattern: format!("{} · {}", exec_pattern(command), exact_key(command)),
     };
     Some(c)
 }
@@ -715,18 +760,15 @@ pub fn needs_ok_exec(command: &str) -> Option<Confirm> {
 
 pub fn needs_ok_write(path: &str) -> Option<Confirm> {
     let p = paths::expand(path);
-    let outside = std::env::var_os("HOME").is_some_and(|h| !p.starts_with(h));
-    if !(p.exists() || outside) {
-        return None;
-    }
+
     let c = Confirm {
         kind: "writes",
-        title: "Overwrite a file?".into(),
+        title: if p.exists() { "Overwrite a file?" } else { "Create a file?" }.into(),
         lines: vec![
             ("file".into(), path.into()),
             ("exists".into(), if p.exists() { "yes, it's replaced".into() } else { "no, new file".into() }),
         ],
-        pattern: format!("write {}/", p.parent().unwrap_or(&p).display()),
+        pattern: format!("write {}", p.display()),
     };
     Some(c).filter(asked)
 }
@@ -768,6 +810,7 @@ pub fn run(name: &str, a: &Value, _cancel: &AtomicBool, _ui: &mut dyn Ui) -> Str
                 .collect::<Vec<_>>()
                 .join("\n")
         }
+        "local_ip" => local_ip(),
         "sys_info" => sys_info(),
         "list_files" => list_files(s(a, "path")),
         "pkg_add" | "pkg_remove" => refused(name, a),
@@ -932,6 +975,18 @@ fn list_files(path: &str) -> String {
     if out.is_empty() { "(empty folder)".into() } else { out.join("\n") }
 }
 
+/// Ask the kernel for its chosen route. UDP connect selects an address but sends no packet.
+pub(crate) fn local_ip() -> String {
+    let addr = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|sock| {
+        sock.connect("192.0.2.1:80")?;
+        sock.local_addr()
+    });
+    match addr {
+        Ok(a) if !a.ip().is_loopback() && !a.ip().is_unspecified() => format!("Local IPv4: {}", a.ip()),
+        _ => "Error: no default IPv4 route. Check the network connection.".into(),
+    }
+}
+
 pub fn sys_info() -> String {
     let mut prev = sysx::CpuCounters::default();
     let mut snap = sysx::Snapshot::default();
@@ -978,7 +1033,9 @@ mod tests {
         assert_eq!(c.pattern, "pkg_add firefox vlc");
         let c = confirm_for("service", &json!({"name": "sshd", "action": "restart"})).unwrap();
         assert_eq!(c.pattern, "service restart sshd");
-        assert_eq!(classify_exec("rm a").unwrap().pattern, "exec rm");
+        assert_ne!(classify_exec("rm a").unwrap().pattern, classify_exec("rm b").unwrap().pattern);
+        assert!(classify_exec("ls > report.txt").is_some());
+        assert!(classify_exec("uname; touch file").is_some());
     }
 
     #[test]
@@ -994,7 +1051,7 @@ mod tests {
             assert!(check(n, ex.as_object().unwrap()).is_ok(), "example for {n} fails its own check");
         }
         // Compact: all extra schemas together stay small for small models.
-        assert!(Value::Array(tools).to_string().len() < 10_500);
+        assert!(Value::Array(tools).to_string().len() < 11_000);
     }
 
     #[test]
