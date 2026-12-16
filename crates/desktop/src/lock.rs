@@ -5,12 +5,12 @@
 //!
 //! A centered clock and a compact sign-in area on a solid background.
 
-use crate::kit::{self, El, Key};
+use crate::kit::{self, El};
 use crate::spring::Spring;
-use crate::theme::{self, Caps, Mode, Palette, label_bold, label_font, ui_bold};
+use crate::theme::{self, Mode, Palette, ui_bold};
 use iced::widget::{Space, container, responsive, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Size, Subscription, Task};
-use iced::{event, keyboard, mouse};
+use iced::{event, keyboard};
 use std::time::{Duration, Instant};
 use trip::timex::{Clock, Local, MONTHS, WEEKDAYS};
 
@@ -36,17 +36,41 @@ pub fn is_locked() -> bool {
 
 fn unmark() {
     if let Some(m) = marker() {
+        let _ = std::fs::remove_file(m.with_file_name("tripppin-lock-confirmed"));
         let _ = std::fs::remove_file(m);
     }
 }
 
 pub fn run() -> anyhow::Result<()> {
-    if let Some(m) = marker() {
-        let _ = std::fs::write(m, std::process::id().to_string());
-    }
     #[cfg(target_os = "linux")]
     {
-        iced_sessionlock::application(Lock::new, update, view_on)
+        // Hold a separate advisory lock for the entire session, even before
+        // the compositor grants the lock. Concurrent requests never replace it.
+        let runtime = marker().ok_or_else(|| anyhow::anyhow!("Missing runtime directory"))?;
+        let guard = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(runtime.with_file_name("tripppin-lock.guard"))?;
+        match guard.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        unmark();
+        let _ = sessionlockev::LOCK_STATE.set(|locked| {
+            if locked {
+                if let Some(path) = marker() {
+                    let pid = std::process::id();
+                    let _ = std::fs::write(&path, pid.to_string());
+                    let _ = std::fs::write(path.with_file_name("tripppin-lock-confirmed"), format!("{pid}\n"));
+                }
+            } else {
+                unmark();
+                std::process::exit(1);
+            }
+        });
+        let result = iced_sessionlock::application(Lock::new, update, view_on)
             .subscription(subscription)
             .theme(|s: &Lock| theme::iced_theme(s.mode))
             .style(|s: &Lock, _| iced::theme::Style {
@@ -62,7 +86,9 @@ pub fn run() -> anyhow::Result<()> {
             .font(theme::MONO_MEDIUM)
             .font(theme::MONO_BOLD)
             .font(theme::MONO_EXTRABOLD)
-            .run()?;
+            .run();
+        unmark();
+        result?;
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
@@ -100,6 +126,8 @@ struct Lock {
     now: Local,
     user: String,
     password: String,
+    entry_since: Option<Instant>,
+    reveal: Spring,
     phase: Phase,
     /// The field's sideways offset in sheet pixels, and the swings it still has to make.
     shake: Spring,
@@ -117,7 +145,7 @@ enum Msg {
     Submit,
     /// The password field's text.
     Pw(String),
-    /// A click anywhere: put the cursor in the password field.
+    /// Activate the account before accepting password input.
     Focus,
     Checked(bool),
     Run(&'static str),
@@ -145,12 +173,28 @@ impl Lock {
             now,
             user,
             password: String::new(),
+            entry_since: None,
+            reveal: Spring::with(0., 0.32, 1.),
             phase: Phase::Typing,
             shake: Spring::new(0.0),
             swings: Vec::new(),
             caps: false,
         };
-        (lock, Task::batch([iced::widget::operation::focus(field_id()), crate::shot::take(Msg::Shot)]))
+        (lock, crate::shot::take(Msg::Shot))
+    }
+}
+
+impl Lock {
+    fn dismiss(&mut self) {
+        self.password.clear();
+        self.caps = false;
+        self.shake = Spring::new(0.);
+        self.swings.clear();
+        if self.phase != Phase::Checking {
+            self.phase = Phase::Typing;
+            self.entry_since = None;
+            self.reveal.to(0.);
+        }
     }
 }
 
@@ -158,8 +202,15 @@ fn update(s: &mut Lock, m: Msg) -> Task<Msg> {
     match m {
         Msg::Tick => {
             s.now = s.clock.now();
+            if s.phase != Phase::Checking
+                && s.password.is_empty()
+                && s.entry_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
+            {
+                s.dismiss();
+            }
         }
         Msg::Frame(now) => {
+            s.reveal.tick(now);
             s.shake.tick(now);
             if let Some(&next) = s.swings.first()
                 && (s.shake.value - s.shake.target()).abs() < 3.0
@@ -169,25 +220,48 @@ fn update(s: &mut Lock, m: Msg) -> Task<Msg> {
             }
         }
         Msg::Key(keyboard::Event::KeyPressed { key, text, modifiers, .. }) => {
+            if s.entry_since.is_none() {
+                if matches!(
+                    key.as_ref(),
+                    keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space)
+                ) {
+                    return update(s, Msg::Focus);
+                }
+                // The editor is mounted only after activation. Preserve the
+                // initial printable key, but never interpret shortcuts as text.
+                if !modifiers.control()
+                    && !modifiers.logo()
+                    && !modifiers.alt()
+                    && let Some(first) = text.as_deref().filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+                {
+                    s.password.push_str(first);
+                    return update(s, Msg::Focus).chain(iced::widget::operation::move_cursor_to_end(field_id()));
+                }
+                return Task::none();
+            }
             // Caps lock: a capital letter without Shift, or a small one with it.
             if let Some(c) = text.as_deref().and_then(|t| t.chars().next()).filter(|c| c.is_alphabetic()) {
                 s.caps = c.is_uppercase() != modifiers.shift();
             }
-            if s.phase == Phase::Checking {
-                return Task::none();
-            }
             if matches!(key.as_ref(), keyboard::Key::Named(keyboard::key::Named::Escape)) {
-                s.password.clear();
-                s.phase = Phase::Typing;
+                s.dismiss();
             }
         }
+        Msg::Pw(_) if s.entry_since.is_none() => return Task::none(),
         Msg::Pw(v) => {
+            s.entry_since = Some(Instant::now());
+            // Submit moved the previous attempt into the worker. Accept edits
+            // for the next one without queueing a second authentication.
+            s.password = v;
             if s.phase != Phase::Checking {
-                s.password = v;
                 s.phase = Phase::Typing;
             }
         }
-        Msg::Focus => return iced::widget::operation::focus(field_id()),
+        Msg::Focus => {
+            s.reveal.to(1.);
+            s.entry_since = Some(Instant::now());
+            return iced::widget::operation::focus(field_id());
+        }
         Msg::Key(_) => {}
         Msg::Submit => {
             if s.user.is_empty() || s.password.is_empty() || s.phase == Phase::Checking {
@@ -206,9 +280,14 @@ fn update(s: &mut Lock, m: Msg) -> Task<Msg> {
             #[cfg(not(target_os = "linux"))]
             return iced::exit();
         }
-        Msg::Checked(false) => {
-            s.password.clear();
+        Msg::Checked(false) if !s.password.is_empty() => {
             s.phase = Phase::Wrong;
+            s.entry_since = Some(Instant::now());
+            return iced::widget::operation::focus(field_id());
+        }
+        Msg::Checked(false) => {
+            s.phase = Phase::Wrong;
+            s.entry_since = Some(Instant::now());
             // Left, right, left, right, settling: each swing starts when the last one is nearly there.
             s.shake.to(-26.0);
             s.swings = vec![20.0, -12.0, 6.0, 0.0];
@@ -254,11 +333,10 @@ fn subscription(s: &Lock) -> Subscription<Msg> {
         iced::time::every(Duration::from_secs(2)).map(|_| Msg::Tick),
         event::listen_with(|e, _, _| match e {
             iced::Event::Keyboard(k) => Some(Msg::Key(k)),
-            iced::Event::Mouse(mouse::Event::ButtonPressed(_)) => Some(Msg::Focus),
             _ => None,
         }),
     ];
-    if s.shake.moving() || !s.swings.is_empty() {
+    if s.reveal.moving() || s.shake.moving() || !s.swings.is_empty() {
         subs.push(iced::time::every(Duration::from_millis(16)).map(Msg::Frame));
     }
     Subscription::batch(subs)
@@ -275,113 +353,157 @@ fn view(s: &Lock) -> El<'_, Msg> {
     responsive(move |size| sheet(s, p, size)).into()
 }
 
+fn capitalized(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+// Measure the login block from the available screen height. Leave room
+// for feedback and the power actions even on a short display.
+fn login_top(height: f32) -> f32 {
+    (height * 0.71 - 40.).min(height - 138. - 64.).max(0.)
+}
+
 fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
     let date = format!(
-        "{} {:02} {} {}",
-        WEEKDAYS[s.now.weekday as usize % 7],
+        "{} {} {}",
+        capitalized(WEEKDAYS[s.now.weekday as usize % 7]),
         s.now.day,
-        MONTHS[(s.now.month as usize + 11) % 12],
-        s.now.year
-    )
-    .caps();
-    let scale = size.width.min(size.height);
-    let clock = text(format!("{:02}:{:02}", s.now.hour, s.now.min))
-        .font(ui_bold())
-        .size((scale * 0.19).clamp(72.0, 176.0))
+        capitalized(MONTHS[(s.now.month as usize + 11) % 12]),
+    );
+    let time = format!("{:02}:{:02}", s.now.hour, s.now.min);
+    // Keep time legible at a distance, with the same sans face as the account.
+    let clock_size = (size.width * 0.235).min(size.height * 0.16).clamp(36., 152.);
+    let clock = text(time)
+        .font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::with_name("Inter") })
+        .size(clock_size)
+        .line_height(iced::widget::text::LineHeight::Relative(1.06))
         .color(p.text);
-
-    let input = text_input("Password", &s.password)
+    let t = s.reveal.value.clamp(0., 1.);
+    let fade = ((t - 0.45) / 0.55).clamp(0., 1.);
+    let input = text_input("", &s.password)
         .id(field_id())
         .secure(true)
         .on_input(Msg::Pw)
         .on_submit(Msg::Submit)
-        .font(label_font())
-        .size(16.0)
-        .padding(Padding::from([12, 0]))
+        .font(theme::ui())
+        .size(19.0)
+        .align_x(Alignment::Center)
+        .padding(Padding::from([9, 4]))
         .style(move |_, _| text_input::Style {
             background: Background::Color(Color::TRANSPARENT),
             border: Border::default(),
             icon: p.muted,
-            placeholder: p.dim,
-            value: p.text,
+            placeholder: p.muted,
+            value: p.text.scale_alpha(fade),
             selection: Color { a: 0.35, ..p.signal },
         });
-    let field = container(input).width(Length::Fill).style(move |_| container::Style {
-        border: Border { color: p.line_strong, width: 0.0, radius: 0.0.into() },
-        ..Default::default()
-    });
+    let line = if s.phase == Phase::Wrong {
+        p.danger
+    } else if s.password.is_empty() {
+        p.line_strong
+    } else {
+        p.signal
+    };
     let hint = match s.phase {
-        Phase::Wrong => Some(text("Wrong password").font(label_bold()).size(13).color(p.danger)),
-        Phase::Checking => Some(text("Checking…").font(label_font()).size(13).color(p.muted)),
-        Phase::Typing if s.caps => Some(text("Caps Lock is on").font(label_bold()).size(13).color(p.signal)),
+        Phase::Wrong => Some(
+            text(if s.password.is_empty() { "Wrong password" } else { "Previous password was incorrect" })
+                .font(ui_bold())
+                .size(13)
+                .color(p.danger),
+        ),
+        Phase::Checking => Some(text("Checking…").font(theme::ui()).size(13).color(p.muted)),
+        Phase::Typing if s.caps => Some(text("Caps Lock is on").font(ui_bold()).size(13).color(p.signal)),
         Phase::Typing => None,
     };
     let shake = s.shake.value.clamp(-24.0, 24.0);
+    // Keep the badge at its natural width. Moving one row preserves the
+    // optical alignment of the ring and the account name throughout.
+    let width = (size.width - 40.).clamp(112., 264.);
+    let name = kit::ellipsize(&capitalized(&s.user), ((width - 56.) / 13.) as usize);
+    let badge = iced::widget::button(
+        iced::widget::row![
+            iced::widget::svg(kit::logo(p)).width(25).height(31),
+            container(text(name).font(ui_bold()).size(20).color(p.text)).padding(Padding { top: 4., ..Padding::ZERO }),
+        ]
+        .spacing(11)
+        .align_y(Alignment::Center),
+    )
+    .padding([4, 8])
+    .style(move |_, _| iced::widget::button::Style { text_color: p.text, ..Default::default() })
+    .on_press(Msg::Focus);
+    let identity = container(badge).height(60).padding(Padding { top: 20. * (1. - t), ..Padding::ZERO });
+
+    // The line grows from the centre. The field and arrow keep their final
+    // bounds from the first frame so typing never shifts the dots.
+    let entry: El<'a, Msg> = if s.entry_since.is_some() {
+        let ready = !s.password.is_empty() && s.phase != Phase::Checking;
+        let ink = if ready { p.text } else { p.muted };
+        let action = iced::widget::button(
+            container(kit::icon(kit::Icon::Forward, 18., ink.scale_alpha(fade))).center(theme::HIT),
+        )
+        .style(move |_, status| iced::widget::button::Style {
+            background: matches!(status, iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed)
+                .then_some(Background::Color(p.inset)),
+            border: iced::border::rounded(theme::HIT / 2.),
+            ..Default::default()
+        })
+        .padding(0)
+        .on_press_maybe(ready.then_some(Msg::Submit));
+        iced::widget::row![
+            Space::new().width(theme::HIT),
+            container(input).width(Length::Fill).padding(Padding {
+                left: shake.max(0.),
+                right: (-shake).max(0.),
+                ..Padding::ZERO
+            }),
+            action,
+        ]
+        .height(42)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        Space::new().height(42).into()
+    };
+    let progress = ((t - 0.18) / 0.82).clamp(0., 1.);
+    let underline = container(kit::rule(line.scale_alpha(progress))).width(width * progress);
+    let feedback = container(hint).width(Length::Fill).align_x(Alignment::Center).padding([7, 0]);
+    let form =
+        iced::widget::column![identity, entry, underline, feedback].width(width).height(138).align_x(Alignment::Center);
     let keys = iced::widget::row![
-        kit::icon_button(
-            kit::Icon::Sleep,
-            "Sleep",
-            Some(Msg::Run("loginctl suspend || doas -n /usr/bin/trip-root suspend")),
-            p
-        ),
+        kit::icon_button(kit::Icon::Sleep, "Sleep", Some(Msg::Run("doas -n /usr/bin/trip-root suspend")), p),
         kit::icon_button(kit::Icon::Restart, "Restart", Some(Msg::Run("doas -n /usr/bin/trip-root reboot")), p),
         kit::icon_button(kit::Icon::Power, "Power off", Some(Msg::Run("doas -n /usr/bin/trip-root poweroff")), p),
     ]
-    .spacing(8)
+    .spacing(16)
     .wrap();
 
+    // Anchor the clock and power controls independently of the animated row.
+    let header = iced::widget::column![
+        clock,
+        text(date).font(theme::ui()).size(if size.height < 440. { 15 } else { 18 }).color(p.muted)
+    ]
+    .spacing(8)
+    .align_x(Alignment::Center);
+    let header_height = login_top(size.height);
+    let top = (header_height - clock_size * 1.06 - 34.).clamp(0., size.height * 0.085);
     container(
         iced::widget::column![
-            clock,
-            text(date).font(label_font()).size(18).color(p.text),
-            Space::new().height((size.height * 0.085).min(100.)),
-            container(
-                iced::widget::column![
-                    iced::widget::row![
-                        iced::widget::svg(kit::logo(p)).width(24).height(29),
-                        text(&s.user).font(ui_bold()).size(20).color(p.text)
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                    iced::widget::row![
-                        container(field).width(Length::Fill).padding(Padding {
-                            left: shake.max(0.0),
-                            right: (-shake).max(0.0),
-                            ..Padding::ZERO
-                        }),
-                        kit::ikey(
-                            kit::Icon::Forward,
-                            "",
-                            Key::Solid,
-                            (s.phase != Phase::Checking).then_some(Msg::Submit),
-                            p
-                        )
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                    hint
-                ]
-                .spacing(10)
-                .width(Length::Fill),
-            )
-            .width(Length::Fill)
-            .max_width(414)
-            .padding([18, 24])
-            .style(move |_| container::Style {
-                background: Some(Background::Color(p.panel)),
-                border: iced::border::rounded(16),
-                ..Default::default()
-            }),
-            Space::new().height(24),
-            keys,
+            container(header).height(header_height).padding(Padding { top, ..Padding::ZERO }),
+            form,
+            container(keys)
+                .height(Length::Fill)
+                .align_y(Alignment::End)
+                .padding(Padding { bottom: if size.height < 400. { 8. } else { 24. }, ..Padding::ZERO }),
         ]
         .align_x(Alignment::Center)
-        .spacing(8)
         .width(Length::Fill)
         .max_width(720),
     )
     .center(Length::Fill)
-    .padding(24)
     .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })
     .into()
 }
@@ -391,15 +513,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn account_leaves_room_for_feedback_and_power_controls() {
+        for height in [360., 480., 580., 760., 864., 1080., 1440.] {
+            let top = login_top(height);
+            assert!(top + 40. > height * 0.5);
+            assert!(top + 138. + 60. <= height);
+            assert!(top > height * 0.16 * 1.06 + 34.);
+        }
+    }
+
+    #[test]
+    fn identity_is_quiet_until_activated_and_clears_on_dismiss() {
+        let (mut s, _) = Lock::new();
+        assert!(s.entry_since.is_none());
+        let _ = update(&mut s, Msg::Pw("hidden".into()));
+        assert!(s.password.is_empty());
+        let _ = update(&mut s, Msg::Focus);
+        assert!(s.entry_since.is_some());
+        let _ = update(&mut s, Msg::Pw("abc".into()));
+        s.dismiss();
+        assert!(s.entry_since.is_none() && s.password.is_empty());
+        s.entry_since = Some(Instant::now() - Duration::from_secs(17));
+        let _ = update(&mut s, Msg::Tick);
+        assert!(s.entry_since.is_none());
+    }
+    #[test]
+    fn opening_and_dismissing_reverse_the_same_motion() {
+        let (mut s, _) = Lock::new();
+        let _ = update(&mut s, Msg::Focus);
+        assert_eq!(s.reveal.target(), 1.);
+        let _ = update(&mut s, Msg::Frame(Instant::now()));
+        let progress = s.reveal.value;
+        s.dismiss();
+        assert_eq!(s.reveal.value, progress);
+        assert_eq!(s.reveal.target(), 0.);
+        let _ = update(&mut s, Msg::Focus);
+        assert_eq!(s.reveal.target(), 1.);
+    }
+
+    #[test]
     fn typing_builds_the_password_and_a_wrong_one_shakes() {
         let (mut s, _) = Lock::new();
+        let _ = update(&mut s, Msg::Focus);
         let _ = update(&mut s, Msg::Pw("a".into()));
         let _ = update(&mut s, Msg::Pw("ab".into()));
         assert_eq!(s.password, "ab");
+        // Simulate the handoff to PAM without starting a real login attempt.
         s.phase = Phase::Checking;
+        let _submitted = std::mem::take(&mut s.password);
         let _ = update(&mut s, Msg::Checked(false));
         assert!(s.phase == Phase::Wrong && s.password.is_empty());
         assert!(s.shake.moving() && !s.swings.is_empty());
+    }
+
+    #[test]
+    fn pending_edits_are_never_resubmitted_or_lost() {
+        let (mut s, _) = Lock::new();
+        let _ = update(&mut s, Msg::Focus);
+        s.phase = Phase::Checking;
+        let _ = update(&mut s, Msg::Pw("next".into()));
+        let _ = update(&mut s, Msg::Submit);
+        assert!(s.phase == Phase::Checking);
+        let _ = update(&mut s, Msg::Checked(false));
+        assert_eq!(s.password, "next");
+        assert!(s.phase == Phase::Wrong && s.swings.is_empty());
     }
 
     #[test]

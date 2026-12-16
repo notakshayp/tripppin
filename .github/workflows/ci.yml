@@ -85,11 +85,13 @@ jobs:
       - name: Syntax and shellcheck
         run: |
           files=$(git ls-files 'alpine/*.sh' 'alpine/mkimage/*.sh' 'scripts/*.sh' \
-            alpine/packages/tripppin-base/{install.sh,trip-update,session,live-installer,audio,autologin,setup-user,profile.sh,smoke,autoinstall,grub-snapshots,tripppin-base.post-install} \
+            alpine/packages/tripppin-base/{idle,lock-before-sleep,suspend-locked,install.sh,trip-update,session,live-installer,audio,autologin,setup-user,profile.sh,smoke,autoinstall,grub-snapshots,tripppin-base.post-install} \
             'alpine/packages/tripppin-base/*.initd')
           for f in $files; do sh -n "$f" || exit 1; done
           # openrc-run scripts are sh with a different shebang and functions the init system calls.
           shellcheck --shell=sh --severity=error $files
+      - name: Verify idle and suspend lock checks
+        run: sh alpine/test-idle.sh
 
   musl:
     name: alpine (musl) build and ui smoke

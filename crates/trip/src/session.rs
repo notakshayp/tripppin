@@ -182,10 +182,31 @@ impl Session {
     /// Starts a new request in this session. A finished plan is cleared; an unfinished one
     /// stays, so "keep going" carries on where the last request stopped.
     pub fn ask(&mut self, request: &str) {
+        // A restored transcript may start with a user/assistant pair. Supply
+        // the same tool instructions as a new chat, preserving replay offsets
+        // and any existing custom system message.
+        if self.history.first().is_none_or(|m| m.0["role"] != "system") {
+            self.history.insert(0, Message::system());
+            for turn in &mut self.turns {
+                turn.start = turn.start.saturating_add(1);
+            }
+        }
         if self.plan.iter().all(PlanStep::settled) {
             self.plan.clear();
         }
-        self.history.push(Message::user(request));
+        // Widget chats carry this marker from Ask. Supply the skill before the first
+        // model call so both small and large models have the same design guidance.
+        let message = if request.starts_with("[widget mode]") {
+            if !self.skills.iter().any(|s| s == "widgets") {
+                self.skills.push("widgets".into());
+            }
+            crate::skills::find("widgets")
+                .map(|sk| format!("{request}\n\nWidget design skill\n{}", sk.body))
+                .unwrap_or_else(|| request.to_owned())
+        } else {
+            request.to_owned()
+        };
+        self.history.push(Message::user(&message));
         self.turns.push(Turn { request: request.into(), start: self.history.len() - 1, ..Default::default() });
     }
 
@@ -581,6 +602,36 @@ fn civil(days: u64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_a_transcript_repairs_its_prompt_only_once() {
+        let mut s = Session::new("gui");
+        s.history.clear();
+        s.ask("first");
+        s.history.remove(0);
+        s.turns[0].start = 0;
+        s.history.push(Message::assistant("one"));
+        s.ask("second");
+        assert_eq!(s.history[0].0["role"], "system");
+        assert_eq!(s.history[s.turns[0].start].0["content"], "first");
+        assert_eq!(s.turns[1].start, 3);
+        s.history[0].0["content"] = "custom instructions".into();
+        s.ask("third");
+        assert_eq!(s.history[0].0["content"], "custom instructions");
+        assert_eq!(s.turns[2].start, 4);
+    }
+
+    #[test]
+    fn widget_requests_preload_design_and_tools() {
+        let mut s = Session::new("gui");
+        s.ask("[widget mode] Create a clock. The person's request: clock");
+        assert!(s.skills.iter().any(|name| name == "widgets"));
+        let content = s.history.last().unwrap().0["content"].as_str().unwrap();
+        for phrase in ["Inter", "line_chart", "every_secs", "perpetual refresh loop"] {
+            assert!(content.contains(phrase), "{phrase}");
+        }
+        assert_eq!(s.turns.last().unwrap().request, "[widget mode] Create a clock. The person's request: clock");
+    }
 
     #[test]
     fn session_ids_do_not_collide_in_a_burst() {

@@ -4,13 +4,14 @@
 // The drawing is Linux-only; on other systems the parts it uses (and their tests) still build.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-mod assist;
 mod desk;
 mod dictate;
 mod dock;
+mod edge;
 pub(crate) mod hypr;
 mod launcher;
 mod layouts;
+mod marks;
 pub(crate) mod notify;
 mod overlay;
 pub(crate) mod overview;
@@ -24,6 +25,7 @@ pub(crate) use notify::restart_note;
 mod wm;
 mod wmui;
 
+#[cfg(test)]
 use trip::timex::{Local, WEEKDAYS};
 
 /// Starts or ends widget arranging via the widget host control socket.
@@ -75,9 +77,34 @@ pub fn run() -> anyhow::Result<()> {
     std::process::exit(1);
 }
 
-/// Tells the running shell that Super went `down` or `up` (Shortcut assist).
-pub fn assist_signal(state: &str) {
-    overview::signal("tripppin-shell", &format!("assist-{state}"));
+/// Select a visible desktop by its displayed number, retaining the compositor's ID.
+pub fn select_desktop(number: usize, move_window: bool) {
+    let Some(snap) = hypr::snapshot() else { return };
+    let mut pinned = hypr::pinned_desktops();
+    let mut ids = snap.workspaces;
+    ids.extend(&pinned);
+    let ids = hypr::visible_desktops(ids, snap.workspace);
+    let Some(target) = hypr::desktop_target(&ids, number) else { return };
+    let id = match target {
+        Some(id) => id,
+        None => {
+            let Some(id) = hypr::new_desktop_id(&ids) else { return };
+            for n in [snap.workspace, id] {
+                if n > 0 && !pinned.contains(&n) {
+                    pinned.push(n);
+                }
+            }
+            hypr::save_pinned_desktops(&pinned);
+            for n in [snap.workspace, id] {
+                if n > 0 {
+                    let _ = hypr::request(&format!("keyword workspace {n},persistent:true"));
+                }
+            }
+            id
+        }
+    };
+    let action = if move_window { "movetoworkspace" } else { "workspace" };
+    hypr::dispatch(&format!("{action} {id}"));
 }
 
 /// Tells the running shell that a Super+drag went `down` or `up`.
@@ -157,6 +184,7 @@ fn supervise() -> bool {
 }
 
 /// "THU 03.12": the weekday and day.month the bar shows beside the clock.
+#[cfg(test)]
 pub fn short_date(t: &Local) -> String {
     format!("{} {:02}.{:02}", WEEKDAYS[t.weekday as usize % 7][..3].to_uppercase(), t.day, t.month)
 }

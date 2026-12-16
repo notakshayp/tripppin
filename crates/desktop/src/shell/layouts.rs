@@ -93,12 +93,13 @@ pub fn apply(n: usize) {
 pub struct Keypad {
     pub mode: Mode,
     hover: Option<usize>,
+    expanded: bool,
     /// Pictures of this desktop's windows, the focused one first, shown in the cells.
-    thumbs: Vec<std::path::PathBuf>,
+    thumbs: Vec<image::Handle>,
 }
 
 /// Live pictures of the windows on the focused desktop.
-pub fn thumbs() -> Vec<std::path::PathBuf> {
+pub fn thumbs() -> Vec<image::Handle> {
     let Some(d) = super::overview::fetch() else { return Vec::new() };
     let mut wins: Vec<_> = d.wins.iter().filter(|w| w.workspace == d.current && w.thumb.is_some()).collect();
     wins.sort_by_key(|w| w.address != d.focused);
@@ -109,14 +110,16 @@ pub fn thumbs() -> Vec<std::path::PathBuf> {
 pub enum Ev {
     Hover(Option<usize>),
     Pick(usize),
+    Swap,
+    More,
     Key(keyboard::Event),
-    Thumbs(Vec<std::path::PathBuf>),
+    Thumbs(Vec<image::Handle>),
     Close,
 }
 
 impl Keypad {
     pub fn new(mode: Mode) -> Self {
-        Keypad { mode, hover: None, thumbs: Vec::new() }
+        Keypad { mode, hover: None, expanded: false, thumbs: Vec::new() }
     }
 
     pub fn update(&mut self, ev: Ev) -> Act {
@@ -127,6 +130,25 @@ impl Keypad {
                 std::thread::spawn(move || apply(n));
                 return Act::Close;
             }
+            Ev::Swap => {
+                std::thread::spawn(|| {
+                    let Some(d) = super::overview::fetch() else { return };
+                    let Some(other) = d
+                        .wins
+                        .iter()
+                        .find(|w| w.workspace == d.current && !w.address.is_empty() && w.address != d.focused)
+                    else {
+                        return;
+                    };
+                    if d.focused.is_empty() {
+                        return;
+                    }
+                    let _ = hypr::request(&format!("dispatch focuswindow address:{}", d.focused));
+                    let _ = hypr::request(&format!("dispatch swapwindow address:{}", other.address));
+                });
+                return Act::Close;
+            }
+            Ev::More => self.expanded = !self.expanded,
             Ev::Thumbs(t) => self.thumbs = t,
             Ev::Close => return Act::Close,
             Ev::Key(keyboard::Event::KeyPressed { key, .. }) => match key.as_ref() {
@@ -164,17 +186,17 @@ fn picture<'a>(
     cells: &'static [(f32, f32, f32, f32)],
     hot: bool,
     p: &'static Palette,
-    thumbs: &'a [std::path::PathBuf],
+    thumbs: &'a [image::Handle],
 ) -> El<'a, Ev> {
     responsive(move |size| {
         let mut layers = stack![Space::new().width(Length::Fill).height(Length::Fill)];
         for (i, &(x, y, w, h)) in cells.iter().enumerate() {
             let c = if hot && i == 0 { p.signal } else { p.line_strong };
             let content: El<'a, Ev> = match thumbs.get(i % thumbs.len().max(1)) {
-                Some(path) => image(image::Handle::from_path(path))
+                Some(path) => image(path.clone())
                     .width(Length::Fill)
                     .height(Length::Fill)
-                    .content_fit(iced::ContentFit::Fill)
+                    .content_fit(iced::ContentFit::Contain)
                     .into(),
                 None => Space::new().into(),
             };
@@ -201,70 +223,88 @@ fn picture<'a>(
 
 pub fn view(k: &Keypad) -> El<'_, Ev> {
     let p = k.mode.palette();
-    let mut grid = column![];
-    for r in 0..3 {
-        let mut line = row![];
-        for c in 0..4 {
-            let i = r * 4 + c;
-            let hot = k.hover == Some(i);
-            let key = button(
-                column![
-                    text(crate::theme::shown(KEYS[i])).font(label_font()).size(9).color(p.dim),
-                    picture(LAYOUTS[i], hot, p, &k.thumbs)
-                ]
-                .spacing(8)
-                .padding(Padding { top: 6.0, right: 12.0, bottom: 12.0, left: 8.0 }),
-            )
-            .width(Length::Fill)
-            .height(92)
+    let quick = |label: &'static str, glyph: El<'static, Ev>, action: Ev, selected: bool| {
+        let key = button(container(glyph).center(34))
+            .width(34)
+            .height(34)
             .padding(0)
-            .on_press(Ev::Pick(i))
-            .style(move |_, _| button::Style {
-                background: Some(Background::Color(if hot { p.raised } else { Color::TRANSPARENT })),
-                text_color: p.text,
-                border: hair(p.line),
+            .style(move |_, st| button::Style {
+                background: (selected || matches!(st, button::Status::Hovered | button::Status::Pressed))
+                    .then_some(Background::Color(p.raised)),
+                border: iced::border::rounded(8),
                 ..Default::default()
-            });
-            line = line.push(mouse_area(key).on_enter(Ev::Hover(Some(i))).on_exit(Ev::Hover(None)));
+            })
+            .on_press(action);
+        kit::tip(key, label, p)
+    };
+    let diagram = |index: usize| -> El<'static, Ev> {
+        container(picture(LAYOUTS[index], false, p, &[])).width(17).height(17).into()
+    };
+    let bar = row![
+        quick("Side by side", diagram(0), Ev::Pick(0), true),
+        quick("Stack", diagram(8), Ev::Pick(8), false),
+        quick("Swap focused windows", text("⇄").size(20).color(p.text).into(), Ev::Swap, false),
+        container(text("Drag a title to an edge").font(label_font()).size(13).color(p.muted))
+            .padding(Padding { left: 8.0, ..Padding::ZERO })
+    ]
+    .spacing(2)
+    .align_y(Alignment::Center);
+    let more = button(
+        text(if k.expanded { "Hide layouts" } else { "More layouts" }).font(label_font()).size(12).color(p.muted),
+    )
+    .padding(Padding::from([6, 8]))
+    .style(move |_, st| button::Style {
+        background: matches!(st, button::Status::Hovered | button::Status::Pressed)
+            .then_some(Background::Color(p.raised)),
+        ..Default::default()
+    })
+    .on_press(Ev::More);
+    let mut controls = column![bar, more].spacing(6).align_x(Alignment::Center);
+    if k.expanded {
+        let mut grid = column![].spacing(2);
+        for r in 0..3 {
+            let mut line = row![].spacing(2);
+            for c in 0..4 {
+                let i = r * 4 + c;
+                let hot = k.hover == Some(i);
+                let key = button(
+                    column![
+                        text(KEYS[i]).font(label_font()).size(11).color(p.muted),
+                        picture(LAYOUTS[i], hot, p, &k.thumbs)
+                    ]
+                    .spacing(5)
+                    .padding(Padding::from([7, 9])),
+                )
+                .width(Length::Fill)
+                .height(72)
+                .padding(0)
+                .on_press(Ev::Pick(i))
+                .style(move |_, _| button::Style {
+                    background: Some(Background::Color(if hot { p.raised } else { Color::TRANSPARENT })),
+                    border: iced::border::rounded(7),
+                    ..Default::default()
+                });
+                line = line.push(mouse_area(key).on_enter(Ev::Hover(Some(i))).on_exit(Ev::Hover(None)));
+            }
+            grid = grid.push(line);
         }
-        grid = grid.push(line);
+        let panel = kit::floating(
+            column![text("Layouts · 1–9, 0, -, =").font(label_font()).size(12).color(p.muted), grid]
+                .spacing(8)
+                .padding(12),
+            p,
+        )
+        .width(340);
+        controls = controls.push(panel);
     }
-    let keypad = kit::floating(
-        column![
-            container(
-                row![
-                    text(crate::theme::shown("LAYOUT")).font(label_font()).size(11).color(p.text),
-                    Space::new().width(Length::Fill),
-                    text(crate::theme::shown("1…9 0 - = · ESC")).font(label_font()).size(11).color(p.dim)
-                ]
-                .align_y(Alignment::Center)
-            )
-            .padding(Padding::from([10, 12])),
-            kit::rule(p.line_strong),
-            grid,
-            container(
-                text(crate::theme::shown("APPLIES TO THIS DESKTOP · SUPER + DRAG TO SWAP"))
-                    .font(label_font())
-                    .size(10.5)
-                    .color(p.muted)
-            )
-            .padding(Padding::from([10, 12])),
-        ],
-        p,
-    )
-    .width(380);
-
-    // The whole screen is a catcher: a click outside the keypad closes it.
-    let dim = Color { a: 0.45, ..p.ground };
-    let sheet = container(
-        row![Space::new().width(Length::Fill), keypad, Space::new().width(50)]
-            .align_y(Alignment::Center)
-            .height(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(move |_| fill(dim));
-    // Clicks on the keypad itself are taken by its keys; a click anywhere else closes.
+    // Keep the quick actions close to the top edge, like the window layout controls.
+    let sheet = container(controls)
+        .padding(Padding { top: 30.0, ..Padding::ZERO })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Start)
+        .style(move |_| fill(Color { a: 0.15, ..p.ground }));
     mouse_area(sheet).on_press(Ev::Close).into()
 }
 

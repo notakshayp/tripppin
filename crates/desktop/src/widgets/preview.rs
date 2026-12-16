@@ -25,6 +25,8 @@ struct Preview {
     data: Map<String, Value>,
     state: Map<String, Value>,
     content: Content,
+    id: String,
+    title: String,
     p: &'static Palette,
 }
 
@@ -59,7 +61,7 @@ pub fn run(file: &std::path::Path) -> anyhow::Result<()> {
     let mode = theme::Mode::load();
     let p = mode.palette_for(theme::load_signal());
     let size = shot::size((w.w as f32 * 40.0, w.h as f32 * 40.0));
-    let pv = std::cell::RefCell::new(Some(Preview { card: size, data, state, content, p }));
+    let pv = std::cell::RefCell::new(Some(Preview { card: size, data, state, content, id: w.id, title: w.title, p }));
     iced::application(move || (pv.borrow_mut().take().expect("booted once"), shot::take(Msg::Shot)), update, view)
         .theme(move |_: &Preview| theme::iced_theme_for(mode, theme::load_signal()))
         .font(theme::INTER_REGULAR)
@@ -97,8 +99,9 @@ fn view(v: &Preview) -> El<'_, Msg> {
         Content::Canvas(c) => El::from(canvas(chart::Script { canvas: c, p }).width(Length::Fill).height(Length::Fill))
             .map(|_| Msg::Nothing),
     };
+    let content = render::builtin_heading(&v.id, &v.title, &v.data, content, p);
     container(content)
-        .padding([12, 16])
+        .padding([12, 14])
         .width(v.card.0)
         .height(v.card.1)
         .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })

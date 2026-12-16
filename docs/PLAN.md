@@ -2,9 +2,94 @@
 
 The full picture, with diagrams, is in `site/roadmap.html`. This file is the working checklist: what's done, what's next and what's blocked. Update it in the same PR as the work.
 
+## Windowless design study implementation · design/desktop-refresh
+
+- [x] Refresh overview tiles after a move and while the overview is visible. Preserve window proportions, omit title strips and keep previews in memory.
+- [x] Check that the lock confirmation still belongs to the running locker holding the guard. Exercise stale confirmation and PID reuse cases in CI.
+
+- [x] Remove the hold-Super overlay, both modifier bindings and its Settings control. Keep the existing keyboard shortcuts.
+- [x] Keep both app icons visible in the divider for side-by-side and stacked windows. Watch split geometry even when the divider temporarily disappears, and apply multi-step moves in a single compositor batch.
+- [x] Give resized apps their target geometry directly, with a shorter desktop slide and no entrance or exit animations on dividers.
+- [x] Rotate the split in place when dropping one of two apps at an edge. Keep clicks on either divider icon as swaps.
+- [x] Set the lock-screen clock in bold Inter. Keep the account name and mark together in the lower third. A click, Enter, Space or typing lifts the pair and reveals a centred password line underneath. Escape clears and dismisses the field. An idle empty field recedes after 15 seconds.
+
+- [x] Match the windowless study’s paper, ink and selected colors. Use an inverse primary button, a heavier writing line for focus, and Tab navigation in Settings and the Tripper editor.
+- [x] Use one row per Tripper, separate Open, Edit and Run, keep Save in the header and focus the first invalid field with inline guidance and reset the trace when selecting a different run.
+- [x] Give unsent drafts stable tab identities, track the visible file when switching layouts and group Grid and List under two dedicated glyphs.
+- [x] Align Settings labels and values, keep choice controls wrappable, simplify Quick Settings and notification rows, and use the same inline fields for setup and preferences.
+- [x] Reduce repeated widget actions, reveal file operations with selection, simplify Apps progress and retain the installer's disk-erasure warning.
+- [x] Preserve unchanged widget readings across layout changes. Move the mapped surface on drop, keep the widget in its column near Ask and reserve the Ask strip during neighbour reflow.
+- [x] Show a new Tripper's purpose and actions in a single view until it has run history. Offer one retry when Default apps cannot read any handlers.
+- [x] Keep the same divider input surface when two apps trade places. On Alpine, verify both icons swap the pair before and after resizing and that the widget position and size survive Done and reopening Arrange.
+- [x] Restore missing system instructions when resuming a chat. Guide local Qwen3.5 2B and 4B directly into a required tool call and retry once if a draft repeats before the call or restarts the reply template. Keep reasoning, long arguments, parallel calls and external providers free of time limits from this check.
+- [ ] Improve list accuracy and formatting on Qwen3.5 4B. The lens request now finishes in fresh and resumed chats on Alpine, but responses sometimes list accessories or examples and ignore line breaks.
+
+- [x] Route read-only reply scrolling to the conversation. Keep live status at a fixed height, preserve provider logo proportions and skip inactive chat updates.
+- [x] Offer Default apps through GIO, use flat launcher icons, remove desktop hover labels and keep contour wallpaper stationary.
+- [x] Defer the widget catalog until opened. Reflow neighbors on drop, scroll at edges and support double-tap pickup. Preserve edits during a pending password check without queuing authentication.
+- [x] Remove the paired waveforms, composer surfaces and selected-tab outlines. Keep a single Ask icon, an explicit dictation control and a separate voice conversation control.
+- [x] Present keyboard layouts as single rows and use sentence case for status labels. Use a fill for focused form fields and a color change for Clear all.
+- [x] Center the unlock arrow and mark on the password entry row. Keep a fixed space for rejection and Caps Lock messages below it.
+
+- [x] Use consecutive visible desktop numbers in the bar, overview and Super number bindings. Keep the compositor ID for targeting and names. Exclude widget hosts and let the next number create one desktop.
+- [x] Replace generic activity artwork with custom line icons and a shared clock face. Separate chat activity, approvals and replies. Give Settings descriptions a full line beneath the control.
+- [x] Review the 14 Settings destinations in each theme at 1100 × 760. The selected backgrounds measured 37 px high on 40 px centers. Simplify model metadata and show user-facing policy summaries.
+- [x] Use numbered slots in constrained Ask strips, preserving reorder and close on the active tab. Keep divider targets inside the compositor gap.
+
+- [x] Center the Settings rail content inside each 37 px selection. Check all 14 pages in light and dark at 1100 × 760.
+- [x] Keep Arrange controls above row one and stroke selection bounds inward. Replay add, move, resize, collision, hide, restore and host restart in isolated Alpine sessions.
+- [x] Preserve the Alpine or Flathub label when Apps collapses the metadata column. Verified the two Firefox results at 1100 px.
+- [x] Exercise the paired preview across workspace changes, audio volume and restoration, model routing, wrong and successful login, and a live two-command plan with one-time approvals.
+- [x] Tighten the Settings form and Ask activity, keep approvals reachable, hide the completed plan by default, enlarge tab targets, make the workspace IDs explicit, and use native Quick Settings sliders. Retest in preview ff8104ab0fb1 on Alpine.
+- [x] Verify real session lock, rejection, successful unlock, launcher search, Apps and Files resize, divider click swap, theme and motion changes, volume readback and restoration, cloud model switching and a two-step request with one-time approvals.
+- [x] Check installer Enter, Escape and mouse Back in demo mode. Test notification dismissal, clearing, widget persistence and tabs in temporary profiles. Verify the repaired local News widget's three feeds on the laptop.
+- [x] Keep the initial grab on the divider, then show the projection after the pointer moves. On the paired laptop, verify click swaps and drags both ways, then resize from 948 px to 1138 px and back. Use filled selection edges in Arrange. Replay collision and scrolling without residual strokes or duplicate labels.
+- [ ] Validate lid resume, multi-display, radio hardware, package lifecycle, boot, upgrade and rollback separately. Automated context compaction checks passed. A live long-context test remains open.
+
+- [x] Restore ID-derived agent glyphs in a responsive gallery. Keep actions with the agent, and use the same identity in history and editing.
+- [x] Group Appearance controls by task, pin widget management outside the scroll area, and hide configured credentials behind Manage provider. Keep search and model credential visibility independent.
+- [x] Align app artwork, prefer installed icons, and use shared action sizing and selected surfaces across both palettes.
+- [x] Replace desktop script errors with a repair draft. Keep raw diagnostics in widget logs and require an explicit send in Ask.
+- [ ] Test more third-party icon themes, fractional scaling, full keyboard navigation, generated widgets with real providers and mixed-monitor resizing.
+
+## Widget library and interaction testing · design/desktop-refresh
+
+- [x] Add Calendar, Year in view, Battery, Memory and Disk space to the library. Leave existing layouts intact and support dragging from the library or automatic placement with Add.
+- [x] Start New widget in a dedicated Ask conversation with widget design and verification guidance loaded before the first model request.
+- [x] Pin Quick Settings above scrollable notifications, open model selection in an existing Settings window and reset page scroll on navigation.
+- [x] Give Ask a speech bubble and Trippers stable ID-based avatars. Exercise launcher search, tab dragging, compact layouts and the widget library in recorded Alpine sessions.
+- [ ] Check generated widgets with both local and hosted models, including errors, theme changes and long values. Review on a physical trackpad.
+
+## Desktop feedback · design/desktop-refresh
+
+- [x] Keep the app bar above the launcher, use icon-only app switching, preserve the pointer on focus, and remove the widget and layout shortcuts from the bar. Retain widget arrangement from the desktop context menu and the launcher.
+- [x] Follow tile geometry during native resize and move each divider surface in place. Preserve click-to-swap and drag-to-split.
+- [x] Center empty Ask composers, use the animated brand mark while working, group live tools, allow tab reordering, and hide the plan pane when empty. Replace visible scrollbars with an Ask jump-to-latest control and keep wheel scrolling.
+- [x] Group Quick Settings controls, remove the header and close button, and keep individual notification dismissal. Reserve three rows for desktop Ask and hide it while scrolling to overflow widgets.
+- [ ] Check physical trackpad resizing on multiple displays, long streaming traces, overflow widgets after display changes and third-party app switching.
+
+## Windowless desktop preview · design/desktop-refresh
+
+- [x] Replace tiled title bars with app actions in the top bar and handles in the gaps between tiles. Preserve native controls inside third-party apps.
+- [x] Support swapping neighbours, nested splits, whole-side drops and a preview that follows the pointer. Recheck the target on release.
+- [x] Use a shared background, quieter Ask transcripts, compact Quick Ask with an expand action and locally bundled model marks. Resolve catalog namespaces before base model names.
+- [ ] Check fast drags with three live applications, narrow layouts and multiple displays in Hyprland. Verify that native tabs and controls remain clickable.
+- [x] Detach the fullscreen saver from the idle timer. Verify that the timer can lock while the saver is running, and concurrent requests keep the same confirmed session. Run `sh alpine/test-idle.sh` for timeout and before-sleep routing.
+- [ ] Check the installed lid guard on real suspend and resume after local administrator installation.
+
+## Studio preview · design/desktop-refresh
+
+- [x] Fill the top-bar battery icon from the same capacity reading as its numeric percentage.
+- [x] Anchor Quick Settings to the status area, move Settings and Lock inside, share one scroll viewport with notifications and adapt slider hit testing to available width.
+- [x] Allow narrow Settings, Ask, Files, Apps, Trippers, setup and installer views to wrap or stack their controls.
+- [x] Bring the desktop, window actions, launcher, layout chooser, quick controls, Ask, Files, Settings and installer closer to the Studio reference. Animate the drop outline independently of the active target.
+- [x] Refresh the widget generation guidance, add a read-only CPU history source and show existing Tripper schedules. Migrate recognized defaults without overwriting user widget edits.
+- [x] Wait for compositor acknowledgement before publishing lock readiness. Keep simultaneous lock requests on the same session. Package the ACPI suspend guard and lid binding.
+- [ ] Validate the installed base package on hardware, including lid close, wake, failed authentication and a successful unlock. Check multi-monitor layouts and narrow windows before release.
+
 ## Desktop refresh preview · window controls and navigation
 
-- [x] Give Ask, Files, Apps, Trippers and Settings a persistent drag area with minimise, maximise and close actions. Keep the shell fallback for external clients.
+- [x] Retain conventional frame controls outside the Tripppin compositor. Tiled apps now use the top bar and divider handles.
 - [x] Preserve numeric workspace positions across gaps, remove bar hover overlays and remove duplicate host headings from widgets and previews.
 - [x] Refresh Quick settings, Settings rows and the searchable Super+D launcher. Keep Enter to open the selected app.
 - [x] Remove model and placeholder state from the lock screen. Check PAM off the UI thread, reject overlapping submissions and restore keyboard focus on failure.
@@ -262,7 +347,7 @@ The TUI is removed (`trip home`, `trip shell`, braille/follow helpers, ratatui a
 
 - Session: `session` starts Hyprland (`/etc/tripppin/hyprland.conf`) with `tripppin-desktop shell`; three quick failures, or `~/.config/tripppin/session` = `classic`, give a sway session with one full-screen terminal that prints "the desktop couldn't start - log: ..." (log in `$XDG_RUNTIME_DIR/hyprland.log`).
 - Shell (`tripppin-desktop shell`): top bar, dock (borderless grid icon for ALL apps), overview (`Super+Tab` or 3-finger swipe up; canonicalizes blank Tripppin window classes so `Ask`/`Files`/`Apps`/`Settings` appear; drag window tiles onto any desktop card or `+ NEW` to move silently via `movetoworkspacesilent`), launcher (`Super+A`, packs sparse alphabetical sections cleanly across rows), layout keypad (`Super+Z`, 12 keys adding top/bottom horizontal slice layouts on keys `9`, `0`, `-`, `=`), quick settings with the notification log, Tripppin menu, dictation pill; Esc closes any open panel.
-- Overview and layout keypad show live pictures of every window (`grim -T <stableId>`, our own windows too). Shortcut assist: hold Super 400 ms and a tinted overlay lists every Super combo, read from `hyprland.conf` (`bindd` descriptions) plus the person's own; Hyprland runs `shell --assist down|up` on Super press and release; toggle in Settings, Keyboard and mouse.
+- Overview and layout keypad show live pictures of every window (`grim -T <stableId>`, our own windows too).
 - Apps: Ask (single-instance socket routing on `tripppin-ask.sock` for chats and `--widget`, rich Markdown rendering, code-block copy buttons, clickable links, hideable Plan/Memory sidebar, half-screen responsive composer, and one-click Retry on failed turns), Files, Apps (store and launcher; incremental Discover/Installed/Updates loading so slow `apk`/`flatpak` update checks run asynchronously in the background), Settings (Wi-Fi, Bluetooth, sound, display, updates, widgets, AI permissions, about).
 - Web widgets (`crates/widgets`): HTML/JS widgets in layer-shell hosts; built-in CLOCK, WEATHER, SYSTEM. Supervised host disables DMA-BUF rendering (`WEBKIT_DISABLE_DMABUF_RENDERER=1`), forces Cairo GTK rendering (`GSK_RENDERER=cairo`) without frame-buffer blanking, and disables WebKit's `bmalloc` scavenger (`Malloc=1`) on musl when unset; avoids installing a `SIGUSR1` handler (which JavaScriptCore uses for GC thread suspension); refreshes monitor bounds off-thread on Hyprland monitor/config events rather than polling `hyprctl` every tick or 16ms drag frame; raises widgets above a themed stage backdrop on `Super+W` (`Layer::Top` widgets over `Layer::Top` stage, `Layer::Overlay` frames), syncs live theme (`dark`/`light`) and signal colour changes immediately over `tripppin-widgets.sock` and on load finish, and drags lightweight arrange-mode frames cleanly without resizing live WebViews mid-drag; monitors main-loop liveness via a 30s monotonic heartbeat watchdog with phase logging; and clamps placement/geometry to the live monitor work area.
 - Shell & desktops: Quick settings (`WI-FI` SSID ellipsized cleanly without clipping mid-word), notification log (clamped and scrollable on compact displays, deduplicates unchanged `SYSTEM · UPDATES` entries across restarts), menus, and outside-click catcher share one full-screen overlay layer (`tripppin-panel`) so Hyprland cannot trap pointer focus on an exclusive popup; `spawn()` falls back to `PATH` when `current_exe()` is absent on disk; window controls hide while a panel is open; clicking `+` in the bar marks desktops persistent in Hyprland so adding desktops `2, 3, 4, ...` keeps empty workspaces visible until closed.

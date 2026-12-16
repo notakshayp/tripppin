@@ -4,7 +4,7 @@ use super::ui::{self, work};
 use crate::kit::{self, El, Key};
 use crate::theme::Palette;
 use iced::widget::row;
-use iced::{Alignment, Length, Task};
+use iced::{Alignment, Task};
 use trip::{permissions, session, tools};
 
 #[derive(Clone, Debug, Default)]
@@ -42,7 +42,25 @@ fn log_file() -> std::path::PathBuf {
 fn load() -> Data {
     let sessions = std::fs::read_dir(session::dir()).map_or(0, |d| d.flatten().count());
     let log_bytes = std::fs::metadata(log_file()).map_or(0, |m| m.len());
-    Data { sessions, log_bytes, access: permissions::summary() }
+    let policy = permissions::load();
+    let access = match policy.level {
+        permissions::Level::Ask => "Administrator commands ask for your password each time.".to_string(),
+        permissions::Level::Pick => {
+            let areas: Vec<_> = permissions::AREAS.iter().filter(|a| policy.allows(a.id)).map(|a| a.name).collect();
+            if areas.is_empty() {
+                "Administrator commands ask for your password each time.".into()
+            } else {
+                format!(
+                    "Runs without a password for {}. Other administrator commands ask for your password.",
+                    areas.join(", ")
+                )
+            }
+        }
+        permissions::Level::Full => {
+            "Administrator commands run without a password. Risky commands still ask for your password.".into()
+        }
+    };
+    Data { sessions, log_bytes, access }
 }
 
 pub fn open() -> Task<Msg> {
@@ -105,31 +123,32 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         .enumerate()
         .map(|(i, (id, words))| {
             let on = s.ask.iter().any(|k| k == id);
-            row![
-                kit::toggle(on, Msg::Ask(i), p),
-                ui::cell(ui::name(&format!("Ask before {words}"), "", p), Length::Fill),
-                ui::muted(if on { "asks" } else { "just does it" }, p),
-            ]
-            .spacing(16)
-            .align_y(Alignment::Center)
-            .into()
+            ui::setting(
+                words,
+                "",
+                row![
+                    kit::toggle(on, Msg::Ask(i), p),
+                    ui::muted(if on { "Asks first" } else { "Runs automatically" }, p)
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                p,
+            )
         })
         .collect();
     let rules: Vec<El<'a, Msg>> = if s.rules.is_empty() {
-        vec![ui::line(vec![ui::muted("None yet. In Ask, \"Always allow this kind\" on a request adds one.", p)])]
+        vec![ui::line(vec![ui::muted("No saved permissions.", p)])]
     } else {
         s.rules
             .iter()
-            .map(|r| {
-                ui::line(vec![
-                    ui::cell(kit::mono(r, crate::theme::T_LABEL, p.text), Length::Fill),
-                    kit::key("Remove", Key::Ghost, Some(Msg::Forget(r.clone())), p),
-                ])
-            })
+            .map(|r| ui::preference(r, "", kit::key("Remove", Key::Ghost, Some(Msg::Forget(r.clone())), p), p))
             .collect()
     };
     let keep = |what: &str, size: String, key: &str, m: Msg| {
-        ui::line(vec![ui::cell(ui::name(what, &size, p), Length::Fill), kit::key(key, Key::Ghost, Some(m), p)])
+        row![ui::name(what, &size, p), kit::key(key, Key::Ghost, Some(m), p)]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into()
     };
     let kept = ui::table(
         vec![
@@ -141,9 +160,9 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     ui::page(
         &s.msg,
         vec![
-            ui::spec("The AI asks before", ui::table(lines, p), p),
+            ui::spec("Ask before", ui::table(lines, p), p),
             ui::spec("Always allowed", ui::table(rules, p), p),
-            ui::spec("System access", ui::value(if s.loaded { s.data.access.as_str() } else { "reading..." }, p), p),
+            ui::spec("System access", ui::value(if s.loaded { s.data.access.as_str() } else { "Reading…" }, p), p),
             ui::spec("What it keeps", kept, p),
         ],
         p,

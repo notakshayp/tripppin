@@ -4,14 +4,28 @@
   "w": 8,
   "h": 4,
   "permissions": {},
-  "sources": [{ "name": "t", "builtin": "time", "every_secs": 5 }],
+  "sources": [
+    {
+      "name": "t",
+      "builtin": "time",
+      "every_secs": 5
+    }
+  ],
   "ui": {
     "type": "col",
-    "gap": 8,
+    "gap": 10,
     "children": [
-      { "type": "col", "grow": 1, "children": [] },
-      { "type": "label", "text": "$t.hhmm", "size": "huge" },
-      { "type": "label", "text": "$t.date", "size": "small", "tone": "muted", "mono": true }
+      {
+        "type": "label",
+        "text": "$t.hhmm",
+        "size": "huge"
+      },
+      {
+        "type": "label",
+        "text": "$t.long_date",
+        "size": "small",
+        "tone": "muted"
+      }
     ]
   }
 }

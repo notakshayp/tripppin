@@ -161,3 +161,35 @@ fn run(rx: mpsc::Receiver<Cmd>, me: mpsc::Sender<Cmd>, out: Tx) {
         }
     }
 }
+
+/// Set keeps the schedule of an identical source, including one-shot sources.
+/// Keep its result too, or a layout-only manifest write can blank the widget.
+pub(super) fn retain_readings(values: &mut serde_json::Map<String, Value>, before: &[Source], after: &[Source]) {
+    values.retain(|name, _| after.iter().any(|s| &s.name == name && before.contains(s)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trip::widgetspec::{Builtin, Format, How};
+
+    #[test]
+    fn a_move_keeps_readings_but_reusing_a_source_name_does_not() {
+        let time = Source {
+            name: "t".into(),
+            how: How::Builtin(Builtin::Time),
+            format: Format::Auto,
+            path: None,
+            every_secs: Some(5),
+        };
+        let mut data = serde_json::Map::new();
+        data.insert("t".into(), serde_json::json!({"hhmm":"09:05"}));
+        data.insert("removed".into(), Value::Null);
+        let before = [time.clone()];
+        retain_readings(&mut data, &before, &before);
+        assert_eq!(data.len(), 1);
+        assert_eq!(data["t"]["hhmm"], "09:05");
+        retain_readings(&mut data, &before, &[Source { how: How::Builtin(Builtin::Battery), ..time }]);
+        assert!(data.is_empty());
+    }
+}

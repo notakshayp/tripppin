@@ -1,0 +1,44 @@
+{
+  "title": "Battery",
+  "kind": "declarative",
+  "w": 7,
+  "h": 5,
+  "permissions": {},
+  "sources": [
+    {
+      "name": "data",
+      "builtin": "battery",
+      "every_secs": 30
+    }
+  ],
+  "ui": {
+    "type": "col",
+    "gap": 8,
+    "children": [
+      {
+        "type": "label",
+        "text": "Power",
+        "size": "small",
+        "tone": "signal"
+      },
+      {
+        "type": "label",
+        "text": "$data.level",
+        "size": "huge",
+        "tone": "text"
+      },
+      {
+        "type": "cells",
+        "value": "$data.percent",
+        "max": 100,
+        "count": 10
+      },
+      {
+        "type": "label",
+        "text": "$data.status",
+        "size": "small",
+        "tone": "muted"
+      }
+    ]
+  }
+}

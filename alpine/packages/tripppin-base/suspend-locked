@@ -1,0 +1,14 @@
+#!/bin/sh
+# Alpine acpid searches /usr/share/acpid for zzz before writing /sys/power/state.
+# The privileged side never sources a user's environment or executes their files.
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+user=$(cat /etc/tripppin/user 2>/dev/null || echo trip)
+case "$user" in ''|-*|*[!a-zA-Z0-9_.-]*) exit 1;; esac
+[ "$(id -u "$user")" -ne 0 ] || exit 1
+if ! su -s /bin/sh -c /usr/libexec/tripppin/lock-before-sleep "$user"; then
+    logger -t tripppin 'Suspend cancelled: no compositor lock acknowledgement'
+    exit 1
+fi
+printf 'mem\n' > /sys/power/state

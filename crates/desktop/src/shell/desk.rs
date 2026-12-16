@@ -8,7 +8,7 @@ use crate::theme::{Desk, Palette};
 use iced::mouse;
 use iced::widget::canvas::{self, Path, Stroke};
 use iced::widget::container;
-use iced::{Alignment, Background, Color, Length, Padding, Point, Rectangle, Size};
+use iced::{Alignment, Background, Color, Length, Point, Rectangle, Size};
 
 #[derive(Clone, Debug)]
 pub enum Msg {
@@ -29,7 +29,7 @@ pub fn view<'a>(
     covered: bool,
     cache: &'a canvas::Cache,
     style: Desk,
-    secs: f32,
+    ask_progress: f32,
 ) -> El<'a, Msg> {
     if covered {
         return iced::widget::Space::new().into();
@@ -44,42 +44,34 @@ pub fn view<'a>(
             iced::widget::canvas(Blueprint { p, scroll, cache }).width(Length::Fill).height(Length::Fill).into()
         }
         Desk::Topography => {
-            iced::widget::canvas(Topo { p, scroll, secs }).width(Length::Fill).height(Length::Fill).into()
+            iced::widget::canvas(Topo { p, scroll, cache }).width(Length::Fill).height(Length::Fill).into()
         }
     };
     let prompt = iced::widget::button(
         iced::widget::row![
-            iced::widget::svg(kit::logo(p)).width(18).height(22),
+            kit::icon(kit::Icon::Ask, 20., p.signal),
             iced::widget::text("Ask…").font(crate::theme::ui()).size(16).color(p.text),
             iced::widget::Space::new().width(Length::Fill),
-            kit::label("Super + Space", p),
+            iced::widget::text("Super + Space").font(crate::theme::ui()).size(14).color(p.muted),
             kit::icon(kit::Icon::Up, 17., p.signal)
         ]
         .spacing(12)
         .align_y(Alignment::Center),
     )
-    .padding([13, 18])
+    .padding([13. + 9. * ask_progress, 18.])
     .width(Length::Fill)
-    .style(move |_, status| iced::widget::button::Style {
-        background: Some(Background::Color(p.panel)),
-        border: iced::Border {
-            radius: 13.0.into(),
-            width: 1.,
-            color: if matches!(status, iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed) {
-                p.signal
-            } else {
-                p.line
-            },
-        },
-        text_color: p.text,
-        ..Default::default()
-    })
+    .style(move |_, _| iced::widget::button::Style { background: None, text_color: p.text, ..Default::default() })
     .on_press(Msg::Ask);
-    let ask =
-        container(container(prompt).max_width(400)).center_x(Length::Fill).align_bottom(Length::Fill).padding([34, 20]);
-    let top = iced::widget::stack![ground, ask, add_key(p)];
+    let ask = container(container(prompt).max_width(420. + 120. * ask_progress))
+        .center_x(Length::Fill)
+        .align_bottom(Length::Fill)
+        .padding([48, 20]);
+    // Widgets scroll independently of the background surface. Keep the fixed
+    // Ask control clear while the canvas moves through its reserved rows.
+    let top: El<'a, Msg> = if scroll == 0 { iced::widget::stack![ground, ask].into() } else { ground };
     iced::widget::mouse_area(top)
         .on_right_press(Msg::Edit)
+        .on_middle_press(Msg::Add)
         .on_scroll(|d| Msg::Scroll(-crate::widgets::scroll_px(d)))
         .into()
 }
@@ -116,7 +108,7 @@ impl canvas::Program<Msg> for Blueprint<'_> {
             let cross = Stroke::default().with_color(Color { a: 0.8, ..self.p.line_strong }).with_width(1.0);
             for r in 0..rows {
                 for c in 0..cols {
-                    let (x, y) = (c as f32 * STEP, r as f32 * STEP - off);
+                    let (x, y) = ((c as f32 * STEP).round(), (r as f32 * STEP - off).round());
                     if c % CROSS_EVERY == 0 && (r + first_row).rem_euclid(CROSS_EVERY) == 0 {
                         f.stroke(&Path::line(Point::new(x - 3.0, y), Point::new(x + 3.0, y)), cross);
                         f.stroke(&Path::line(Point::new(x, y - 3.0), Point::new(x, y + 3.0)), cross);
@@ -131,8 +123,6 @@ impl canvas::Program<Msg> for Blueprint<'_> {
 
 // ---- topography ---------------------------------------------------------------------------
 
-/// Frames a second while the terrain changes. It changes slowly, so this is smooth.
-pub const FPS: u64 = 8;
 /// The sampling grid, in logical pixels; contours are interpolated between samples.
 const SAMPLE: f32 = 20.0;
 /// The terrain repeats every this many pixels down the canvas, so it scrolls forever.
@@ -240,13 +230,13 @@ pub fn contours(w: f32, h: f32, scroll: i32, t: f32) -> Vec<Vec<(Point, Point)>>
 }
 
 /// The topography: thin contour lines in the grid colours, one level faintly in the accent.
-struct Topo {
+struct Topo<'a> {
     p: &'static Palette,
     scroll: i32,
-    secs: f32,
+    cache: &'a canvas::Cache,
 }
 
-impl canvas::Program<Msg> for Topo {
+impl canvas::Program<Msg> for Topo<'_> {
     type State = ();
 
     fn draw(
@@ -258,41 +248,30 @@ impl canvas::Program<Msg> for Topo {
         _: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let p = self.p;
-        let mut f = canvas::Frame::new(renderer, bounds.size());
-        f.fill_rectangle(Point::ORIGIN, bounds.size(), p.ground);
-        for (k, segs) in contours(bounds.width, bounds.height, self.scroll, self.secs).iter().enumerate() {
-            if segs.is_empty() {
-                continue;
-            }
-            let colour = match k {
-                ACCENT => Color { a: 0.45, ..p.signal },
-                0 | 9 => Color { a: 0.9, ..p.line_strong },
-                _ => Color { a: 0.85, ..p.line },
-            };
-            let path = Path::new(|b| {
-                for &(a, z) in segs {
-                    b.move_to(a);
-                    b.line_to(z);
+        vec![self.cache.draw(renderer, bounds.size(), |f| {
+            f.fill_rectangle(Point::ORIGIN, bounds.size(), p.ground);
+            for (k, segs) in contours(bounds.width, bounds.height, self.scroll, 0.0).iter().enumerate() {
+                if segs.is_empty() {
+                    continue;
                 }
-            });
-            f.stroke(&path, Stroke::default().with_color(colour).with_width(1.0));
-        }
-        vec![f.into_geometry()]
+                let colour = match k {
+                    ACCENT => Color { a: 0.35, ..p.signal },
+                    0 | 9 => Color { a: 0.65, ..p.line_strong },
+                    _ => Color { a: 0.65, ..p.line },
+                };
+                let path = Path::new(|b| {
+                    for &(a, z) in segs {
+                        b.move_to(a);
+                        b.line_to(z);
+                    }
+                });
+                f.stroke(&path, Stroke::default().with_color(colour).with_width(1.25));
+            }
+        })]
     }
 }
 
 /// The + key at the top right of the widget area: asks for a new widget.
-fn add_key<'a>(p: &'static Palette) -> El<'a, Msg> {
-    let key = kit::icon_button(kit::Icon::Plus, "Add a widget", Some(Msg::Add), p);
-
-    container(iced::widget::row![key].spacing(6).align_y(Alignment::Center))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::End)
-        .padding(Padding { top: 48.0, right: 16.0, ..Padding::ZERO })
-        .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,7 +283,7 @@ mod tests {
         assert!(a.iter().map(Vec::len).sum::<usize>() > 200, "there are lines to draw");
         // A twelfth of a second later the heights barely move.
         let hills: Vec<_> = (0..HILLS).map(|i| hill(i, 100.0, 1920.0)).collect();
-        let later: Vec<_> = (0..HILLS).map(|i| hill(i, 100.0 + 1.0 / FPS as f32, 1920.0)).collect();
+        let later: Vec<_> = (0..HILLS).map(|i| hill(i, 100.0 + 0.25, 1920.0)).collect();
         for (x, y) in [(300.0, 200.0), (960.0, 540.0), (1500.0, 900.0)] {
             assert!((height(&hills, x, y) - height(&later, x, y)).abs() < 0.02);
         }

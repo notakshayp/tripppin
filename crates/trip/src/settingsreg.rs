@@ -173,14 +173,6 @@ pub const SETTINGS: &[Setting] = &[
         Json("input.json", "variant"),
     ),
     s(
-        "input.shortcut_assist",
-        Bool,
-        "true",
-        "Hold Super to list the shortcuts",
-        "Keyboard and mouse",
-        Json("input.json", "shortcut_assist"),
-    ),
-    s(
         "keyboard.layout",
         Word,
         "us",

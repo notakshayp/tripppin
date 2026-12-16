@@ -3,7 +3,7 @@
 use super::ui::{self, work};
 use crate::kit::{self, El, Key};
 use crate::theme::Palette;
-use iced::widget::{row, text};
+use iced::widget::{container, row};
 use iced::{Alignment, Length, Task};
 use trip::sysx;
 
@@ -28,11 +28,6 @@ struct Pointer {
     speed: Option<u8>,
     #[serde(default)]
     variant: Option<String>,
-    /// Hold Super to list the shortcuts; `None` is on.
-    #[serde(default)]
-    shortcut_assist: Option<bool>,
-    #[serde(default)]
-    assist_ms: Option<u16>,
 }
 
 impl Pointer {
@@ -91,8 +86,6 @@ impl Default for State {
 pub enum Msg {
     Layout(usize),
     Natural,
-    Assist,
-    Delay(u16),
     Speed(u8),
     Done(String),
 }
@@ -125,16 +118,6 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             let v = if now { "true" } else { "false" };
             work(move || applied(ui::hypr("input:touchpad:natural_scroll", v))).map(Msg::Done)
         }
-        Msg::Assist => {
-            s.ptr.shortcut_assist = Some(!s.ptr.shortcut_assist.unwrap_or(true));
-            s.ptr.save();
-            Task::none()
-        }
-        Msg::Delay(ms) => {
-            s.ptr.assist_ms = Some(ms);
-            s.ptr.save();
-            Task::none()
-        }
         Msg::Speed(pct) => {
             s.ptr.speed = Some(pct);
             s.ptr.save();
@@ -153,43 +136,42 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let mut lines = Vec::new();
     for (i, (code, name)) in LAYOUTS.iter().enumerate() {
         let on = *code == s.layout;
-        lines.push(ui::line(vec![
-            ui::cell(text(crate::theme::shown(*code)).font(crate::theme::label_font()).size(12).color(p.muted), 40),
-            ui::cell(ui::name(name, "", p), Length::Fill),
-            ui::cell(ui::status(on, if on { "in use" } else { "" }, p), 100),
-            kit::key("Use", if on { Key::Solid } else { Key::Ghost }, (!on).then_some(Msg::Layout(i)), p),
-        ]));
+        let action: crate::kit::El<'_, Msg> =
+            if on { ui::status(true, "In use", p) } else { kit::key("Use", Key::Ghost, Some(Msg::Layout(i)), p) };
+        lines.push(
+            row![ui::name(name, "", p), container(action).width(88).center_y(crate::theme::HIT)]
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into(),
+        );
     }
     let nat = s.ptr.natural_scroll.unwrap_or(true);
-    let natural = row![
-        kit::toggle(nat, Msg::Natural, p),
-        ui::value(if nat { "content follows your fingers" } else { "classic scrolling" }, p)
-    ]
-    .spacing(14)
-    .align_y(Alignment::Center);
-    let assist = s.ptr.shortcut_assist.unwrap_or(true);
-    let delay = s.ptr.assist_ms.unwrap_or(800);
-    let mut assist_row =
-        row![kit::toggle(assist, Msg::Assist, p), ui::value(if assist { "Hold Super" } else { "Off" }, p)]
-            .spacing(14)
-            .align_y(Alignment::Center);
-    if assist {
-        for ms in [600, 800, 1200] {
-            assist_row = assist_row.push(kit::key(
-                format!("{ms} ms"),
-                if delay == ms { Key::Solid } else { Key::Ghost },
-                Some(Msg::Delay(ms)),
-                p,
-            ));
-        }
-    }
     ui::page(
         &s.msg,
         vec![
-            ui::spec("Layout", ui::table(lines, p), p),
-            ui::spec("Natural scroll", natural, p),
-            ui::spec("Shortcut assist", assist_row.wrap(), p),
-            ui::spec("Pointer speed", ui::fader(s.ptr.speed.unwrap_or(50), Msg::Speed, p.signal, p), p),
+            ui::block(
+                "Pointer",
+                ui::table(
+                    vec![
+                        ui::setting(
+                            "Natural scroll",
+                            "Content follows your fingers.",
+                            kit::toggle(nat, Msg::Natural, p),
+                            p,
+                        ),
+                        ui::setting(
+                            "Pointer speed",
+                            "",
+                            ui::fader(s.ptr.speed.unwrap_or(50), Msg::Speed, p.signal, p),
+                            p,
+                        ),
+                    ],
+                    p,
+                ),
+                p,
+            ),
+            ui::spec("Keyboard layout", ui::table(lines, p), p),
         ],
         p,
     )

@@ -2,7 +2,7 @@
 //! desktop draws comes from a `Palette`, so dark and light are the same design.
 
 use iced::{Color, Font, font};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// The interface face (Inter) and the label face (JetBrains Mono), bundled as real static cuts:
 /// cosmic-text only applies the width axis of a variable font, so a variable file would draw
@@ -28,14 +28,6 @@ pub enum Weight {
     Regular,
     Medium,
     Bold,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Case {
-    Upper,
-    #[default]
-    Normal,
 }
 
 /// Settings → Appearance: which face the text uses. Mixed is sans text with mono labels.
@@ -72,12 +64,10 @@ pub fn load_desk() -> Desk {
 
 static FAMILY: AtomicU8 = AtomicU8::new(Family::Sans as u8);
 static WEIGHT: AtomicU8 = AtomicU8::new(0);
-static UPPER: AtomicBool = AtomicBool::new(false);
 
-pub fn set_type(w: Weight, c: Case, f: Family) {
+pub fn set_type(w: Weight, f: Family) {
     FAMILY.store(f as u8, Ordering::Relaxed);
     WEIGHT.store(w as u8, Ordering::Relaxed);
-    UPPER.store(c == Case::Upper, Ordering::Relaxed);
 }
 
 fn weights(regular: font::Weight, medium: font::Weight, bold: font::Weight) -> font::Weight {
@@ -112,7 +102,7 @@ pub fn label_font() -> Font {
 }
 
 pub fn label_bold() -> Font {
-    Font { weight: weights(font::Weight::Bold, font::Weight::Bold, font::Weight::ExtraBold), ..family(true) }
+    Font { weight: weights(font::Weight::Semibold, font::Weight::Bold, font::Weight::Bold), ..family(true) }
 }
 
 /// Code and numbers stay mono whatever the family.
@@ -133,14 +123,13 @@ pub trait Caps {
 
 impl<T: AsRef<str> + ?Sized> Caps for T {
     fn caps(&self) -> String {
-        if UPPER.load(Ordering::Relaxed) { self.as_ref().to_uppercase() } else { fold(self.as_ref()) }
+        fold(self.as_ref())
     }
 }
 
-/// Text for a label face: with Letter case = Upper it is as written; with Normal, text written in
-/// capitals ("SHARP · 0 PX") becomes "Sharp · 0 px" (key names and acronyms stay).
+/// Keep acronyms and technical names readable in labels.
 pub fn shown(s: impl AsRef<str>) -> String {
-    if UPPER.load(Ordering::Relaxed) { s.as_ref().to_string() } else { fold(s.as_ref()) }
+    fold(s.as_ref())
 }
 
 /// Words that stay in capitals in Normal case: key names and acronyms.
@@ -218,6 +207,32 @@ pub const ROW_V: f32 = 16.0;
 pub const PANEL: f32 = 24.0;
 /// Smallest hit target.
 pub const HIT: f32 = 36.0;
+pub const CONTROL_RADIUS: f32 = 9.;
+pub const SURFACE_RADIUS: f32 = 18.;
+pub const CONTROL_TEXT: f32 = 14.;
+impl Palette {
+    /// Keep the foreground readable with bright custom accents, including yellow.
+    pub fn selected_ink(&self) -> Color {
+        if self.signal == LIGHT.signal || self.signal == DARK.signal { self.signal } else { self.text }
+    }
+
+    /// A selected value or a message the user owns, distinct from a primary button.
+    pub fn selected(&self) -> Color {
+        if self.signal == LIGHT.signal {
+            return hex(0xd8e6d9);
+        }
+        if self.signal == DARK.signal {
+            return hex(0x264834);
+        }
+        let t = if self.ground.r > 0.5 { 0.13 } else { 0.19 };
+        let blend = |a: f32, b: f32| a + (b - a) * t;
+        Color::from_rgb(
+            blend(self.ground.r, self.signal.r),
+            blend(self.ground.g, self.signal.g),
+            blend(self.ground.b, self.signal.b),
+        )
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -259,37 +274,37 @@ const fn hex(rgb: u32) -> Color {
 }
 
 pub const DARK: Palette = Palette {
-    ground: hex(0x131514),
-    grid: hex(0x252925),
-    panel: hex(0x242725),
-    inset: hex(0x171a18),
-    raised: hex(0x2b302d),
-    line: hex(0x363c39),
-    line_strong: hex(0x757f79),
-    text: hex(0xf4f4ef),
-    muted: hex(0xb6bcb8),
-    dim: hex(0x9ca59e),
-    signal: hex(0x89d7ae),
-    spark: hex(0x89d7ae),
-    on_signal: hex(0x131514),
+    ground: hex(0x171a18),
+    grid: hex(0x242824),
+    panel: hex(0x171a18),
+    inset: hex(0x222723),
+    raised: hex(0x272b28),
+    line: hex(0x353936),
+    line_strong: hex(0x888f89),
+    text: hex(0xeff2ec),
+    muted: hex(0xc5cbc5),
+    dim: hex(0xb4bbb5),
+    signal: hex(0x9cdbb2),
+    spark: hex(0x9cdbb2),
+    on_signal: hex(0x112619),
     shadow: Color { a: 0.24, ..Color::BLACK },
-    warning: hex(0xffbf78),
-    danger: hex(0xff918a),
+    warning: hex(0xffc47a),
+    danger: hex(0xff859a),
 };
 
 pub const LIGHT: Palette = Palette {
     ground: hex(0xeeede7),
-    grid: hex(0xdadbd4),
-    panel: hex(0xfcfbf7),
-    inset: hex(0xeeede7),
-    raised: hex(0xfffffc),
-    line: hex(0xd9dbd3),
-    line_strong: hex(0x858c86),
+    grid: hex(0xdddcd6),
+    panel: hex(0xeeede7),
+    inset: hex(0xfbfaf5),
+    raised: hex(0xe5e5df),
+    line: hex(0xd3d3cd),
+    line_strong: hex(0x858984),
     text: hex(0x212523),
-    muted: hex(0x545d58),
-    dim: hex(0x606861),
-    signal: hex(0x246744),
-    spark: hex(0x246744),
+    muted: hex(0x505651),
+    dim: hex(0x60665f),
+    signal: hex(0x226346),
+    spark: hex(0x226346),
     on_signal: hex(0xf7faf7),
     shadow: Color { a: 0.10, ..Color::BLACK },
     warning: hex(0x8f5100),
@@ -349,7 +364,7 @@ impl Mode {
             serde_json::from_value(v[k].clone()).unwrap_or_default()
         }
         crate::spring::set_motion(get(&v, "motion"));
-        set_type(get(&v, "weight"), get(&v, "case"), get(&v, "family"));
+        set_type(get(&v, "weight"), get(&v, "family"));
         let mode: Mode = get(&v, "mode");
         LAST.store((mode == Mode::Light) as u8, Ordering::Relaxed);
         mode
@@ -430,11 +445,9 @@ mod tests {
     #[test]
     fn quiet_defaults_keep_saved_appearance_choices() {
         assert_eq!(Family::default(), Family::Sans);
-        assert_eq!(Case::default(), Case::Normal);
         assert_eq!(Desk::default(), Desk::Plain);
         assert_eq!(serde_json::from_str::<Desk>(r#""dots""#).unwrap(), Desk::Dots);
         assert_eq!(serde_json::from_str::<Family>(r#""mixed""#).unwrap(), Family::Mixed);
-        assert_eq!(serde_json::from_str::<Case>(r#""upper""#).unwrap(), Case::Upper);
         assert_eq!(Mode::Light.palette_for(0).signal, hex(0xff5a1f));
         for mode in [Mode::Light, Mode::Dark] {
             let palette = mode.palette();
@@ -456,12 +469,13 @@ mod tests {
         for mode in [Mode::Light, Mode::Dark] {
             let p = mode.palette();
             for ink in [p.text, p.muted, p.dim, p.signal, p.warning, p.danger] {
-                for bg in [p.panel, p.ground] {
+                for bg in [p.panel, p.ground, p.inset, p.raised] {
                     assert!(ratio(ink, bg) >= 4.5, "{mode:?}: {ink:?} on {bg:?}");
                 }
             }
             for i in 0..SIGNALS.len() {
                 let p = mode.palette_for(i);
+                assert!(ratio(p.selected_ink(), p.selected()) >= 4.5, "{mode:?} selection {i}");
                 assert!(ratio(p.on_signal, p.signal) >= 4.5, "{mode:?} signal {i}");
             }
         }

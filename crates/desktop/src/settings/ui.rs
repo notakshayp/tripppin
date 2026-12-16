@@ -3,8 +3,8 @@
 use crate::kit::{self, El};
 use crate::theme::Caps;
 use crate::theme::{self, Palette};
-use iced::widget::{Space, button, column, container, row, text, text_input};
-use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
+use iced::widget::{column, container, row, text, text_input};
+use iced::{Alignment, Background, Color, Length, Padding, Task};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use trip::models::Progress;
@@ -47,38 +47,55 @@ pub fn reload() -> Result<(), String> {
     }
 }
 
-/// A definition-list row whose value spans the page: LABEL | controls.
+/// A setting with its heading above the controls.
 pub fn spec<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
-    let body: El<'a, M> = if kit::stacked() {
-        column![kit::label(k, p), v.into()].spacing(10).width(Length::Fill).into()
-    } else {
-        row![container(kit::label(k, p)).width(190), container(v).width(Length::Fill),]
-            .spacing(20)
-            .align_y(Alignment::Center)
-            .into()
-    };
-    container(body)
-        .width(Length::Fill)
-        .padding(Padding::from(if kit::stacked() { [12, 12] } else { [16, 20] }))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.panel)),
-            border: Border { color: p.line, width: 1.0, radius: 16.0.into() },
-            ..Default::default()
-        })
+    block(k, v, p)
+}
+
+/// A full-width section with its heading above the controls.
+pub fn block<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
+    let heading =
+        text(k.to_owned()).font(theme::ui_bold()).size(18).color(p.text).wrapping(text::Wrapping::WordOrGlyph);
+    column![heading, v.into()].spacing(8).width(Length::Fill).into()
+}
+
+/// A compact setting with its description and control on opposite sides.
+pub fn setting<'a, M: 'a>(title: &str, sub: &str, control: impl Into<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
+    let identity = name(title, sub, p);
+    let control = control.into();
+    if kit::stacked() {
+        return column![identity, control].spacing(8).width(Length::Fill).into();
+    }
+    row![container(identity).width(Length::FillPortion(2)), container(control).width(Length::FillPortion(3)),]
+        .spacing(20)
+        .align_y(Alignment::Center)
         .into()
 }
 
-/// A full-width section: its label on top, the content under it across the whole page.
-pub fn block<'a, M: 'a>(k: &str, v: impl Into<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
-    container(column![kit::label(k, p), v.into()].spacing(12).width(Length::Fill))
-        .width(Length::Fill)
-        .padding(Padding::from(if kit::stacked() { [12, 12] } else { [16, 20] }))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.panel)),
-            border: Border { color: p.line, width: 1.0, radius: 16.0.into() },
-            ..Default::default()
-        })
-        .into()
+/// A preference row with its action at the trailing edge on wide pages.
+pub fn preference<'a, M: 'a>(
+    title: &str,
+    detail: &str,
+    control: impl Into<El<'a, M>>,
+    p: &'static Palette,
+) -> El<'a, M> {
+    let title = name(title, detail, p);
+    let control = control.into();
+    if kit::stacked() {
+        column![title, control].spacing(8).width(Length::Fill).into()
+    } else {
+        row![title, control].spacing(20).align_y(Alignment::Center).into()
+    }
+}
+
+/// Choice buttons that can move to a second line in a narrow pane.
+pub fn segments<'a, M: Clone + 'a>(
+    options: &[&str],
+    chosen: usize,
+    on: impl Fn(usize) -> M,
+    p: &'static Palette,
+) -> El<'a, M> {
+    kit::segmented(options, chosen, on, p)
 }
 
 /// Controls side by side that wrap onto the next line when there is no room.
@@ -88,7 +105,12 @@ pub fn wrap_row<'a, M: 'a>(items: Vec<El<'a, M>>) -> El<'a, M> {
 
 /// A status line in the signal colour that wraps, for a result the person must see.
 pub fn note<'a, M: 'a>(msg: &str, p: &'static Palette) -> El<'a, M> {
-    text(msg.caps()).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.signal).into()
+    text(msg.caps())
+        .font(theme::label_font())
+        .size(crate::theme::T_LABEL)
+        .color(p.signal)
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .into()
 }
 
 /// One line of a list: its cells side by side.
@@ -96,22 +118,16 @@ pub fn line<'a, M: 'a>(cells: Vec<El<'a, M>>) -> El<'a, M> {
     row(cells).spacing(12).align_y(Alignment::Center).wrap().into()
 }
 
-/// Lines with hairlines between.
+/// A list with hairlines between its rows.
 pub fn table<'a, M: 'a>(lines: Vec<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
     let mut c = column![].width(Length::Fill);
-    for l in lines {
-        c = c.push(
-            container(l)
-                .width(Length::Fill)
-                .padding(Padding::from(if kit::stacked() { [8, 10] } else { [10, 12] }))
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(p.panel)),
-                    border: Border { color: p.line, width: 1.0, radius: 14.0.into() },
-                    ..Default::default()
-                }),
-        );
+    for (i, l) in lines.into_iter().enumerate() {
+        if i > 0 {
+            c = c.push(kit::rule(p.line));
+        }
+        c = c.push(container(l).width(Length::Fill).padding(Padding::from([10, 0])));
     }
-    column![c].spacing(8).into()
+    c.into()
 }
 
 /// A cell of a given width.
@@ -121,29 +137,78 @@ pub fn cell<'a, M: 'a>(e: impl Into<El<'a, M>>, w: impl Into<Length>) -> El<'a, 
 
 /// A name with a muted second line under it.
 pub fn name<'a, M: 'a>(title: &str, sub: &str, p: &'static Palette) -> El<'a, M> {
-    let mut c =
-        column![text(title.to_string()).width(Length::Fill).font(theme::ui()).size(crate::theme::T_BODY).color(p.text)]
-            .spacing(3)
-            .width(Length::Fill);
+    let mut c = column![
+        text(title.to_string())
+            .width(Length::Fill)
+            .font(theme::ui())
+            .size(crate::theme::T_BODY)
+            .color(p.text)
+            .wrapping(text::Wrapping::WordOrGlyph)
+    ]
+    .spacing(3)
+    .width(Length::Fill);
     if !sub.is_empty() {
         c = c.push(
             text(crate::theme::shown(sub))
                 .width(Length::Fill)
-                .font(theme::label_font())
+                .font(theme::ui())
                 .size(crate::theme::T_LABEL)
-                .color(p.muted),
+                .color(p.muted)
+                .wrapping(text::Wrapping::WordOrGlyph),
         );
     }
     c.into()
 }
 
+/// A device row with a compact icon and an action or selection indicator.
+pub fn device<'a, M: 'a>(
+    icon: kit::Icon,
+    title: &str,
+    sub: &str,
+    selected: bool,
+    action: impl Into<El<'a, M>>,
+    p: &'static Palette,
+) -> El<'a, M> {
+    let emblem = container(kit::icon(icon, 19.0, if selected { p.signal } else { p.muted })).center(28);
+    let identity =
+        row![emblem, container(name(title, sub, p)).width(Length::Fill)].spacing(10).align_y(Alignment::Center);
+    let content: El<'a, M> = if kit::stacked() {
+        column![identity, action.into()].spacing(8).width(Length::Fill).into()
+    } else {
+        row![container(identity).width(Length::Fill), action.into()].spacing(12).align_y(Alignment::Center).into()
+    };
+    container(content)
+        .width(Length::Fill)
+        .padding(Padding::from([8, 2]))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(if selected {
+                Color { a: 0.08, ..p.signal }
+            } else {
+                Color::TRANSPARENT
+            })),
+            border: iced::border::rounded(8),
+            ..Default::default()
+        })
+        .into()
+}
+
 /// A plain mono value in the text colour.
 pub fn value<'a, M: 'a>(s: impl ToString, p: &'static Palette) -> El<'a, M> {
-    text(crate::theme::shown(s.to_string())).font(theme::ui()).size(crate::theme::T_LABEL).color(p.text).into()
+    text(crate::theme::shown(s.to_string()))
+        .font(theme::ui())
+        .size(crate::theme::T_BODY)
+        .color(p.text)
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .into()
 }
 
 pub fn muted<'a, M: 'a>(s: impl ToString, p: &'static Palette) -> El<'a, M> {
-    text(crate::theme::shown(s.to_string())).font(theme::ui()).size(crate::theme::T_LABEL).color(p.muted).into()
+    text(crate::theme::shown(s.to_string()))
+        .font(theme::ui())
+        .size(crate::theme::T_LABEL)
+        .color(p.muted)
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .into()
 }
 
 /// A square light and a word: "● CONNECTED".
@@ -159,9 +224,9 @@ pub fn status<'a, M: 'a>(on: bool, word: &str, p: &'static Palette) -> El<'a, M>
 
 /// The whole page body: an optional status line on top, then the rows.
 pub fn page<'a, M: 'a>(msg: &str, rows: Vec<El<'a, M>>, p: &'static Palette) -> El<'a, M> {
-    let mut c = column![].width(Length::Fill).spacing(8);
+    let mut c = column![].width(Length::Fill).spacing(24);
     if !msg.is_empty() {
-        let side = if kit::stacked() { 16.0 } else { 32.0 };
+        let side = 0.0;
         c = c.push(container(note(msg, p)).padding(Padding { top: 8.0, bottom: 8.0, left: side, right: side }));
     }
     for r in rows {
@@ -170,7 +235,7 @@ pub fn page<'a, M: 'a>(msg: &str, rows: Vec<El<'a, M>>, p: &'static Palette) -> 
     c.into()
 }
 
-/// A plain text field with a quiet underline.
+/// Editing adds weight to the baseline without filling the field.
 pub fn field<'a, M: Clone + 'a>(
     hint: &str,
     v: &str,
@@ -181,49 +246,43 @@ pub fn field<'a, M: Clone + 'a>(
 ) -> El<'a, M> {
     let mut t = text_input(hint, v)
         .on_input(on_input)
-        .font(theme::label_font())
-        .size(12)
-        .padding(Padding::from([10, 2]))
+        .font(theme::ui())
+        .size(14)
+        .padding(Padding::from([10, 1]))
         .secure(secure)
-        .style(move |_, _| text_input::Style {
-            background: Background::Color(Color::TRANSPARENT),
-            border: Border { color: p.line, width: 0.0, radius: 0.0.into() },
-            icon: p.muted,
-            placeholder: p.dim,
-            value: p.text,
-            selection: Color { a: 0.35, ..p.signal },
-        });
+        .style(move |_, status| kit::field_style(p, status));
     if let Some(m) = submit {
         t = t.on_submit(m);
     }
     container(t).width(Length::Fill).max_width(340).into()
 }
 
-/// A fader of 20 cells you click: the cell clicked sets that percentage.
-pub fn fader<'a, M: Clone + 'a>(pct: u8, on: impl Fn(u8) -> M, lit: Color, p: &'static Palette) -> El<'a, M> {
-    const N: usize = 20;
-    let filled = (usize::from(pct.min(100)) * N + 50) / 100;
-    let mut r = row![].spacing(2);
-    for i in 0..N {
-        let c = if i < filled { lit } else { p.line };
-        r =
-            r.push(
-                button(Space::new().width(Length::Fill).height(16))
-                    .width(Length::Fill)
-                    .padding(0)
-                    .style(move |_, status| button::Style {
-                        background: Some(Background::Color(
-                            if matches!(status, button::Status::Hovered) && i >= filled { p.line_strong } else { c },
-                        )),
-                        ..Default::default()
-                    })
-                    .on_press(on(((i + 1) * 100 / N) as u8)),
-            );
-    }
-    row![container(r).width(Length::Fill).max_width(360), kit::mono(format!("{pct}%"), crate::theme::T_LABEL, p.text)]
-        .spacing(16)
-        .align_y(Alignment::Center)
-        .into()
+/// A continuous drag target with predictable five-point steps.
+pub fn fader<'a, M: Clone + 'a>(pct: u8, on: impl Fn(u8) -> M + 'a, lit: Color, p: &'static Palette) -> El<'a, M> {
+    use iced::widget::slider;
+    let track = slider(0..=100, pct.min(100), on).step(5).height(28).style(move |_, status| {
+        let active = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
+        slider::Style {
+            rail: slider::Rail {
+                backgrounds: (lit.into(), p.line.into()),
+                width: 5.,
+                border: iced::border::rounded(3),
+            },
+            handle: slider::Handle {
+                shape: slider::HandleShape::Circle { radius: if active { 9. } else { 7. } },
+                background: lit.into(),
+                border_width: 2.,
+                border_color: p.ground,
+            },
+        }
+    });
+    row![
+        container(track).width(Length::Fill).max_width(360),
+        text(format!("{pct}%")).font(theme::ui()).size(14).width(46).align_x(Alignment::End).color(p.muted)
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// "1.4 GB", "820 MB".

@@ -1,0 +1,35 @@
+#!/bin/sh
+# Run only as the desktop user. A process launch is not a secure frame.
+set -eu
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+cd "$XDG_RUNTIME_DIR"
+ready() {
+    read -r pid < tripppin-lock-confirmed || return 1
+    case "$pid" in ''|*[!0-9]*) return 1;; esac
+    [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = "tripppin-deskto" ] || return 1
+    # A stale marker can name a reused PID belonging to another desktop command.
+    [ "$(tr '\000' '\n' < "/proc/$pid/cmdline" 2>/dev/null | sed -n '2p')" = lock ] || return 1
+    inode=$(stat -c %i tripppin-lock.guard 2>/dev/null) || return 1
+    # Linux reports the owner and inode of flock locks in /proc/locks.
+    awk -v pid="$pid" -v inode="$inode" '
+        $2 == "FLOCK" && $3 == "ADVISORY" && $4 == "WRITE" && $5 == pid {
+            n = split($6, parts, ":")
+            if (parts[n] == inode) found = 1
+        }
+        END { exit !found }
+    ' /proc/locks 2>/dev/null
+}
+if [ -f tripppin-lock-confirmed ] && ready; then exit 0; fi
+read -r WAYLAND_DISPLAY < tripppin-display || exit 1
+case "$WAYLAND_DISPLAY" in wayland-[0-9]*) ;; *) exit 1;; esac
+[ -S "$WAYLAND_DISPLAY" ] || exit 1
+export WAYLAND_DISPLAY
+# Keep the client alive when the short-lived ACPI handler exits.
+nohup /usr/bin/tripppin-desktop lock </dev/null >/dev/null 2>&1 &
+i=0
+while [ "$i" -lt 60 ]; do
+    if [ -f tripppin-lock-confirmed ] && ready; then exit 0; fi
+    sleep 0.1
+    i=$((i+1))
+done
+exit 1

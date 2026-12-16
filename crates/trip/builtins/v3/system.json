@@ -1,0 +1,41 @@
+{
+  "title": "System",
+  "kind": "declarative",
+  "w": 8,
+  "h": 4,
+  "permissions": {},
+  "sources": [
+    {
+      "name": "cpu",
+      "cmd": "(grep '^cpu ' /proc/stat; sleep 1; grep '^cpu ' /proc/stat) | awk '{b=$2+$3+$4+$7+$8; t=b+$5+$6; if (n++) c=int(100*(b-pb)/(t-pt)); pb=b; pt=t} END {print c}'",
+      "every_secs": 5
+    },
+    {
+      "name": "mem",
+      "cmd": "awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END {printf \"%d\\n\", 100*(t-a)/t}' /proc/meminfo",
+      "every_secs": 5
+    },
+    {
+      "name": "model",
+      "cmd": "if pgrep llama-server >/dev/null 2>&1; then echo '{\"s\":\"READY\",\"tone\":\"ok\"}'; else echo '{\"s\":\"IDLE\",\"tone\":\"muted\"}'; fi",
+      "every_secs": 10
+    }
+  ],
+  "ui": {
+    "type": "col",
+    "gap": 14,
+    "children": [
+      { "type": "col", "grow": 1, "children": [] },
+      { "type": "bar", "label": "CPU", "value": "$cpu" },
+      { "type": "bar", "label": "Memory", "value": "$mem" },
+      {
+        "type": "row",
+        "align": "center",
+        "children": [
+          { "type": "label", "text": "MODEL", "size": "small", "tone": "muted", "mono": true, "grow": 1 },
+          { "type": "badge", "text": "$model.s", "tone": "$model.tone" }
+        ]
+      }
+    ]
+  }
+}

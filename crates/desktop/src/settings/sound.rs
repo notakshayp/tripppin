@@ -3,8 +3,8 @@
 use super::ui::{self, work};
 use crate::kit::{self, El, Key};
 use crate::theme::Palette;
-use iced::widget::row;
-use iced::{Alignment, Length, Task};
+
+use iced::Task;
 use trip::quiet::{self, Limited};
 use trip::sysx;
 
@@ -127,36 +127,37 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
 
 pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let Some((vol, muted)) = s.data.volume else {
-        return ui::page(if s.loaded { "no sound server found (wpctl)" } else { "reading..." }, vec![], p);
+        return ui::page(if s.loaded { "No sound server found (wpctl)" } else { "Reading…" }, vec![], p);
     };
-    let mute = row![kit::toggle(muted, Msg::Mute, p), ui::value(if muted { "muted" } else { "sound on" }, p)]
-        .spacing(14)
-        .align_y(Alignment::Center);
+    let mute = kit::toggle(muted, Msg::Mute, p);
     let lines = s
         .data
         .sinks
         .iter()
         .map(|k| {
-            ui::line(vec![
-                ui::cell(ui::name(&k.name, "", p), Length::Fill),
-                ui::cell(ui::status(k.default, if k.default { "in use" } else { "" }, p), 110),
-                kit::key(
-                    "Use",
-                    if k.default { Key::Solid } else { Key::Ghost },
-                    (!k.default).then_some(Msg::Use(k.id)),
-                    p,
-                ),
-            ])
+            let action = if k.default {
+                ui::status(true, "Default", p)
+            } else {
+                kit::key("Use", Key::Ghost, Some(Msg::Use(k.id)), p)
+            };
+            ui::device(
+                kit::Icon::Sound,
+                &k.name,
+                if k.default { "Current output" } else { "Available output" },
+                k.default,
+                action,
+                p,
+            )
         })
         .collect();
     ui::page(
         &s.msg,
         vec![
             ui::spec("Output volume", ui::fader(vol, Msg::Volume, if muted { p.dim } else { p.signal }, p), p),
-            ui::spec("Mute", mute, p),
+            ui::setting("Mute audio", "Silence system sounds", mute, p),
             ui::spec(
                 "Output",
-                if s.data.sinks.is_empty() { ui::muted("no outputs listed", p) } else { ui::table(lines, p) },
+                if s.data.sinks.is_empty() { ui::muted("No outputs listed", p) } else { ui::table(lines, p) },
                 p,
             ),
         ],

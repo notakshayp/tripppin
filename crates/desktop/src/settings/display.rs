@@ -251,13 +251,13 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
 pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let bright: El<'_, Msg> = match s.data.brightness {
         Some(b) => ui::fader(b, Msg::Brightness, p.signal, p),
-        None => ui::muted(if s.loaded { "no adjustable screen found" } else { "reading..." }, p),
+        None => ui::muted(if s.loaded { "No adjustable screen found" } else { "Reading…" }, p),
     };
     let cur = SCALES.iter().position(|(_, v)| (v - s.scale).abs() < 0.01).unwrap_or(0);
-    let scale =
-        row![kit::segmented(&SCALES.map(|x| x.0), cur, Msg::Scale, p), ui::muted("bigger text and controls", p),]
-            .spacing(16)
-            .align_y(Alignment::Center);
+    let scale = row![ui::segments(&SCALES.map(|x| x.0), cur, Msg::Scale, p), ui::muted("Text and control size", p),]
+        .spacing(16)
+        .align_y(Alignment::Center)
+        .wrap();
     let mut rows = vec![ui::spec("Brightness", bright, p), ui::spec("Scale", scale, p)];
     if !s.modes.is_empty()
         && let Some(first) = s.data.monitors.first()
@@ -275,7 +275,7 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         rows.push(ui::spec("Resolution", modes.wrap(), p));
     }
     let screens: El<'_, Msg> = if s.data.monitors.is_empty() {
-        ui::muted(if s.loaded { "needs the Tripppin desktop session" } else { "reading..." }, p)
+        ui::muted(if s.loaded { "Needs the Tripppin desktop session" } else { "Reading…" }, p)
     } else {
         let lines = s
             .data
@@ -297,17 +297,19 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let idle = s.idle.unwrap_or_else(trip::idle::load);
     let pos = |c: &[u32], v: u32| c.iter().position(|x| *x == v).unwrap_or(0);
     let saver = row![
-        kit::segmented(&SAVER_LABELS, pos(&trip::idle::SAVER_CHOICES, idle.screensaver), Msg::Saver, p),
-        ui::muted("the logo plays when you stop using the computer", p),
+        ui::segments(&SAVER_LABELS, pos(&trip::idle::SAVER_CHOICES, idle.screensaver), Msg::Saver, p),
+        ui::muted("Play the logo when idle", p),
     ]
     .spacing(16)
-    .align_y(Alignment::Center);
+    .align_y(Alignment::Center)
+    .wrap();
     let lock = row![
-        kit::segmented(&LOCK_LABELS, pos(&trip::idle::LOCK_CHOICES, idle.lock), Msg::LockAfter, p),
-        ui::muted("asks for your password; also before sleep", p),
+        ui::segments(&LOCK_LABELS, pos(&trip::idle::LOCK_CHOICES, idle.lock), Msg::LockAfter, p),
+        ui::muted("Require a password on wake", p),
     ]
     .spacing(16)
-    .align_y(Alignment::Center);
+    .align_y(Alignment::Center)
+    .wrap();
     rows.push(ui::spec("Screensaver after", saver, p));
     rows.push(ui::spec("Lock after", lock, p));
     ui::page(&s.msg, rows, p)

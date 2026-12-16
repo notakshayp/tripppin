@@ -252,7 +252,7 @@ pub fn framed(w: &Win) -> bool {
 
 /// Clients without native controls retain the shell fallback.
 pub fn wants_controls(w: &Win) -> bool {
-    !framed(w) && w.ws > 0 && w.fullscreen != 2 && !is_popup(&w.title)
+    w.floating && !framed(w) && w.ws > 0 && w.fullscreen != 2 && !is_popup(&w.title)
 }
 
 /// The tile under a point, other than `src`, on `ws`.
@@ -429,7 +429,6 @@ impl Focus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     Minimise,
-    Focus,
     Maximise,
     Close,
     Grip,
@@ -439,7 +438,6 @@ impl Act {
     pub fn name(self) -> &'static str {
         match self {
             Act::Minimise => "MINIMISE",
-            Act::Focus => "FOCUS MODE",
             Act::Maximise => "MAXIMISE",
             Act::Close => "CLOSE",
             Act::Grip => "DRAG TO MOVE",
@@ -454,6 +452,7 @@ pub enum Ev {
     Fetched(Option<Box<Fetch>>),
     Poll,
     Pointer(Option<((f32, f32), Option<Win>)>),
+    Address(String, Act),
     Press(Act),
     Native(u32, Act),
     NativeDrop(u32),
@@ -478,7 +477,11 @@ pub enum Ev {
 pub struct Drag {
     pub src: String,
     pub target: Option<String>,
+    pub outer: bool,
+    pub partner: Option<String>,
+    pub origin: Option<(f32, f32)>,
     pub zone: Zone,
+    pub preview: Option<[crate::spring::Spring; 4]>,
     pub started: Instant,
     pub from_ws: i64,
     center_radius: f32,
@@ -499,7 +502,11 @@ impl Drag {
             center_radius: crate::settings::windows::Cfg::load().snap.center_radius(),
             started: Instant::now(),
             target: None,
+            outer: false,
+            partner: None,
+            origin: None,
             zone: Zone::Swap,
+            preview: None,
             edge: 0,
             edge_since: None,
             switched: false,
@@ -803,9 +810,14 @@ impl Wm {
         }
         let mut cmds = Vec::new();
         if let Some(d) = &mut self.drag {
+            if d.origin.is_some_and(|o| (o.0 - c.0).hypot(o.1 - c.1) > 6.) {
+                d.partner = None;
+            }
+            let outside = super::edge::outer(&self.f, c);
             let t = drop_target(&self.f.wins, self.f.ws, &d.src, c);
+            d.outer = outside.is_some();
             let mut edge = edge_of(c, &self.f.mon);
-            if !d.switched && (t.is_some() || edge_ws(&self.f.wins, self.f.ws, edge).is_none()) {
+            if !d.switched && (outside.is_some() || t.is_some() || edge_ws(&self.f.wins, self.f.ws, edge).is_none()) {
                 edge = 0;
             }
             let dwelt = dwell_step(&mut d.edge, &mut d.edge_since, &mut d.switched, edge, now);
@@ -818,6 +830,39 @@ impl Wm {
                     )
                 })
                 .unwrap_or_default();
+            if let Some(zone) = outside {
+                d.zone = zone;
+                let m = self.f.mon;
+                let (w, h) = m.work(0.);
+                let (x, y, width, height) = zone.projection(w, h);
+                d.preview = Some(
+                    [x + m.reserved[0], y + m.reserved[1], width, height]
+                        .map(|v| crate::spring::Spring::with(v, 0.205, 0.94)),
+                );
+                d.target = None;
+                return;
+            }
+            if let Some(w) = t
+                && !super::edge::can_split(w.size, d.zone)
+                && super::edge::tiles(&self.f).count() > 2
+            {
+                d.zone = Zone::Swap;
+            }
+            // Settle the outline only. The actual hit zone follows the pointer immediately.
+            if let Some(w) = t {
+                let (x, y, width, height) = d.zone.projection(w.size.0 as f32, w.size.1 as f32);
+                let rect = [x, y, width, height];
+                if d.target.as_deref() != Some(&w.addr) {
+                    d.preview = Some(rect.map(|v| crate::spring::Spring::with(v, 0.205, 0.94)));
+                } else if let Some(edges) = &mut d.preview {
+                    for (edge, value) in edges.iter_mut().zip(rect) {
+                        edge.to(value);
+                        edge.tick(now);
+                    }
+                }
+            } else {
+                d.preview = None;
+            }
             d.target = t.map(|w| w.addr.clone());
             // Held on the edge long enough: go to that desktop, window and all, and carry on.
             if dwelt && let Some(ws) = dwell_ws(&self.f.wins, self.f.ws, d.edge, &d.src) {
@@ -888,8 +933,14 @@ impl Wm {
 }
 
 pub fn dispatch_all(cmds: &[String]) {
-    for c in cmds {
-        hypr::dispatch(c);
+    // Apply a tile move in one compositor turn. In particular, never
+    // render the temporary parking workspace between detach and reattach.
+    if cmds.len() > 1 && cmds.iter().all(|c| !c.contains([';', '\n', '\r'])) {
+        let _ = hypr::request(&format!("[[BATCH]]dispatch {}", cmds.join(";dispatch ")));
+    } else {
+        for c in cmds {
+            hypr::dispatch(c);
+        }
     }
 }
 
@@ -956,9 +1007,9 @@ mod tests {
             ws: 1,
             ..Default::default()
         }));
-        assert!(wants_controls(&Win { class: "tripppin-desktop".into(), ws: 1, ..Default::default() }));
+        assert!(!wants_controls(&Win { class: "tripppin-desktop".into(), ws: 1, ..Default::default() }));
         assert!(!wants_controls(&Win { title: "Ask quick".into(), ws: 1, ..Default::default() }));
-        assert!(wants_controls(&win("0x1", 1, (0, 0), (1, 1))));
+        assert!(!wants_controls(&win("0x1", 1, (0, 0), (1, 1))));
     }
 
     #[test]
@@ -1000,7 +1051,7 @@ mod tests {
     }
 
     #[test]
-    fn holding_a_grip_drag_on_the_edge_switches_desktop_and_carries_on() {
+    fn holding_a_grip_on_an_outer_edge_reserves_the_whole_side() {
         let mut wm = on_screen(vec![
             win("0xa", 1, (8, 48), (900, 900)),
             win("0xb", 1, (912, 48), (900, 900)),
@@ -1012,19 +1063,11 @@ mod tests {
         wm.pointer((1919.0, 500.0), None, at(0));
         wm.pointer((1919.0, 500.0), None, at(300));
         assert!(wm.pending.is_empty());
-        assert!(wm.drag.as_ref().unwrap().dwell(at(300)) > 0.5);
-        wm.pointer((1919.0, 500.0), None, at(520));
-        assert_eq!(wm.pending, vec!["movetoworkspace 2,address:0xa".to_string()]);
-        assert_eq!((wm.f.ws, wm.drag.as_ref().unwrap().switched), (2, true));
-        // Alone on the new desktop: holding on does not make yet another one.
-        wm.pointer((1919.0, 500.0), None, at(1100));
+        wm.pointer((1919., 500.), None, at(620));
         assert!(wm.pending.is_empty());
-        // Leaving the edge re-arms it; the left edge goes back.
-        wm.pointer((900.0, 500.0), None, at(1200));
-        assert!(!wm.drag.as_ref().unwrap().switched);
-        wm.pointer((0.0, 500.0), None, at(1300));
-        wm.pointer((0.0, 500.0), None, at(1820));
-        assert_eq!(wm.pending, vec!["movetoworkspace 1,address:0xa".to_string()]);
+        let d = wm.drag.as_ref().unwrap();
+        assert!(d.outer);
+        assert_eq!(d.zone, Zone::Right);
     }
 
     #[test]
@@ -1122,7 +1165,7 @@ mod tests {
     fn controls_wait_then_slide_and_leave_after_a_pause() {
         let mut wm = Wm::new();
         let t0 = Instant::now();
-        let wins = vec![win("0x1", 1, (100, 100), (800, 600))];
+        let wins = vec![Win { floating: true, ..win("0x1", 1, (100, 100), (800, 600)) }];
         wm.apply(Fetch { wins, mon: Mon::default(), active: Some("0x1".into()), ws: 1 }, t0);
         assert_eq!(wm.cand.as_deref(), Some("0x1"));
         assert!(!wm.want);

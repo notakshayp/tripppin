@@ -1034,12 +1034,6 @@ fn request_body(
         "return_progress": true,
         "cache_prompt": true
     });
-    if remote.is_none() {
-        let family = Catalog::builtin().ok().and_then(|c| active_tier(&c, &models_dir()).map(|t| t.model.clone()));
-        for (k, v) in sampling(family.as_deref().unwrap_or("")) {
-            body[k] = v.into();
-        }
-    }
     if let Some(tools) = tools {
         body["tools"] = tools.clone();
         // "required": every turn is a tool call (talking to the person is the `reply` tool),
@@ -1062,6 +1056,88 @@ fn request_body(
         }
     }
     body
+}
+
+/// Only an opted-in local template, in single required-call mode. Keep the
+/// reminder out of saved history and never edit tool results or system rules.
+fn local_settings(body: &mut serde_json::Value, tier: Option<&Tier>) -> bool {
+    for (key, value) in sampling(tier.map_or("", |t| &t.model)) {
+        body[key] = value.into();
+    }
+    if !tier.is_some_and(|t| t.direct_tool_calls)
+        || body["tool_choice"] != "required"
+        || body["parallel_tool_calls"] != false
+        || !body["tools"].as_array().is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == "reply"))
+    {
+        return false;
+    }
+    let messages = body["messages"].as_array_mut().expect("request_body always supplies messages");
+    const GUIDE: &str = "Use one function call now. For an answer, put it directly in the reply function. It only displays text, even when no tools were requested. No analysis or preamble.";
+    if let Some(last) = messages.last_mut()
+        && last["role"] == "user"
+        && let Some(serde_json::Value::String(content)) = last.get_mut("content")
+    {
+        content.push_str("\n\n");
+        content.push_str(GUIDE);
+    }
+    true
+}
+
+/// Retry before dispatch, never on elapsed time or on reasoning deltas.
+#[derive(Debug)]
+pub(crate) struct InvalidDraft;
+
+impl std::fmt::Display for InvalidDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The local model could not finish a valid reply after retrying. Try rephrasing the request.")
+    }
+}
+
+impl std::error::Error for InvalidDraft {}
+
+// Qwen can start its template over inside the final message. Discard
+// that draft instead of showing the private prefix or parsing text as a call.
+fn restarted_reply(text: &str, calls: &[ToolCall]) -> bool {
+    fn nested(s: &str) -> bool {
+        s.split("</think>").skip(1).any(|rest| {
+            rest.trim_start()
+                .strip_prefix("<tool_call>")
+                .and_then(|s| s.trim_start().strip_prefix("<function=reply>"))
+                .is_some_and(|s| s.trim_start().starts_with("<parameter=message>"))
+        })
+    }
+    match calls {
+        [] => nested(text),
+        [call] if call.name == "reply" => serde_json::from_str::<serde_json::Value>(&call.arguments)
+            .is_ok_and(|v| v["message"].as_str().is_some_and(nested)),
+        _ => false,
+    }
+}
+
+fn repeating_prose(text: &str) -> bool {
+    // Compare the latest 48 phrases with a bounded window. A repeated
+    // heading or a single quotation should not be enough to cause a retry.
+    let words: Vec<_> = text
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .take(256)
+        .map(str::to_lowercase)
+        .collect();
+    if words.len() < 64 {
+        return false;
+    }
+    let mut seen = std::collections::HashMap::new();
+    let mut repeated = 0;
+    let mut third = 0;
+    for (i, phrase) in words.windows(5).enumerate().rev() {
+        let count = seen.entry(phrase).or_insert(0);
+        if i < 48 {
+            repeated += usize::from(*count >= 1);
+            third += usize::from(*count >= 2);
+        }
+        *count += 1;
+    }
+    repeated >= 24 && third >= 8
 }
 
 /// Tries this many times in all when the server is busy (429, 5xx, a dropped connection).
@@ -1168,7 +1244,11 @@ fn stream_once(
     on_event: &mut impl FnMut(Event),
 ) -> Result<Reply> {
     let remote = endpoint();
-    let body = request_body(messages, tools, tool_choice, max_tokens, remote.as_ref());
+    let mut body = request_body(messages, tools, tool_choice, max_tokens, remote.as_ref());
+    let guard = remote.is_none() && {
+        let catalog = Catalog::builtin().ok();
+        local_settings(&mut body, catalog.as_ref().and_then(|c| active_tier(c, &models_dir())))
+    };
     let url = match &remote {
         Some(e) => format!("{}/chat/completions", e.url),
         None => format!("http://127.0.0.1:{PORT}/v1/chat/completions"),
@@ -1275,8 +1355,11 @@ fn stream_once(
         }
         if let Some(piece) = piece {
             pieces += 1;
-            on_event(Event::Text(&piece));
             text.push_str(&piece);
+            if guard && calls.is_empty() && pieces.is_multiple_of(16) && repeating_prose(&text) {
+                return Err(InvalidDraft.into());
+            }
+            on_event(Event::Text(&piece));
         }
         if called {
             pieces += 1;
@@ -1284,6 +1367,9 @@ fn stream_once(
     }
     if !finished && !cancelled && remote.is_none() && !cut_off && usage.tokens_per_sec == 0.0 {
         return Err(Dropped.into());
+    }
+    if guard && !cancelled && !cut_off && restarted_reply(&text, &calls) {
+        return Err(InvalidDraft.into());
     }
     let measured =
         first.map_or(0.0, |t: Duration| f64::from(pieces) / start.elapsed().saturating_sub(t).as_secs_f64().max(0.001));
@@ -1654,6 +1740,59 @@ mod tests {
             parse_props(&serde_json::json!({"default_generation_settings":{"n_ctx":16384}})).tier(),
             Harness::Small
         );
+    }
+
+    #[test]
+    fn nested_reply_is_not_an_action_or_an_answer() {
+        let raw = "draft</think>\n\n<tool_call>\n<function=reply>\n<parameter=message>draft";
+        let mut call = ToolCall {
+            name: "reply".into(),
+            arguments: serde_json::json!({"message": raw}).to_string(),
+            ..Default::default()
+        };
+        assert!(restarted_reply(raw, &[]));
+        assert!(restarted_reply("", std::slice::from_ref(&call)));
+        call.name = "write".into();
+        assert!(!restarted_reply("", &[call]));
+        assert!(!restarted_reply("Here is a tag: <tool_call>", &[]));
+    }
+
+    #[test]
+    fn preamble_detector_requires_sustained_recurrence() {
+        let sentence = "I should start over and write a shorter list of names. ";
+        assert!(!repeating_prose(&sentence.repeat(2)));
+        assert!(repeating_prose(&sentence.repeat(8)));
+        assert!(repeating_prose(&"same phrase! ".repeat(70)));
+        let progress = (1..=1500).map(|i| format!("Step {i} checks column {i}. ")).collect::<String>();
+        assert!(!repeating_prose(&progress));
+        assert!(!repeating_prose(&(sentence.repeat(8) + &progress)));
+    }
+
+    #[test]
+    fn direct_calls_only_for_opted_in_local_required_turns() {
+        let catalog = Catalog::builtin().unwrap();
+        let msgs = vec![Message::user("What is my local IP?")];
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "reply"}}]);
+        for tier in &catalog.tiers {
+            for choice in [("required", false), ("auto", true), ("required", true), ("auto", false)] {
+                let mut body = request_body(&msgs, Some(&tools), choice, 8192, None);
+                let before = body["messages"].clone();
+                let guided = local_settings(&mut body, Some(tier));
+                let expected =
+                    matches!(tier.model.as_str(), "Qwen3.5 2B" | "Qwen3.5 4B") && choice == ("required", false);
+                assert_eq!(guided, expected, "{}", tier.model);
+                assert_eq!(body["messages"] != before, expected);
+                assert_eq!(body["max_tokens"], 8192);
+                assert_eq!(body["tools"], tools);
+            }
+        }
+        assert_eq!(msgs[0].0["content"], "What is my local IP?");
+        let tier = catalog.tiers.iter().find(|t| t.direct_tool_calls).unwrap();
+        let mut plain = request_body(&msgs, None, ("required", false), 4096, None);
+        assert!(!local_settings(&mut plain, Some(tier)));
+        let mut result = request_body(&[Message::tool("a", "result")], Some(&tools), ("required", false), 4096, None);
+        assert!(local_settings(&mut result, Some(tier)));
+        assert_eq!(result["messages"][0]["content"], "result");
     }
 
     #[test]

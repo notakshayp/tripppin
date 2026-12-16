@@ -39,24 +39,12 @@ const WIDGET_TITLE: &str = "NEW WIDGET";
 const WIDGET_ASK: &str = "The person's request: ";
 /// Hidden in front of the first message of a widget chat. It matches `widget_create` in the
 /// agent's tools (trip/src/tools.rs) and the formats in trip/src/widgetspec.rs and widgetjs.rs.
-const WIDGET_BRIEF: &str = "[widget mode] You are creating a native desktop widget with the widget_create tool (widget_update \
-changes one that exists). Prefer kind declarative: JSON only, no code. Fields: title (letters, numbers, spaces, dashes, up to \
-32 characters), w and h (40 px cells, w 2 to 16, h 2 to 12), sources, ui, optional state and permissions. sources are \
-[{name, cmd | fetch | builtin, every_secs, format, path}]: cmd is ONE busybox shell line that prints a value and exits (no \
-installs, sudo or loops); fetch is an https URL whose host you also list in permissions.net; builtin time gives hhmm, hh, mm, \
-weekday, day, month, year, date. Test every command with exec first and fix it until the output is what the ui expects; for web \
-data test the URL with curl -fsS -m 8. ui is a tree of nodes {type, ...}: col and row (children, gap, align), label (text, size \
-small|body|big|huge, tone text|muted|dim|signal|ok|warn|bad, mono), metric (label, value, unit), badge (text, tone), bar (label, \
-value, max), cells (value, max, count), spark (values), line_chart (values, height, unit), list (items, template, max), button \
-(text, on_press), input (bind, placeholder, on_submit), select (bind, options); any node may have grow: 1. Text binds data with \
-$source or $source.field (inside a list: $item, $index; $state.key for state). Actions: {do: refresh|run|open|set_state, ...}. \
-Use kind script ONLY for custom logic or drawing: script is JavaScript defining render(state, data) that returns a ui tree or \
-{canvas: {w, h, cmds}} (rect, circle, line, path, text) and optionally update(state, event); no DOM, no network, 50 ms and 8 MB \
-limits. Lead with one primary value or action, one short supporting line and a small chart only if useful. Use \
-sentence case, Inter, 8-12 px gaps, spare space, no nested cards, no repeated title, no frames, shadows or decorative badges. \
-Keep controls compact and labels readable when resized. Use mono only for code. The host applies one accent and follows \
-light and dark, so never set colours except by tone. If widget_create returns an error, it names what to fix: fix and call again. \
-Call widget_create once it works, then reply with one short line about what the widget shows. ";
+const WIDGET_BRIEF: &str = "[widget mode] Use widget_create for new widgets or widget_read and widget_update for repairs. \
+The widget design skill is supplied with this request. Follow its full design guidance and use the \
+widget_create schema for the exact fields. Prefer declarative JSON. Use one primary value, \
+Inter typography, sentence case, 8–12 px gaps, no nested cards, and host light and dark colors. \
+Use finite sources and sensible refresh intervals. Inspect the returned check once, correct \
+reported errors up to twice, then reply briefly.\n";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Status {
@@ -137,12 +125,12 @@ impl Item {
     }
 
     /// The texts the selectable widgets show.
-    fn texts(&self) -> (String, String) {
+    fn texts(&self) -> (&str, String) {
         match &self.kind {
-            Kind::You(s) | Kind::Text(s) | Kind::Note(s) | Kind::Error(s) => (s.clone(), String::new()),
-            Kind::Thinking(th) if th.open => (th.text.trim().to_string(), String::new()),
+            Kind::You(s) | Kind::Text(s) | Kind::Note(s) | Kind::Error(s) => (s.as_str(), String::new()),
+            Kind::Thinking(th) if th.open => (th.text.trim(), String::new()),
             Kind::Tool(t) if t.expanded => {
-                let full = if t.full.trim() == t.detail.trim() { String::new() } else { t.full.clone() };
+                let full = if t.full.trim() == t.detail.trim() { "" } else { t.full.as_str() };
                 let lines: Vec<&str> = t.output.lines().collect();
                 (full, lines[lines.len().saturating_sub(OUTPUT_LINES)..].join("\n"))
             }
@@ -155,7 +143,7 @@ impl Item {
         let (a, b) = self.texts();
         let stamp = (a.len(), b.len());
         if stamp != self.stamp {
-            self.sel = [text_editor::Content::with_text(&a), text_editor::Content::with_text(&b)];
+            self.sel = [text_editor::Content::with_text(a), text_editor::Content::with_text(&b)];
             self.md = parse_md(&self.kind);
             self.stamp = stamp;
         }
@@ -198,6 +186,7 @@ pub enum Ev {
 
 struct Tab {
     id: u64,
+    away_from_bottom: bool,
     session: Option<Session>,
     paused: bool,
     control_pending: bool,
@@ -217,6 +206,7 @@ struct Tab {
     /// The note for "deny, do this instead", while it is being written.
     instead: Option<String>,
     born: Spring,
+    focus: Spring,
     /// A widget chat that has not sent its first message (which carries the hidden brief).
     widget_first: bool,
     widget: bool,
@@ -234,6 +224,7 @@ impl Tab {
         born.to(1.0);
         Tab {
             id,
+            away_from_bottom: false,
             session: None,
             paused: false,
             control_pending: false,
@@ -251,6 +242,7 @@ impl Tab {
             pending: None,
             instead: None,
             born,
+            focus: Spring::new(0.0),
             widget_first: false,
             widget: false,
             step_at: None,
@@ -323,12 +315,15 @@ impl Tab {
     }
 
     fn moving(&self) -> bool {
-        self.born.moving() || self.items.iter().any(|i| i.born.moving())
+        self.born.moving() || self.focus.moving() || self.items.iter().any(|i| i.born.moving())
     }
 
     fn tick(&mut self, now: Instant) {
         if self.born.moving() {
             self.born.tick(now);
+        }
+        if self.focus.moving() {
+            self.focus.tick(now);
         }
         for i in self.items.iter_mut().filter(|i| i.born.moving()) {
             i.born.tick(now);
@@ -415,6 +410,9 @@ impl Tab {
                         t.full = full;
                     }
                     return;
+                }
+                if !matches!(self.items.last().map(|i| &i.kind), Some(Kind::Tool(_))) {
+                    self.expanded_groups.insert(self.items.len());
                 }
                 self.items.push(Item::new(Kind::Tool(ToolRow {
                     label,
@@ -600,6 +598,11 @@ pub struct Trace {
 }
 
 impl Trace {
+    /// Each selected run is a separate document, even when its viewport is reused.
+    pub fn start_of_run(&self) -> Task<Msg> {
+        iced::widget::operation::snap_to(scroll_id(self.tab.id), scrollable::RelativeOffset { x: None, y: Some(0.) })
+    }
+
     /// From a run file's JSON lines; `running` while tripd still works on it.
     pub fn from_lines(lines: &[String], running: bool) -> Self {
         let (_tx, rx) = channel();
@@ -650,6 +653,11 @@ impl Trace {
     /// Opens rows, selects and copies; the rest of Ask's messages mean nothing here.
     pub fn update(&mut self, m: Msg) -> Task<Msg> {
         match m {
+            Msg::Scrolled(_, away) => self.tab.away_from_bottom = away,
+            Msg::ScrollBottom => {
+                self.tab.away_from_bottom = false;
+                return follow_latest(self.tab.id);
+            }
             Msg::Activity(i) => self.tab.toggle_group(i),
             Msg::Toggle(i) => match self.tab.items.get_mut(i).map(|x| &mut x.kind) {
                 Some(Kind::Tool(t)) => t.expanded = !t.expanded,
@@ -657,6 +665,9 @@ impl Trace {
                 _ => {}
             },
             Msg::Sel(i, slot, action) => {
+                if let text_editor::Action::Scroll { lines } = action {
+                    return forward_text_scroll(self.tab.id, lines);
+                }
                 if !action.is_edit()
                     && let Some(it) = self.tab.items.get_mut(i)
                 {
@@ -764,6 +775,11 @@ impl Ui for AgentUi {
 pub enum Msg {
     Look(Mode),
     Select(usize),
+    TabGrab(usize),
+    TabMove(usize, f32, f32),
+    TabRelease,
+    Scrolled(u64, bool),
+    ScrollBottom,
     New,
     Close(usize),
     CloseActive,
@@ -796,17 +812,16 @@ pub enum Msg {
     /// tripd gave a new chat its id.
     Started(u64, String),
     Frame(Instant),
+    /// Local, deterministic streaming fixture for visual scroll testing.
+    StreamDemo,
     Dictate,
     /// A pill from the dictation (only the words matter here).
     Dictated(trip::dictate::Pill),
     Focus(bool),
-    /// Ctrl Shift F: in or out of focus mode.
-    FocusToggle,
     Win(kit::Win),
     /// Shows or hides the plan and memory panel.
     Side(bool),
-    /// Enters or leaves focus mode.
-    FocusMode(bool),
+    ExpandInline,
     ModelSettings,
     /// Opens (or closes) the model list over the composer.
     PickOpen,
@@ -897,6 +912,7 @@ pub struct Ask {
     mode: Mode,
     tabs: Vec<Tab>,
     active: usize,
+    dragging: Option<u64>,
     next_id: u64,
     /// (label, runs on this computer), refreshed when a request starts or ends.
     model: (String, bool),
@@ -907,9 +923,8 @@ pub struct Ask {
     win_focus: bool,
     /// The last frame's time, for the working indicator.
     now: Instant,
-    /// Focus mode: only the conversation and the composer, in a readable column the full
-    /// height of the window (Ctrl Shift F or the FOCUS key; Esc or LEAVE to go back).
-    focus_mode: bool,
+    /// Compact presentation for a fresh quick launch.
+    inline: bool,
     /// `None` hides when the active tab has no plan and reveals on wide screens once a plan starts.
     side_open: Option<bool>,
     hist: Option<Hist>,
@@ -1009,7 +1024,9 @@ pub fn run(
     quick: bool,
     draft: Option<String>,
 ) -> anyhow::Result<()> {
-    let singleton = std::env::var_os("TRIPPPIN_ASK_DEMO").is_none() && crate::shot::target().is_none();
+    let singleton = std::env::var_os("TRIPPPIN_ASK_DEMO").is_none()
+        && std::env::var_os("TRIPPPIN_ASK_STREAM_DEMO").is_none()
+        && crate::shot::target().is_none();
     if singleton
         && hand_off(&LaunchReq { quick, draft: draft.clone(), prompt: prompt.clone(), widget, chat: chat.clone() })?
     {
@@ -1028,6 +1045,7 @@ pub fn run(
             } else {
                 tasks.push(a.apply_launch(widget, text, quick, draft.clone()));
             }
+            tasks.push(follow_latest(a.tabs[a.active].id));
             a.remember_tabs();
             a.sync();
             (a, Task::batch(tasks))
@@ -1060,16 +1078,19 @@ impl Ask {
             mode: Mode::load(),
             tabs: Vec::new(),
             active: 0,
-            next_id: 1,
+            dragging: None,
+            next_id: 0,
             model: trip::models::model_label(),
             has_model: trip::models::has_model(),
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
             now: Instant::now(),
-            focus_mode: false,
+            inline: false,
             side_open: None,
             hist: None,
-            remember: std::env::var_os("TRIPPPIN_ASK_DEMO").is_none() && crate::shot::target().is_none(),
+            remember: std::env::var_os("TRIPPPIN_ASK_DEMO").is_none()
+                && std::env::var_os("TRIPPPIN_ASK_STREAM_DEMO").is_none()
+                && crate::shot::target().is_none(),
             remembered: String::new(),
         };
         if a.remember {
@@ -1078,8 +1099,28 @@ impl Ask {
                 bus().tx.unbounded_send(Msg::Dictated(p)).is_ok()
             });
         }
+        if std::env::var_os("TRIPPPIN_ASK_STREAM_DEMO").is_some() {
+            let id = a.id();
+            let mut t = Tab::new(id);
+            t.title = "Scroll test".into();
+            t.running = true;
+            t.waiting = "Writing".into();
+            t.items.push(Item::old(Kind::You("Write a long numbered report.".into())));
+            let initial = (1..=30)
+                .map(|n| {
+                    format!("Section {n:03} · This paragraph remains in place while new text arrives below it.\n\n")
+                })
+                .collect::<String>();
+            t.items.push(Item::old(Kind::Text(initial)));
+            a.tabs.push(t);
+            a.sync();
+            return a;
+        }
         if std::env::var_os("TRIPPPIN_ASK_DEMO").is_some() {
             a.demo();
+            if let Some(t) = a.tabs.get_mut(a.active) {
+                t.focus.set(1.0);
+            }
             return a;
         }
         // Only the chats that were open when this window last changed; the rest are in History.
@@ -1112,6 +1153,9 @@ impl Ask {
             if a.tabs[i].session.as_ref().is_some_and(|s| live.contains(&s.id)) {
                 a.attach(i);
             }
+        }
+        if let Some(t) = a.tabs.get_mut(a.active) {
+            t.focus.set(1.0);
         }
         a
     }
@@ -1163,10 +1207,10 @@ impl Ask {
 
     /// Opens a saved chat in a tab, or goes to the tab that already has it.
     fn open_chat(&mut self, sid: &str) {
+        self.inline = false;
         self.hist = None;
         self.pop = None;
         self.side_open = None;
-        self.focus_mode = false;
         if let Some(i) = self.tabs.iter().position(|t| t.session.as_ref().is_some_and(|s| s.id == sid)) {
             self.active = i;
             return;
@@ -1314,35 +1358,38 @@ impl Ask {
     }
 
     fn show_side(&self, narrow: bool, t: &Tab) -> bool {
-        if t.plan.is_empty() {
+        // On narrow screens the pane replaces the conversation. Keep approvals visible.
+        if narrow && t.pending.is_some() {
             return false;
         }
+        // Completed and reopened conversations keep their reading width by default.
+        // The pane remains available explicitly for plans and context usage.
         match self.side_open {
             Some(v) => v,
-            None => !narrow && !t.plan.is_empty(),
+            None => !narrow && t.running && t.plan.iter().any(|s| !s.settled()),
         }
     }
 
     fn apply_launch(&mut self, widget: bool, prompt: Option<String>, quick: bool, draft: Option<String>) -> Task<Msg> {
+        // Quick launches reuse only an empty tab. Existing conversations remain available
+        // through the full Ask view and are never replaced.
+        self.inline = quick && !widget;
         if widget || prompt.is_some() || quick || draft.is_some() {
             self.hist = None;
             self.pop = None;
-            self.focus_mode = false;
             self.side_open = None;
-            if widget {
-                self.new_tab();
-            } else {
-                self.fresh_prompt();
-            }
+            self.fresh_prompt();
             if widget {
                 self.widget_tab();
             }
         }
         if let Some(text) = draft {
             self.tabs[self.active].draft = text;
-            self.tabs[self.active]
-                .items
-                .push(Item::old(Kind::Note("Review the voice request below. Press Send to run it.".into())));
+            if !widget {
+                self.tabs[self.active]
+                    .items
+                    .push(Item::old(Kind::Note("Review the voice request below. Press Send to run it.".into())));
+            }
             return Task::none();
         }
         if let Some(text) = prompt {
@@ -1435,17 +1482,72 @@ impl Ask {
 }
 
 fn update(a: &mut Ask, m: Msg) -> Task<Msg> {
-    let quiet = matches!(m, Msg::Frame(_) | Msg::Look(_) | Msg::Sel(..));
+    let quiet = matches!(
+        m,
+        Msg::Scrolled(..) | Msg::ScrollBottom | Msg::Frame(_) | Msg::Look(_) | Msg::Sel(..) | Msg::TabMove(..)
+    );
+    let previous = a.tabs[a.active].id;
+    let follow_event =
+        matches!(&m, Msg::Agent(id, _) | Msg::Done(id, ..) if *id == previous) || matches!(&m, Msg::StreamDemo);
+    let changed = match &m {
+        Msg::Agent(id, _) => Some(*id),
+        Msg::StreamDemo => Some(previous),
+        _ => None,
+    };
     let task = step(a, m);
+    let active = &a.tabs[a.active];
+    let task = if !active.away_from_bottom && (follow_event || previous != active.id) {
+        Task::batch([task, follow_latest(active.id)])
+    } else {
+        task
+    };
+    for (i, t) in a.tabs.iter_mut().enumerate() {
+        t.focus.to(if i == a.active { 1.0 } else { 0.0 });
+    }
     if !quiet {
-        a.sync();
-        a.remember_tabs();
+        if let Some(id) = changed {
+            if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id) {
+                t.sync();
+            }
+        } else {
+            a.sync();
+            a.remember_tabs();
+        }
     }
     task
 }
 
 fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
     match m {
+        Msg::TabGrab(i) if i < a.tabs.len() => {
+            a.dragging = Some(a.tabs[i].id);
+            return step(a, Msg::Select(i));
+        }
+        Msg::TabGrab(_) => {}
+        Msg::TabRelease => a.dragging = None,
+        Msg::Scrolled(id, away) => {
+            if let Some(t) = a.tabs.iter_mut().find(|t| t.id == id) {
+                t.away_from_bottom = away;
+            }
+        }
+        Msg::ScrollBottom => {
+            let t = &mut a.tabs[a.active];
+            t.away_from_bottom = false;
+            return follow_latest(t.id);
+        }
+        Msg::TabMove(to, x, width) => {
+            if let Some(id) = a.dragging
+                && let Some(from) = a.tabs.iter().position(|t| t.id == id)
+                && to < a.tabs.len()
+                && ((from < to && x > width * 0.5) || (from > to && x < width * 0.5))
+            {
+                let active_id = a.tabs[a.active].id;
+                let tab = a.tabs.remove(from);
+                a.tabs.insert(to, tab);
+                a.active = a.tabs.iter().position(|t| t.id == active_id).unwrap_or(to);
+                a.remember_tabs();
+            }
+        }
         Msg::Select(i) if i < a.tabs.len() => {
             a.active = i;
             a.side_open = None;
@@ -1564,6 +1666,20 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
             a.model = trip::models::model_label();
             a.has_model = trip::models::has_model();
         }
+        Msg::StreamDemo => {
+            let t = &mut a.tabs[a.active];
+            if t.running {
+                let n = t.since.elapsed().as_secs() + 30;
+                if n <= 120 {
+                    t.apply(Ev::Text(format!(
+                        "Section {n:03} · This paragraph remains in place while new text arrives below it.\n\n"
+                    )));
+                } else {
+                    t.running = false;
+                    t.done = true;
+                }
+            }
+        }
         Msg::Frame(now) => {
             a.now = now;
             a.tabs.iter_mut().for_each(|t| t.tick(now));
@@ -1654,15 +1770,8 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
             a.hist = None;
             return iced::widget::operation::focus(COMPOSER);
         }
-        Msg::Win(kit::Win::Escape) if a.focus_mode => {
-            a.focus_mode = false;
-            return iced::widget::operation::focus(COMPOSER);
-        }
-        Msg::FocusToggle => return step(a, Msg::FocusMode(!a.focus_mode)),
-        Msg::FocusMode(on) => {
-            a.focus_mode = on;
-            a.hist = None;
-            a.pop = None;
+        Msg::ExpandInline => {
+            a.inline = false;
             return iced::widget::operation::focus(COMPOSER);
         }
         Msg::Win(w) => return kit::win_task(w),
@@ -1780,6 +1889,9 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
         }
         Msg::Shot(s) => return crate::shot::save(s),
         Msg::Sel(i, slot, action) => {
+            if let text_editor::Action::Scroll { lines } = action {
+                return forward_text_scroll(a.tabs[a.active].id, lines);
+            }
             // Selecting and copying only; typing never changes a reply.
             if !action.is_edit()
                 && let Some(it) = a.tabs[a.active].items.get_mut(i)
@@ -1805,7 +1917,9 @@ fn step(a: &mut Ask, m: Msg) -> Task<Msg> {
 
 fn subscription(a: &Ask) -> Subscription<Msg> {
     let keys = iced::event::listen_with(|e, status, _| match e {
-        // The composer keeps Esc for itself; it still leaves focus mode (and closes the lists).
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => Some(Msg::TabRelease),
+        iced::Event::Window(window::Event::Unfocused) => Some(Msg::TabRelease),
+        // The composer keeps Esc for itself; it still closes the lists.
         // An Esc nothing took comes through `kit::win_events`.
         iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::Escape),
@@ -1816,7 +1930,6 @@ fn subscription(a: &Ask) -> Subscription<Msg> {
                 keyboard::Key::Character("t") => Some(Msg::New),
                 keyboard::Key::Character("w") => Some(Msg::CloseActive),
                 keyboard::Key::Character("h") => Some(Msg::HistOpen),
-                keyboard::Key::Character("f" | "F") if modifiers.shift() => Some(Msg::FocusToggle),
                 keyboard::Key::Named(keyboard::key::Named::Tab) => Some(Msg::Next),
                 _ => None,
             }
@@ -1834,11 +1947,14 @@ fn subscription(a: &Ask) -> Subscription<Msg> {
     if a.animating() {
         subs.push(window::frames().map(Msg::Frame));
     }
-    // The working indicator: about 30 frames a second while the open chat works, none when
-    // it is idle or waiting on the person.
+    // The status clock only needs a tick each second.
     let t = &a.tabs[a.active];
     if t.running && t.pending.is_none() {
-        subs.push(iced::time::every(Duration::from_millis(33)).map(Msg::Frame));
+        if std::env::var_os("TRIPPPIN_ASK_STREAM_DEMO").is_some() {
+            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Msg::StreamDemo));
+        } else {
+            subs.push(iced::time::every(Duration::from_secs(1)).map(Msg::Frame));
+        }
     }
     Subscription::batch(subs)
 }
@@ -1852,89 +1968,84 @@ const COMPACT_AT: f32 = 640.0;
 
 fn view(a: &Ask) -> El<'_, Msg> {
     let p = a.mode.palette();
-    kit::frame("Ask", kit::Icon::Spark, app_content(a), Msg::Win, p)
+    if a.inline {
+        return inline_view(a, p);
+    }
+    kit::frame("Ask", kit::Icon::Ask, app_content(a), Msg::Win, p)
+}
+
+/// A quick prompt shares the active tab and all of its controls with the full Ask window.
+fn inline_view<'a>(a: &'a Ask, p: &'static Palette) -> El<'a, Msg> {
+    let t = &a.tabs[a.active];
+    let expand = move || {
+        button(
+            row![kit::icon(kit::Icon::Maximise, 14.0, p.muted), text("Open Ask").font(ui()).size(13).color(p.muted)]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        )
+        .padding(Padding::from([6, 10]))
+        .style(move |_, s| button::Style {
+            background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
+            border: iced::border::rounded(8),
+            ..Default::default()
+        })
+        .on_press(Msg::ExpandInline)
+    };
+    let body = iced::widget::responsive(move |size| {
+        kit::set_layout(size.width < COMPACT_AT, size.width < COMPACT_AT);
+        let content: El<'_, Msg> = if t.items.is_empty() && !t.running {
+            column![
+                row![Space::new().width(Length::Fill), expand()],
+                Space::new().height(Length::Fill),
+                empty_heading(p, t.widget),
+                notice_and_composer(a, size.width.min(READING_WIDTH), p),
+                Space::new().height(Length::Fill),
+            ]
+            .spacing(10)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .max_width(READING_WIDTH)
+            .into()
+        } else {
+            column![
+                row![Space::new().width(Length::Fill), expand()],
+                conversation(t, a.now, true, p),
+                notice_and_composer(a, size.width.min(READING_WIDTH), p)
+            ]
+            .spacing(10)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .max_width(READING_WIDTH)
+            .into()
+        };
+        container(content)
+            .padding(Padding::from([10, 16]))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .into()
+    });
+    let base: El<'_, Msg> = container(body)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })
+        .into();
+    overlays(a, base, p)
 }
 
 fn app_content(a: &Ask) -> El<'_, Msg> {
     let p = a.mode.palette();
     iced::widget::responsive(move |size| {
-        if kit::is_tiny(size) { kit::tiny(kit::Icon::Spark, "Ask", Msg::Win, p) } else { full_view(a) }
+        if kit::is_tiny(size) { kit::tiny(kit::Icon::Ask, "Ask", Msg::Win, p) } else { full_view(a) }
     })
     .into()
 }
 
-/// The widest the conversation gets in focus mode: a comfortable line of text.
-const FOCUS_W: f32 = 820.0;
-
-/// Focus mode: a slim bar to leave by, then the conversation and the composer in one centred
-/// column the full height of the window. No tabs, plan pane or hints.
-fn focus_view(a: &Ask) -> El<'_, Msg> {
-    let p = a.mode.palette();
-    let t = &a.tabs[a.active];
-    let leave = button(
-        container(
-            row![
-                kit::icon(kit::Icon::Restore, 13.0, p.signal),
-                kit::mono("LEAVE FOCUS · ESC", crate::theme::T_LABEL, p.text)
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        )
-        .padding(Padding::from([0, 14]))
-        .center_y(Length::Fill),
-    )
-    .height(Length::Fill)
-    .padding(0)
-    .style(move |_, s| button::Style {
-        background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
-        border: Border {
-            color: if matches!(s, button::Status::Hovered | button::Status::Pressed) {
-                p.line_strong
-            } else {
-                Color::TRANSPARENT
-            },
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    })
-    .on_press(Msg::FocusMode(false));
-    let title = if t.title.is_empty() { "NEW CHAT".to_string() } else { short_title(&t.title) };
-    let bar = container(
-        row![
-            leave,
-            kit::vrule(p.line),
-            container(kit::mono(title, crate::theme::T_LABEL, p.muted))
-                .padding(Padding::from([0, 14]))
-                .center_y(Length::Fill),
-            Space::new().width(Length::Fill),
-        ]
-        .height(Length::Fill),
-    )
-    .height(32);
-    let body = iced::widget::responsive(move |size| {
-        let w = size.width.min(FOCUS_W);
-        kit::set_layout(w < COMPACT_AT, w < COMPACT_AT);
-        let pad = if w < COMPACT_AT { 14.0 } else { 28.0 };
-        let column = column![conversation(t, a.now, true, p), notice_and_composer(a, w, p)]
-            .spacing(22)
-            .padding(Padding { top: pad, right: pad, bottom: 16.0, left: pad })
-            .max_width(FOCUS_W)
-            .height(Length::Fill);
-        container(column).center_x(Length::Fill).height(Length::Fill).into()
-    });
-    container(column![bar, kit::rule(p.line), body])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
-        .into()
-}
+/// Limit the reading column on wide displays.
+const READING_WIDTH: f32 = 820.0;
 
 fn full_view(a: &Ask) -> El<'_, Msg> {
     let p = a.mode.palette();
-    if a.focus_mode {
-        return focus_view(a);
-    }
     let t = &a.tabs[a.active];
     let body = iced::widget::responsive(move |size| {
         let narrow = size.width < SIDE_AT;
@@ -1948,36 +2059,50 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
         let show_side = a.show_side(narrow, t);
         let main_w = if show_side && !narrow { size.width - 300.0 } else { size.width };
         // Keep the first prompt within reach. Active conversations still scroll independently.
-        let main: El<'_, Msg> = if t.items.is_empty() && !t.running && !show_side {
-            container(container(notice_and_composer(a, main_w.min(FOCUS_W), p)).max_width(FOCUS_W))
-                .padding(pad)
-                .center(Length::Fill)
-                .into()
-        } else {
-            container(
-                column![conversation(t, a.now, !show_side, p), notice_and_composer(a, main_w, p)]
-                    .spacing(22)
-                    .width(Length::Fill)
-                    .max_width(FOCUS_W),
-            )
-            .padding(pad)
+        let content: El<'_, Msg> = if t.items.is_empty() && !t.running {
+            column![
+                Space::new().height(Length::Fill),
+                empty_heading(p, t.widget),
+                notice_and_composer(a, main_w, p),
+                Space::new().height(Length::Fill),
+            ]
+            .spacing(18)
             .width(Length::Fill)
-            .center_x(Length::Fill)
+            .height(Length::Fill)
             .into()
-        };
-        let inner: El<'_, Msg> = if narrow {
-            if show_side { sidebar(t, Length::Fill, p) } else { main }
-        } else if show_side {
-            row![main, kit::vrule(p.line_strong), sidebar(t, Length::Fixed(300.0), p)].into()
         } else {
-            main
+            column![conversation(t, a.now, !show_side, p), notice_and_composer(a, main_w, p)]
+                .spacing(18)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
         };
-        column![].push(tab_bar(a, narrow, p)).push(kit::rule(p.line)).push(container(inner).height(Length::Fill)).into()
+        let main: El<'_, Msg> =
+            container(container(content).width(Length::Fill).height(Length::Fill).max_width(READING_WIDTH))
+                .padding(pad)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .into();
+        // Keep the scrollable at the same tree position when a plan arrives.
+        // Replacing the main container with a row destroys its scroll offset.
+        let inner: El<'_, Msg> = if narrow && show_side {
+            sidebar(t, Length::Fill, p)
+        } else if show_side {
+            row![main, kit::vrule(p.line), sidebar(t, Length::Fixed(300.0), p)].into()
+        } else {
+            row![main].into()
+        };
+        column![tab_bar(a, size.width, narrow, p), container(inner).height(Length::Fill)].into()
     });
     let base = container(body)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() });
+        .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() });
+    overlays(a, base.into(), p)
+}
+
+fn overlays<'a>(a: &'a Ask, base: El<'a, Msg>, p: &'static Palette) -> El<'a, Msg> {
     let base: El<'_, Msg> = match &a.hist {
         Some(h) => {
             let side = if kit::compact() { 12.0 } else { 32.0 };
@@ -1993,7 +2118,7 @@ fn full_view(a: &Ask) -> El<'_, Msg> {
             ]
             .into()
         }
-        None => base.into(),
+        None => base,
     };
     let Some(pop) = &a.pop else { return base };
     // The list sits above the composer's model key; a click anywhere else closes it.
@@ -2051,7 +2176,7 @@ fn popover<'a>(pop: &'a Pop, p: &'static Palette) -> El<'a, Msg> {
             }),
         );
     }
-    let tabs = scrollable(choices)
+    let tabs = crate::kit::scroll(choices)
         .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3).scroller_width(3)));
     let body: El<'a, Msg> = if pop.tab == 0 {
         let mut rows = column![].width(Length::Fill);
@@ -2078,6 +2203,7 @@ fn popover<'a>(pop: &'a Pop, p: &'static Palette) -> El<'a, Msg> {
                 .push(
                     container(
                         row![
+                            picker::model_mark(&m.tier.model, 18.0, p),
                             column![
                                 text(m.tier.model.clone()).font(ui()).size(crate::theme::T_BODY).color(p.text),
                                 text(crate::theme::shown(kit::ellipsize(&sub, 80)))
@@ -2106,7 +2232,7 @@ fn popover<'a>(pop: &'a Pop, p: &'static Palette) -> El<'a, Msg> {
                 .padding(14),
             );
         }
-        container(scrollable(rows)).height(300).width(Length::Fill).into()
+        container(crate::kit::scroll(rows)).height(300).width(Length::Fill).into()
     } else if pop.loading {
         container(kit::mono("LOADING MODELS...", crate::theme::T_LABEL, p.muted)).padding(14).height(300).into()
     } else {
@@ -2121,13 +2247,13 @@ fn popover<'a>(pop: &'a Pop, p: &'static Palette) -> El<'a, Msg> {
     let mut c = column![head, tabs, body].spacing(12);
     if pop.sources.is_empty() && pop.tab == 0 {
         c = c.push(kit::mono(
-            "NO CLOUD CONNECTED YET: SETTINGS, AI AND MODELS, CLOUD.",
+            "Connect a provider in Settings → AI and models → Cloud.",
             crate::theme::T_LABEL,
             p.muted,
         ));
     }
     if pop.busy {
-        c = c.push(kit::mono("SWITCHING...", crate::theme::T_LABEL, p.signal));
+        c = c.push(kit::mono("Switching…", crate::theme::T_LABEL, p.signal));
     } else if !pop.note.is_empty() {
         c = c.push(text(pop.note.caps()).font(label_font()).size(crate::theme::T_LABEL).color(p.signal));
     }
@@ -2143,20 +2269,13 @@ fn history<'a>(a: &'a Ask, h: &'a Hist, p: &'static Palette) -> El<'a, Msg> {
     ]
     .spacing(10)
     .align_y(Alignment::Center);
-    let input = text_input("search past chats", &h.query)
+    let input = text_input("Search past chats", &h.query)
         .id(HIST_SEARCH)
         .on_input(Msg::HistQuery)
         .font(label_font())
-        .size(12)
-        .padding(Padding::from([11, 12]))
-        .style(move |_, _| text_input::Style {
-            background: Background::Color(p.inset),
-            border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-            icon: p.muted,
-            placeholder: p.dim,
-            value: p.text,
-            selection: Color { a: 0.35, ..p.signal },
-        });
+        .size(15)
+        .padding(Padding::from([10, 1]))
+        .style(move |_, status| kit::field_style(p, status));
     let search = row![kit::icon(kit::Icon::Search, 16.0, p.muted), container(input).width(Length::Fill)]
         .spacing(10)
         .align_y(Alignment::Center);
@@ -2189,7 +2308,7 @@ fn history<'a>(a: &'a Ask, h: &'a Hist, p: &'static Palette) -> El<'a, Msg> {
             .on_press(Msg::HistPick(s.id.clone()));
         let end: El<'a, Msg> = if h.confirm.as_deref() == Some(s.id.as_str()) {
             row![
-                kit::key("Delete", Key::Signal, Some(Msg::HistDelete(s.id.clone())), p),
+                kit::key("Delete", Key::Danger, Some(Msg::HistDelete(s.id.clone())), p),
                 kit::key("Keep", Key::Ghost, Some(Msg::HistCancel), p),
             ]
             .spacing(8)
@@ -2219,53 +2338,95 @@ fn history<'a>(a: &'a Ask, h: &'a Hist, p: &'static Palette) -> El<'a, Msg> {
     if let Some(t) = empty {
         rows = rows.push(container(kit::mono(t, crate::theme::T_LABEL, p.muted)).padding(14));
     }
-    let c = column![head, search, container(scrollable(rows)).height(Length::Fixed(360.0))].spacing(12);
+    let c = column![head, search, container(crate::kit::scroll(rows)).height(Length::Fixed(360.0))].spacing(12);
     container(kit::floating(c.padding(14), p)).max_width(560).into()
 }
 
-fn tab_bar<'a>(a: &'a Ask, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
+/// Draft text can contain private information. Give each untitled tab a
+/// stable name that travels with it when reordered, without echoing its text.
+fn tab_name(t: &Tab, multi: bool) -> String {
+    if !t.title.is_empty() {
+        return short_title(&t.title);
+    }
+    if !multi {
+        return "New chat".into();
+    }
+    let label = if t.draft.trim().is_empty() { "New" } else { "Draft" };
+    format!("{label} {}", t.id)
+}
+
+fn tab_bar<'a>(a: &'a Ask, available: f32, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
+    // Reserve space for the new-chat, history and plan controls. Fit the visible tabs
+    // before allowing horizontal scrolling, keeping each close button fully reachable.
+    let face_limit =
+        if narrow { ((available - 180.0) / a.tabs.len().max(1) as f32 - 40.0).clamp(64.0, 160.0) } else { 220.0 };
+    // When titles would collapse into identical ellipses, use numbered slots.
+    // Only the selected slot needs a close target at this density.
+    let compact = narrow && face_limit < 100.;
     let mut r = row![].spacing(4).height(40).align_y(Alignment::Center);
     for (i, t) in a.tabs.iter().enumerate() {
         let on = i == a.active;
         let v = t.born.value;
-        let name = if t.title.is_empty() { "New chat".to_string() } else { short_title(&t.title) };
-        let name = kit::ellipsize(&name, if kit::compact() { 10 } else { 20 });
-        let fg = fade(if on { p.text } else { p.muted }, v);
-        let face = button(
-            container(
-                row![
-                    kit::led(fade(t.led(p), v), 6.0),
-                    text(name).font(label_font()).size(crate::theme::T_LABEL).color(fg),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            )
-            .center_y(Length::Fill),
+        let name = tab_name(t, a.tabs.len() > 1);
+        let chars = if narrow { ((face_limit - 36.0) / 7.0).max(3.0) as usize } else { 20 };
+        let title = name;
+        let name = if compact { format!("{:02}", t.id) } else { kit::ellipsize(&title, chars) };
+        let focus = t.focus.value.clamp(0.0, 1.0);
+        let fg = fade(mix(p.muted, p.selected_ink(), focus), v);
+        let width = if compact {
+            52.
+        } else if t.title.is_empty() {
+            108_f32.min(face_limit)
+        } else {
+            (36.0 + name.chars().count() as f32 * 9.0).clamp(64.0, face_limit)
+        };
+        let face = container(
+            row![
+                kit::led(fade(t.led(p), v), 6.0),
+                text(name)
+                    .font(if on { theme::ui_bold() } else { label_font() })
+                    .size(crate::theme::T_LABEL)
+                    .color(fg)
+                    .wrapping(text::Wrapping::None),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         )
-        .padding(Padding { top: 0.0, right: 11.0, bottom: 0.0, left: 13.0 })
+        .padding(Padding::from([0, 10]))
+        .width(width)
         .height(Length::Fill)
-        .style(move |_, s| button::Style {
-            background: if on || matches!(s, button::Status::Hovered) {
-                Some(Background::Color(p.raised))
-            } else {
-                None
-            },
-            border: iced::border::rounded(8),
-            ..Default::default()
-        })
-        .on_press(Msg::Select(i));
-        let close = button(container(kit::icon(kit::Icon::Close, 11.0, p.dim)).center_y(Length::Fill))
-            .padding(Padding { top: 0.0, right: 10.0, bottom: 0.0, left: 3.0 })
-            .height(Length::Fill)
-            .style(move |_, s| button::Style {
-                text_color: if matches!(s, button::Status::Hovered) { p.signal } else { p.dim },
-                ..Default::default()
-            })
-            .on_press(Msg::Close(i));
+        .center_y(Length::Fill)
+        .clip(true)
+        .style(move |_| container::Style::default());
+        let mut face = mouse_area(face).interaction(iced::mouse::Interaction::Pointer).on_press(Msg::TabGrab(i));
+        if a.dragging.is_some() && !on {
+            face = face.on_move(move |point| Msg::TabMove(i, point.x, width));
+        }
+        let close =
+            button(container(kit::icon(kit::Icon::Close, 10.0, if on { p.muted } else { p.dim })).center(Length::Fill))
+                .padding(0)
+                .width(30)
+                .height(30)
+                .style(move |_, s| button::Style {
+                    background: matches!(s, button::Status::Hovered | button::Status::Pressed)
+                        .then_some(Background::Color(p.raised)),
+                    border: iced::border::rounded(15),
+                    ..Default::default()
+                })
+                .on_press(Msg::Close(i));
         let close = kit::tip(close, "Close chat", p);
-        let face: El<'a, Msg> = if t.title.is_empty() { face.into() } else { kit::tip(face, t.title.trim(), p) };
-        let cell = container(row![face, close].align_y(Alignment::Center)).height(Length::Fill);
-        r = r.push(cell);
+        let face: El<'a, Msg> = if compact || !t.title.is_empty() { kit::tip(face, &title, p) } else { face.into() };
+        let target = row![face].spacing(1).align_y(Alignment::Center);
+        let target = if on || !compact { target.push(close) } else { target };
+        let cell =
+            container(target).padding(Padding { right: if compact { 2. } else { 6. }, ..Padding::ZERO }).height(32);
+        let edge = if on && a.tabs.len() > 1 { fade(p.selected_ink(), v) } else { Color::TRANSPARENT };
+        let track = container(Space::new())
+            .width(Length::Fill)
+            .height(2)
+            .style(move |_| container::Style { background: Some(edge.into()), ..Default::default() });
+        let cell_width = width + if compact { if on { 33. } else { 2. } } else { 37. };
+        r = r.push(column![cell, track].spacing(2).width(cell_width));
     }
     let plus = button(container(kit::icon(kit::Icon::Plus, 14.0, p.text)).center(Length::Fill))
         .width(40)
@@ -2279,7 +2440,7 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
         .on_press(Msg::New);
     let plus = kit::tip(plus, "New chat (Ctrl T)", p);
     let tabs = container(
-        scrollable(r)
+        crate::kit::scroll(r)
             .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3).scroller_width(3)))
             .width(Length::Fill),
     )
@@ -2288,15 +2449,15 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
     let active_tab = &a.tabs[a.active];
     let shown = a.show_side(narrow, active_tab);
     let plan_label = if active_tab.plan.is_empty() {
-        "PLAN".to_string()
+        "MEMORY".to_string()
     } else {
         let settled = active_tab.plan.iter().filter(|s| s.settled()).count();
-        format!("PLAN · {settled}/{}", active_tab.plan.len())
+        if shown { format!("PLAN · {settled}/{}", active_tab.plan.len()) } else { "PLAN".to_string() }
     };
     let side = button(
         container(
             row![
-                kit::icon(kit::Icon::Spark, 14.0, if shown { p.signal } else { p.text }),
+                kit::icon(kit::Icon::Check, 14.0, if shown { p.signal } else { p.text }),
                 kit::mono(plan_label, crate::theme::T_LABEL, if shown { p.text } else { p.muted }),
             ]
             .spacing(6)
@@ -2317,19 +2478,9 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
         },
         ..Default::default()
     })
-    .on_press(Msg::Side(!shown));
+    .on_press_maybe((!narrow || active_tab.pending.is_none()).then_some(Msg::Side(!shown)));
     let side_btn = kit::tip(side, if shown { "Hide plan pane" } else { "Show plan & memory" }, p);
-    let end = (!active_tab.plan.is_empty()).then_some(side_btn);
-    let frow = row![kit::icon(kit::Icon::Maximise, 14.0, p.text)].align_y(Alignment::Center);
-    let focus = button(container(frow).center_y(Length::Fill))
-        .height(Length::Fill)
-        .padding(Padding::from([0, 12]))
-        .style(move |_, s| button::Style {
-            background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
-            ..Default::default()
-        })
-        .on_press(Msg::FocusMode(true));
-    let focus = kit::tip(focus, "Focus: just the conversation (Ctrl Shift F)", p);
+    let end = Some(side_btn);
     let hc = if a.hist.is_some() { p.signal } else { p.text };
     let hrow = row![kit::icon(kit::Icon::History, 15.0, hc)].align_y(Alignment::Center);
     let hist = button(container(hrow).center_y(Length::Fill))
@@ -2342,32 +2493,33 @@ fn tab_bar<'a>(a: &'a Ask, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
         })
         .on_press(Msg::HistOpen);
     let hist = kit::tip(hist, "History: past chats (Ctrl H)", p);
-    let bar = row![tabs, plus, focus, hist].extend(end).spacing(3).height(40);
+    let bar = row![tabs, plus, hist].extend(end).spacing(3).height(40);
     container(bar)
         .height(40)
-        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
+        .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })
         .into()
 }
 
-/// The beat of the working indicator's mark.
-const BREATH: f32 = 1.6;
 fn working<'a>(t: &'a Tab, now: Instant, p: &'static Palette) -> El<'a, Msg> {
-    let secs = now.saturating_duration_since(t.since).as_secs_f32();
-    let breath = 0.55 + 0.45 * (secs / BREATH * std::f32::consts::TAU).cos();
+    let secs = now.saturating_duration_since(t.since).as_secs();
     let retry = t.retry_at.and_then(|r| r.checked_duration_since(now));
     let (words, c) = match retry {
-        _ if t.paused => ("Paused at the next step boundary".into(), p.signal),
-        Some(left) => (format!("model busy · retrying in {}s", left.as_secs() + 1), p.signal),
-        None => (format!("{} · {}s", t.waiting, secs as u64), p.muted),
+        _ if t.paused => ("Paused at the next step boundary".to_string(), p.signal),
+        Some(left) => (format!("Model busy · retrying in {}s", left.as_secs() + 1), p.signal),
+        None => (if t.waiting.trim().is_empty() { "Working".into() } else { t.waiting.clone() }, p.muted),
     };
-    let lit = if retry.is_some() { p.signal } else { p.spark };
-    // Long status lines (a prompt being read, a retry) wrap within the conversation width.
-    let words =
-        text(words).font(label_font()).size(crate::theme::T_LABEL).color(c).wrapping(text::Wrapping::WordOrGlyph);
-    container(row![kit::icon(kit::Icon::Spark, 14.0, fade(lit, breath)), words].spacing(10).align_y(Alignment::Center))
-        .padding(Padding { left: 23.0, top: 2.0, bottom: 2.0, right: 0.0 })
-        .max_width(FOCUS_W)
-        .into()
+    let indicator = kit::led(p.signal, 7.0);
+    let status = text(words).font(label_font()).size(crate::theme::T_LABEL).color(c).wrapping(text::Wrapping::None);
+    let elapsed = kit::mono(format!("{secs}s"), crate::theme::T_LABEL, p.dim);
+    container(
+        row![indicator, container(status).clip(true).width(Length::Shrink), elapsed]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .height(22),
+    )
+    .padding(Padding { left: 23.0, ..Padding::ZERO })
+    .max_width(READING_WIDTH)
+    .into()
 }
 
 /// The plan in the conversation when the side pane is hidden: each step with its box ticked off.
@@ -2387,7 +2539,7 @@ fn plan_card<'a>(plan: &'a [PlanStep], p: &'static Palette) -> El<'a, Msg> {
                 .padding(Padding::from([6, 12])),
         );
     }
-    container(col).max_width(FOCUS_W).into()
+    container(col).max_width(READING_WIDTH).into()
 }
 
 fn plan_ink(s: &PlanStep, current: bool, p: &'static Palette) -> Color {
@@ -2421,11 +2573,22 @@ fn plan_box<'a>(s: &PlanStep, current: bool, p: &'static Palette) -> El<'a, Msg>
 }
 
 /// The thinking trace: one quiet line (the latest of it) that opens to the whole text.
-fn thinking_row<'a>(item: &'a Item, i: usize, th: &'a Thought, live: bool, p: &'static Palette) -> El<'a, Msg> {
+fn thinking_row<'a>(
+    item: &'a Item,
+    i: usize,
+    th: &'a Thought,
+    live: bool,
+    _secs: f32,
+    p: &'static Palette,
+) -> El<'a, Msg> {
     let v = item.born.value;
     let words = th.text.split_whitespace().count();
     let title = if live { "THINKING".to_string() } else { format!("THOUGHT · {words} WORDS") };
     let head = row![
+        container(Space::new().width(10).height(3)).style(move |_| container::Style {
+            background: Some(Background::Color(fade(if live { p.signal } else { p.dim }, v))),
+            ..Default::default()
+        }),
         kit::mono(if th.open { "−" } else { "+" }, crate::theme::T_LABEL, fade(p.dim, v)),
         kit::mono(title, crate::theme::T_LABEL, fade(if live { p.spark } else { p.muted }, v)),
     ]
@@ -2435,13 +2598,19 @@ fn thinking_row<'a>(item: &'a Item, i: usize, th: &'a Thought, live: bool, p: &'
     if th.open {
         col = col.push(selectable(item, i, 0, ui(), crate::theme::T_BODY, fade(p.text, v), p));
     } else {
+        // Reserve one line even when the next token starts a longer preview.
         let last = th.text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
         col = col.push(
-            text(kit::ellipsize(last, if kit::compact() { 72 } else { 140 }))
-                .font(ui())
-                .size(crate::theme::T_BODY)
-                .color(fade(p.muted, v))
-                .wrapping(text::Wrapping::WordOrGlyph),
+            container(
+                text(kit::ellipsize(last, if kit::compact() { 72 } else { 140 }))
+                    .font(ui())
+                    .size(crate::theme::T_BODY)
+                    .color(fade(p.muted, v))
+                    .wrapping(text::Wrapping::None),
+            )
+            .height(24)
+            .width(Length::Fill)
+            .clip(true),
         );
     }
     let face = button(container(col).padding(Padding { top: 2.0, right: 8.0, bottom: 2.0, left: 12.0 }))
@@ -2480,7 +2649,7 @@ fn tool_icon(label: &str) -> kit::Icon {
     } else if has("blocked") {
         kit::Icon::Warning
     } else {
-        kit::Icon::Spark
+        kit::Icon::Terminal
     }
 }
 
@@ -2500,7 +2669,7 @@ fn state_label(s: Status) -> &'static str {
 }
 
 fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Palette) -> El<'a, Msg> {
-    let mut col = column![].spacing(26).width(Length::Fill);
+    let mut col = column![].spacing(14).width(Length::Fill);
     // Label the first reply after each request; later pieces continue in the same voice.
     let mut after_you = false;
     let mut i = 0;
@@ -2510,23 +2679,30 @@ fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Pal
         let shift = ((1.0 - v) * 14.0).max(0.0);
         match &item.kind {
             Kind::You(_) => {
-                col = col.push(who("YOU", p.signal, message(item, i, p), shift, v));
+                col = col.push(who("YOU", p.signal, message(item, i, p), shift, v, p));
                 after_you = true;
             }
             Kind::Text(_) => {
-                col = col.push(who(if after_you { "TRIP" } else { "" }, p.spark, message(item, i, p), shift, v));
+                col = col.push(who(if after_you { "TRIP" } else { "" }, p.spark, message(item, i, p), shift, v, p));
                 after_you = false;
             }
             Kind::Note(_) => {
                 let words = selectable(item, i, 0, label_font(), crate::theme::T_LABEL, fade(p.muted, v), p);
                 let body = row![container(words).max_width(760), copy_key(i, p)].spacing(8);
-                col = col.push(who("", p.spark, body.into(), shift, v));
+                col = col.push(who("", p.spark, body.into(), shift, v, p));
             }
             Kind::Thinking(th) => {
                 let live = t.running && i + 1 == t.items.len();
-                let tag = if after_you { "TRIP" } else { "" };
-                col = col.push(who(tag, p.spark, thinking_row(item, i, th, live, p), shift, v));
-                after_you = false;
+                let tag = "";
+                col = col.push(who(
+                    tag,
+                    p.spark,
+                    thinking_row(item, i, th, live, now.saturating_duration_since(t.since).as_secs_f32(), p),
+                    shift,
+                    v,
+                    p,
+                ));
+                // The reply can still introduce the assistant after its activity.
             }
             Kind::Error(s) => {
                 let is_latest = i + 1 == t.items.len() && !t.running;
@@ -2551,7 +2727,7 @@ fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Pal
                 } else {
                     msg.max_width(806).into()
                 };
-                col = col.push(who("", p.spark, body, shift, v));
+                col = col.push(who("", p.spark, body, shift, v, p));
             }
             Kind::Tool(_) => {
                 // A run of steps shares one compact activity disclosure.
@@ -2571,34 +2747,108 @@ fn conversation<'a>(t: &'a Tab, now: Instant, plan_inline: bool, p: &'static Pal
                     if expanded { "Hide activity" } else { "Show activity" },
                     if count == 1 { "step" } else { "steps" }
                 );
-                let mut table = column![kit::key(&summary, Key::Ghost, Some(Msg::Activity(start)), p)].spacing(3);
+                let disclosure = button(
+                    row![
+                        kit::icon(
+                            if failed > 0 { kit::Icon::Warning } else { kit::Icon::Check },
+                            14.0,
+                            fade(p.muted, v)
+                        ),
+                        text(summary).font(ui()).size(13).color(fade(p.muted, v)),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([5, 8]))
+                .style(move |_, s| button::Style {
+                    background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
+                    border: iced::border::rounded(6),
+                    ..Default::default()
+                })
+                .on_press(Msg::Activity(start));
+                let mut table = column![disclosure].spacing(3);
                 if expanded {
                     for (n, (j, nested, status)) in nest_order(&t.items, start, i, t.running).into_iter().enumerate() {
                         let it = &t.items[j];
                         if let Kind::Tool(tool) = &it.kind {
-                            table = table.push(step_row(j, n + 1, it, tool, (status, nested), it.born.value, p));
+                            table = table.push(step_row(
+                                j,
+                                n + 1,
+                                it,
+                                tool,
+                                (status, nested),
+                                now.saturating_duration_since(t.since).as_secs_f32(),
+                                p,
+                            ));
                         }
                     }
                 }
-                let table = container(table).max_width(FOCUS_W);
-                col = col.push(who(if after_you { "TRIP" } else { "" }, p.spark, table.into(), shift, v));
-                after_you = false;
+                let table = container(table).max_width(READING_WIDTH);
+                col = col.push(who("", p.spark, table.into(), shift, v, p));
             }
         }
         i += 1;
     }
     if plan_inline && !t.plan.is_empty() && (t.running || t.plan.iter().any(|s| !s.settled())) {
-        col = col.push(who("", p.spark, plan_card(&t.plan, p), 0.0, 1.0));
+        col = col.push(who("", p.spark, plan_card(&t.plan, p), 0.0, 1.0, p));
     }
-    if let Some(req) = &t.pending {
-        col = col.push(ok_box(req, t.instead.as_deref(), p));
-    } else if t.running {
-        col = col.push(who("", p.spark, working(t, now, p), 0.0, 1.0));
+    if t.running && t.pending.is_none() {
+        col = col.push(who("", p.spark, working(t, now, p), 0.0, 1.0, p));
     }
-    // Reserve a small gutter for the vertical scrollbar so it never sits over selectable
-    // message text or the copy controls at compact widths.
-    let col = container(col).padding(Padding { right: 16.0, ..Padding::ZERO });
-    crate::elastic::elastic(scrollable(col).anchor_bottom().height(Length::Fill).width(Length::Fill)).into()
+    let id = t.id;
+    let scroll = crate::kit::scroll(col).id(scroll_id(id)).height(Length::Fill).width(Length::Fill);
+    let body = crate::elastic::transcript(scroll, move |away| Msg::Scrolled(id, away));
+    if t.away_from_bottom {
+        let down = button(container(text("↓").font(ui()).size(18).color(p.text)).center(Length::Fill))
+            .width(34)
+            .height(34)
+            .padding(0)
+            .style(move |_, _| button::Style {
+                background: Some(Background::Color(p.raised)),
+                border: iced::border::rounded(17),
+                ..Default::default()
+            })
+            .on_press(Msg::ScrollBottom);
+        let down = kit::tip(down, "Scroll to latest", p);
+        stack![
+            body,
+            container(down)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::End)
+                .padding(Padding { bottom: 12.0, ..Padding::ZERO }),
+        ]
+        .into()
+    } else {
+        stack![body].into()
+    }
+}
+
+fn follow_latest(id: u64) -> Task<Msg> {
+    iced::widget::operation::snap_to(scroll_id(id), scrollable::RelativeOffset { x: None, y: Some(1.0) })
+}
+
+// Text editors capture wheel events. Relay them to the conversation viewport so
+// selecting text never traps scrolling inside a read-only reply.
+fn forward_text_scroll(id: u64, lines: i32) -> Task<Msg> {
+    iced::widget::operation::scroll_by(scroll_id(id), scrollable::AbsoluteOffset { x: 0.0, y: lines as f32 * 15.0 })
+}
+
+fn scroll_id(id: u64) -> String {
+    format!("ask-conversation-{id}")
+}
+
+fn empty_heading(p: &'static Palette, widget: bool) -> El<'static, Msg> {
+    container(
+        text(if widget { "What should your widget show?" } else { "Ask Tripppin" })
+            .font(theme::ui_bold())
+            .size(25)
+            .color(p.text),
+    )
+    .width(Length::Fill)
+    .center_x(Length::Fill)
+    .into()
 }
 
 /// Read-only text you can drag across and copy: a text editor that ignores every edit, drawn
@@ -2839,7 +3089,7 @@ impl<'a> markdown::Viewer<'a, Msg, iced::Theme, iced::Renderer> for MdViewer {
             body = body.push(container(line).padding(Padding::from([0, 4])));
         }
         let body = container(
-            scrollable(container(body).padding(Padding::from([10, 12])))
+            crate::kit::scroll(container(body).padding(Padding::from([10, 12])))
                 .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(4).scroller_width(4))),
         )
         .width(Length::Fill);
@@ -2888,56 +3138,56 @@ fn message<'a>(item: &'a Item, i: usize, p: &'static Palette) -> El<'a, Msg> {
     } else {
         selectable(item, i, 0, ui(), 16.0, color, p)
     };
-    let mut keys = column![copy_key(i, p)].spacing(2);
-    if reply {
+    let mut keys = row![copy_key(i, p)].spacing(4).align_y(Alignment::Center);
+    if reply && !item.md.is_empty() {
         // Formatted text can't be dragged across: this shows the reply's own text to select.
-        let b = button(container(kit::mono(if item.raw { "MD" } else { "TXT" }, 9.5, p.muted)).center(Length::Fill))
-            .width(28)
-            .height(22)
-            .padding(0)
-            .style(move |_, s| button::Style {
-                background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
-                ..Default::default()
-            })
-            .on_press(Msg::Raw(i));
+        let b = button(
+            container(kit::icon(if item.raw { kit::Icon::Eye } else { kit::Icon::File }, 14., p.muted))
+                .center(Length::Fill),
+        )
+        .width(28)
+        .height(28)
+        .padding(0)
+        .style(move |_, s| button::Style {
+            background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
+            ..Default::default()
+        })
+        .on_press(Msg::Raw(i));
         keys = keys.push(kit::tip(b, if item.raw { "Show formatted" } else { "Show as text to select" }, p));
     }
-    let face = container(content).max_width(760).padding(Padding::from([12, 15])).style(move |_| container::Style {
-        background: Some(Background::Color(if reply { p.raised } else { p.inset })),
-        border: Border {
-            color: if reply { p.line } else { mix(p.signal, p.panel, 0.58) },
-            width: 1.0,
-            radius: 16.0.into(),
-        },
+    if reply {
+        // Replies sit directly on the conversation surface.
+        return column![content, row![Space::new().width(Length::Fill), keys].width(Length::Fill)]
+            .spacing(2)
+            .width(Length::Fill)
+            .max_width(760)
+            .into();
+    }
+    let words = item.kind.copy_text();
+    let width = (words.chars().count() as f32 * 8.1 + 36.0).clamp(72.0, if kit::compact() { 260.0 } else { 460.0 });
+    let face = container(content).width(width).padding(Padding::from([11, 16])).style(move |_| container::Style {
+        background: Some(Background::Color(p.selected())),
+        border: Border { color: Color::TRANSPARENT, width: 0.0, radius: iced::border::Radius::new(18).bottom_right(6) },
         ..Default::default()
     });
-    row![face, keys].spacing(8).align_y(Alignment::Start).into()
+    column![face, row![Space::new().width(Length::Fill), keys]].spacing(2).into()
 }
 
-fn who<'a>(name: &'static str, c: Color, body: El<'a, Msg>, shift: f32, v: f32) -> El<'a, Msg> {
-    if name.is_empty() {
-        return body;
-    }
-    let shift = Padding { left: shift, ..Padding::ZERO };
+fn who<'a>(name: &'static str, _c: Color, body: El<'a, Msg>, shift: f32, v: f32, p: &'static Palette) -> El<'a, Msg> {
+    let shift = Padding { top: shift, ..Padding::ZERO };
     if name == "YOU" {
-        let label = text("You").font(label_font()).size(crate::theme::T_LABEL).color(fade(c, v));
-        let group = column![container(label).width(Length::Fill).align_x(Alignment::End), body]
-            .spacing(5)
-            .width(Length::Fill)
-            .max_width(680);
-        return container(row![Space::new().width(Length::Fill), group].width(Length::Fill)).padding(shift).into();
+        return container(row![Space::new().width(Length::Fill), body].width(Length::Fill)).padding(shift).into();
     }
-    let header = row![
-        kit::icon(kit::Icon::Spark, 15.0, fade(c, v)),
-        text("Tripppin").font(label_bold()).size(crate::theme::T_LABEL).color(fade(c, v)),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-    column![header, container(body).padding(Padding { left: 23.0, ..Padding::ZERO })]
-        .spacing(7)
-        .width(Length::Fill)
-        .padding(shift)
-        .into()
+    if name.is_empty() {
+        return container(body).padding(shift).width(Length::Fill).into();
+    }
+    let mark = container(Space::new().width(14).height(2)).style(move |_| container::Style {
+        background: Some(Background::Color(fade(p.signal, v))),
+        ..Default::default()
+    });
+    let header =
+        row![mark, kit::mono(name, crate::theme::T_LABEL, fade(p.muted, v))].spacing(8).align_y(Alignment::Center);
+    column![header, body].spacing(8).width(Length::Fill).padding(shift).into()
 }
 
 /// Which agent a step belongs to: `Some((n, true))` for agent n's own row ("agent 2"),
@@ -2995,9 +3245,15 @@ fn step_row<'a>(
     item: &'a Item,
     t: &'a ToolRow,
     (status, nested): (Status, bool),
-    v: f32,
+    secs: f32,
     p: &'static Palette,
 ) -> El<'a, Msg> {
+    let v = item.born.value;
+    let v = if status == Status::Running && !crate::spring::reduced() {
+        v * (0.72 + 0.28 * (secs * 4.0).cos().abs())
+    } else {
+        v
+    };
     let c = fade(
         match status {
             Status::Ok => p.spark,
@@ -3048,7 +3304,7 @@ fn step_row<'a>(
                     .color(fade(p.dim, v))
                     .wrapping(text::Wrapping::WordOrGlyph),
             ]
-            .clip(true),
+            .align_y(Alignment::Center),
         );
     }
     let line = container(face_col).padding(Padding { top: 10.0, right: 10.0, bottom: 10.0, left: 10.0 });
@@ -3085,7 +3341,7 @@ fn step_row<'a>(
 
 fn ok_box<'a>(req: &'a Confirm, instead: Option<&'a str>, p: &'static Palette) -> El<'a, Msg> {
     let mut words = column![
-        kit::label_c("Needs your ok", p.signal),
+        kit::label_c("Permission required", p.signal),
         text(req.title.as_str()).font(ui()).size(crate::theme::T_BODY).line_height(1.5).color(p.text),
     ]
     .spacing(2)
@@ -3098,8 +3354,8 @@ fn ok_box<'a>(req: &'a Confirm, instead: Option<&'a str>, p: &'static Palette) -
     }
     let always = if req.pattern.is_empty() { None } else { Some(Msg::Decide(Decision::AllowAlways)) };
     let keys = row![
-        kit::ikey(kit::Icon::Check, "Allow", Key::Solid, Some(Msg::Decide(Decision::Allow)), p),
-        kit::ikey(kit::Icon::Close, "Deny", Key::Ghost, Some(Msg::Decide(Decision::Deny)), p),
+        kit::key("Allow once", Key::Signal, Some(Msg::Decide(Decision::Allow)), p),
+        kit::key("Deny", Key::Ghost, Some(Msg::Decide(Decision::Deny)), p),
         kit::tip(
             kit::key("Always allow", Key::Ghost, always, p),
             format!("Don't ask again for: {}. Review in Settings → Privacy", req.pattern),
@@ -3111,7 +3367,7 @@ fn ok_box<'a>(req: &'a Confirm, instead: Option<&'a str>, p: &'static Palette) -
             p
         ),
     ]
-    .spacing(8)
+    .spacing(12)
     .align_y(Alignment::Center)
     .wrap();
     if !req.pattern.is_empty() {
@@ -3125,21 +3381,14 @@ fn ok_box<'a>(req: &'a Confirm, instead: Option<&'a str>, p: &'static Palette) -
     }
     let mut inside = column![words, keys].spacing(14);
     if let Some(note) = instead {
-        let input = text_input("What should Trip do instead?", note)
+        let input = text_input("What should I do instead?", note)
             .id(INSTEAD)
             .on_input(Msg::InsteadDraft)
             .on_submit(Msg::InsteadSend)
             .size(15)
-            .padding(Padding::from([10, 12]))
+            .padding(Padding::from([10, 1]))
             .width(Length::Fill)
-            .style(move |_, _| text_input::Style {
-                background: Background::Color(p.inset),
-                border: Border { color: p.text, width: 1.0, radius: 0.0.into() },
-                icon: p.muted,
-                placeholder: p.dim,
-                value: p.text,
-                selection: Color { a: 0.35, ..p.signal },
-            });
+            .style(move |_, status| kit::field_style(p, status));
         let send = (!note.trim().is_empty()).then_some(Msg::InsteadSend);
         inside = inside.push(
             row![input, kit::ikey(kit::Icon::Send, "Deny and send", Key::Signal, send, p)]
@@ -3147,12 +3396,7 @@ fn ok_box<'a>(req: &'a Confirm, instead: Option<&'a str>, p: &'static Palette) -
                 .align_y(Alignment::Center),
         );
     }
-    let boxed = container(inside).padding(Padding::from([16, 18])).max_width(806).style(move |_| container::Style {
-        background: Some(Background::Color(mix(p.panel, p.signal, 0.06))),
-        border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
-        ..Default::default()
-    });
-    row![Space::new().width(if kit::compact() { 0 } else { 54 }), boxed].into()
+    column![kit::rule(p.line_strong), inside].spacing(12).width(Length::Fill).max_width(806).into()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3177,6 +3421,10 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
     let t = &a.tabs[a.active];
     let cm = composer_metrics(main_w);
     let mut col = column![].spacing(12);
+    // Keep approvals visible beside the composer even when the history is scrolled.
+    if let Some(req) = &t.pending {
+        col = col.push(ok_box(req, t.instead.as_deref(), p));
+    }
     if !a.has_model {
         let words =
             text("Choose a local model or connect a provider.").font(ui()).size(crate::theme::T_SMALL).color(p.muted);
@@ -3191,17 +3439,13 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
                 .align_y(Alignment::Center),
             )
             .padding(Padding::from([10, 14]))
-            .style(move |_| container::Style {
-                border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
-                ..Default::default()
-            }),
+            .style(move |_| container::Style { border: iced::border::rounded(14), ..Default::default() }),
         );
     }
     let hover = move |s: button::Status| matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised));
-    let prompt = container(kit::icon(kit::Icon::Spark, 17.0, p.spark))
-        .padding(Padding::from([0, cm.model_pad]))
-        .center_y(Length::Fill);
+    let prompt = kit::icon(kit::Icon::Ask, 19., p.signal);
     let hint = match (t.items.is_empty(), cm.short_hint) {
+        (true, _) if t.widget => "E.g. battery and Wi-Fi",
         (true, _) => "Ask anything…",
         (false, true) => "Reply…",
         (false, false) => "Reply, or / for commands",
@@ -3222,11 +3466,6 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
             value: p.text,
             selection: Color { a: 0.35, ..p.signal },
         });
-    let label = if a.has_model {
-        format!("{} · {}", if a.model.1 { "Local" } else { "Cloud" }, a.model.0)
-    } else {
-        "No model".into()
-    };
     let model_face: El<'a, Msg> = if !a.has_model {
         kit::icon(kit::Icon::Settings, 16.0, p.muted)
     } else if kit::compact() {
@@ -3246,14 +3485,26 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
     let model = button(container(model_face).center_y(Length::Fill).clip(true))
         .padding(Padding::from([0, if kit::compact() { 6 } else { cm.model_pad }]))
         .height(Length::Fill)
-        .style(move |_, s| button::Style { background: hover(s), ..Default::default() })
+        .style(move |_, s| button::Style {
+            background: hover(s),
+            border: iced::border::rounded(theme::CONTROL_RADIUS),
+            ..Default::default()
+        })
         .on_press(Msg::PickOpen);
-    let model = kit::tip(model, format!("Model: {label} · {}. Click to switch", trip::model::tier_label()), p);
-    let mic = button(container(kit::icon(kit::Icon::Mic, 16.0, p.text)).center(Length::Fill))
+    let model: El<'a, Msg> = if kit::compact() && a.has_model && a.pop.is_none() {
+        kit::tip(model, a.model.0.clone(), p)
+    } else {
+        model.into()
+    };
+    let mic = button(container(kit::icon(kit::Icon::Mic, 16.0, p.selected_ink())).center(Length::Fill))
         .width(cm.btn_w)
         .height(Length::Fill)
         .padding(0)
-        .style(move |_, s| button::Style { background: hover(s), ..Default::default() })
+        .style(move |_, s| button::Style {
+            background: hover(s),
+            border: iced::border::rounded(theme::CONTROL_RADIUS),
+            ..Default::default()
+        })
         .on_press(Msg::Dictate);
     let mic = kit::tip(mic, "Dictate", p);
     let talk = button(
@@ -3262,7 +3513,11 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
     .width(cm.btn_w)
     .height(Length::Fill)
     .padding(0)
-    .style(move |_, s| button::Style { background: hover(s), ..Default::default() })
+    .style(move |_, s| button::Style {
+        background: hover(s),
+        border: iced::border::rounded(theme::CONTROL_RADIUS),
+        ..Default::default()
+    })
     .on_press(Msg::Talk);
     let talk = kit::tip(talk, if a.talking { "Stop voice conversation" } else { "Start voice conversation" }, p);
     if t.running && t.session.is_some() && t.pending.is_none() {
@@ -3277,44 +3532,37 @@ fn notice_and_composer<'a>(a: &'a Ask, main_w: f32, p: &'static Palette) -> El<'
         if !t.draft.trim().is_empty() {
             controls =
                 controls.push(kit::key("Send guidance", Key::Solid, (!t.control_pending).then_some(Msg::Send), p));
-        } else if !kit::compact() {
-            controls = controls.push(kit::label("Guidance applies at the next model turn", p));
         }
-        col = col.push(controls);
+        col = col.push(controls.wrap());
     }
     let (glyph, msg, word) =
         if t.running { (kit::Icon::Stop, Msg::Stop, "Stop") } else { (kit::Icon::Send, Msg::Send, "Send") };
     let is_running = t.running;
-    let send =
-        button(container(kit::icon(glyph, 19.0, if t.running { p.danger } else { p.spark })).center(Length::Fill))
-            .width(cm.btn_w)
-            .height(Length::Fill)
-            .padding(0)
-            .style(move |_, _| button::Style {
-                background: Some(Background::Color(if is_running { p.raised } else { mix(p.signal, p.panel, 0.82) })),
-                border: iced::border::rounded(9),
-                ..Default::default()
-            })
-            .on_press(msg);
+    let enabled = is_running || !t.draft.trim().is_empty();
+    let send = button(
+        container(kit::icon(
+            glyph,
+            19.0,
+            if is_running {
+                p.danger
+            } else if enabled {
+                p.signal
+            } else {
+                p.dim
+            },
+        ))
+        .center(Length::Fill),
+    )
+    .width(cm.btn_w)
+    .height(theme::HIT)
+    .padding(0)
+    .style(move |_, status| button::Style { background: hover(status), ..Default::default() })
+    .on_press_maybe(enabled.then_some(msg));
     let send = kit::tip(send, word, p);
-    let composer = container(row![prompt, input, model, mic, talk, send].height(54).align_y(Alignment::Center))
+    let composer = container(row![prompt, input, model, mic, talk, send].height(48).align_y(Alignment::Center))
         .padding(Padding::from([4, 7]))
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.inset)),
-            border: Border { color: p.line, width: 1.0, radius: 12.0.into() },
-            ..Default::default()
-        });
-    if t.widget {
-        col = col.push(
-            text(crate::theme::shown("DESCRIBE A WIDGET · e.g. 'CPU graph with refresh', 'bitcoin price', 'pomodoro timer', 'battery and Wi-Fi'"))
-                .font(label_font())
-                .size(crate::theme::T_LABEL)
-                .color(p.muted)
-                .wrapping(text::Wrapping::WordOrGlyph),
-        );
-    }
-    col.push(composer).into()
+        .width(Length::Fill);
+    col.push(composer).push(kit::rule(p.line_strong)).into()
 }
 
 fn sidebar<'a>(t: &'a Tab, width: Length, p: &'static Palette) -> El<'a, Msg> {
@@ -3379,7 +3627,7 @@ fn sidebar<'a>(t: &'a Tab, width: Length, p: &'static Palette) -> El<'a, Msg> {
             .spacing(8)
             .padding(Padding::from([14, 18])),
     ];
-    scrollable(container(column![plan, Space::new().height(18), memory_box]).width(width))
+    crate::kit::scroll(container(column![plan, Space::new().height(18), memory_box]).width(width))
         .width(width)
         .height(Length::Fill)
         .into()
@@ -3465,13 +3713,14 @@ mod tests {
             mode: Mode::Dark,
             tabs: vec![Tab::new(1)],
             active: 0,
+            dragging: None,
             next_id: 1,
             model: (String::new(), true),
             has_model: true,
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
             now: Instant::now(),
-            focus_mode: false,
+            inline: false,
             side_open: None,
             hist: None,
             remember: false,
@@ -3480,6 +3729,55 @@ mod tests {
         a.close(0);
         assert_eq!(a.tabs.len(), 1);
         assert_ne!(a.tabs[0].id, 1);
+    }
+
+    #[test]
+    fn drafts_have_distinct_names_without_revealing_unsent_text() {
+        let mut t = Tab::new(3);
+        assert_eq!(tab_name(&t, true), "New 3");
+        t.draft = "sensitive text".into();
+        assert_eq!(tab_name(&t, true), "Draft 3");
+        t.title = "Meeting notes".into();
+        assert_eq!(tab_name(&t, true), "Meeting notes");
+    }
+
+    #[test]
+    fn dragging_reorders_saved_tabs_and_keeps_the_active_chat() {
+        let mut first = Tab::new(1);
+        let mut second = Tab::new(2);
+        let mut one = Session::new("gui");
+        let mut two = Session::new("gui");
+        one.id = "one".into();
+        two.id = "two".into();
+        first.session = Some(one);
+        second.session = Some(two);
+        let mut a = Ask {
+            talking: false,
+            pop: None,
+            mode: Mode::Dark,
+            tabs: vec![first, second],
+            active: 0,
+            dragging: None,
+            next_id: 2,
+            model: (String::new(), true),
+            has_model: true,
+            focused: Arc::new(AtomicBool::new(true)),
+            win_focus: true,
+            now: Instant::now(),
+            inline: false,
+            side_open: None,
+            hist: None,
+            remember: false,
+            remembered: String::new(),
+        };
+        let _ = super::step(&mut a, Msg::TabGrab(0));
+        let _ = super::step(&mut a, Msg::TabMove(1, 80.0, 100.0));
+        let _ = super::step(&mut a, Msg::TabRelease);
+        assert_eq!(a.tabs[a.active].id, 1);
+        let saved = OpenTabs::parse(&a.open_tabs_json());
+        assert_eq!(saved.open, vec!["two", "one"]);
+        assert_eq!(saved.active.as_deref(), Some("one"));
+        assert!(a.dragging.is_none());
     }
 
     #[test]
@@ -3499,13 +3797,14 @@ mod tests {
             mode: Mode::Dark,
             tabs: vec![Tab::new(1)],
             active: 0,
+            dragging: None,
             next_id: 1,
             model: (String::new(), true),
             has_model: true,
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
             now: Instant::now(),
-            focus_mode: false,
+            inline: false,
             side_open: None,
             hist: None,
             remember: false,
@@ -3514,18 +3813,22 @@ mod tests {
         assert!(!a.show_side(false, &a.tabs[0]));
         assert!(!a.show_side(true, &a.tabs[0]));
         a.tabs[0].plan.push(PlanStep { text: "Check logs".into(), done: false, blocked: None });
+        assert!(!a.show_side(false, &a.tabs[0])); // Reopened or completed.
+        a.tabs[0].running = true;
         assert!(a.show_side(false, &a.tabs[0]));
         assert!(!a.show_side(true, &a.tabs[0]));
         a.side_open = Some(false);
         assert!(!a.show_side(false, &a.tabs[0]));
         a.side_open = Some(true);
         assert!(a.show_side(true, &a.tabs[0]));
-        // Focus mode: in with the key, out with Esc; history and the model list close on entry.
-        a.hist = Some(Hist { all: Vec::new(), query: String::new(), loading: false, confirm: None });
-        let _ = super::step(&mut a, Msg::FocusToggle);
-        assert!(a.focus_mode && a.hist.is_none());
-        let _ = super::step(&mut a, Msg::Win(kit::Win::Escape));
-        assert!(!a.focus_mode);
+        a.tabs[0].running = false;
+        a.tabs[0].done = true;
+        assert!(a.show_side(true, &a.tabs[0])); // Explicit access remains available.
+        a.side_open = None;
+        assert!(!a.show_side(false, &a.tabs[0]));
+        a.tabs[0].plan[0].done = true;
+        a.tabs[0].running = true;
+        assert!(!a.show_side(false, &a.tabs[0])); // Settled plans stay quiet.
     }
 
     #[test]
@@ -3547,13 +3850,14 @@ mod tests {
             mode: Mode::Dark,
             tabs: vec![Tab::new(1)],
             active: 0,
+            dragging: None,
             next_id: 1,
             model: (String::new(), true),
             has_model: true,
             focused: Arc::new(AtomicBool::new(true)),
             win_focus: true,
             now: Instant::now(),
-            focus_mode: false,
+            inline: false,
             side_open: None,
             hist: None,
             remember: false,
@@ -3572,6 +3876,13 @@ mod tests {
         a.tabs[0].draft = "keep this".into();
         let _ = a.apply_launch(false, None, true, None);
         assert_eq!(a.active, 1);
+        assert_eq!(a.tabs[0].draft, "keep this");
+        a.close(1);
+        let _ = a.apply_launch(true, None, false, Some("Repair my existing widget daily-news".into()));
+        let repair = &a.tabs[a.active];
+        assert!(repair.widget && repair.widget_first);
+        assert!(repair.items.is_empty() && repair.session.is_none() && !repair.running);
+        assert!(repair.draft.ends_with("daily-news"));
         assert_eq!(a.tabs[0].draft, "keep this");
         a.close(1);
         let previous_id = a.tabs[0].id;

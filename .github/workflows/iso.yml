@@ -14,7 +14,7 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
-    paths: [alpine/**, crates/**, models/**, Cargo.toml, Cargo.lock, .github/workflows/iso.yml]
+    paths: [alpine/**, crates/**, models/**, vendor/**, Cargo.toml, Cargo.lock, .github/workflows/iso.yml]
   schedule:
     # Mondays 03:17 UTC: a nightly-channel rebuild of main (same gates as a push), so new
     # downloads carry the latest Alpine fixes even when nothing in this repo changed.

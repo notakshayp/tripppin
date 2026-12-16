@@ -95,7 +95,6 @@ pub fn ctl_view<'a>(wm: &'a Wm, w: &'a Win, p: &'static Palette) -> El<'a, Ev> {
             .center_y(Length::Fill),
         kit::vrule(p.line),
         key(Act::Minimise, kit::icon(Icon::Minimise, 14.0, ink(Act::Minimise, false)), false),
-        key(Act::Focus, glyph(0, 14.0, ink(Act::Focus, false)), false),
         key(Act::Maximise, kit::icon(max_icon, 14.0, ink(Act::Maximise, false)), false),
         key(Act::Close, kit::icon(Icon::Close, 14.0, ink(Act::Close, true)), true),
     ]
@@ -118,11 +117,11 @@ pub fn drop_view<'a>(wm: &'a Wm, p: &'static Palette) -> El<'a, Ev> {
     let sig = p.signal;
     if d.edge != 0 {
         let ws = super::wm::edge_ws(&wm.f.wins, wm.f.ws, d.edge);
-        let word = match ws {
-            _ if d.switched => format!("DESKTOP {}", wm.f.ws),
-            Some(n) if wm.f.wins.iter().any(|w| w.ws == n) => format!("HOLD · DESKTOP {n}"),
-            Some(n) => format!("HOLD · NEW DESKTOP {n}"),
-            None => "NO DESKTOP THERE".to_string(),
+        let word = match (d.switched, ws, d.edge) {
+            (true, _, _) => "Desktop changed",
+            (_, Some(_), -1) => "Hold for previous desktop",
+            (_, Some(_), _) => "Hold for next desktop",
+            _ => "No adjacent desktop",
         };
         // The bar fills out as the dwell runs, then the desktop slides over.
         let grow = if d.switched { 0.0 } else { d.dwell(std::time::Instant::now()) };
@@ -138,17 +137,25 @@ pub fn drop_view<'a>(wm: &'a Wm, p: &'static Palette) -> El<'a, Ev> {
             container(bar).width(Length::Fill).align_x(if d.edge < 0 { Alignment::Start } else { Alignment::End });
         return iced::widget::stack![bar, label].into();
     }
-    let Some(w) = d.target.as_deref().and_then(|id| wm.win(id)) else { return Space::new().into() };
-    let (dx, dy, width, height) = d.zone.projection(w.size.0 as f32, w.size.1 as f32);
-    let (x, y) = ((w.at.0 - wm.f.mon.x) as f32 + dx, (w.at.1 - wm.f.mon.y) as f32 + dy);
-    let label = container(text(d.zone.word()).font(label_bold()).size(15).color(p.on_signal))
-        .padding([10, 16])
-        .style(move |_| container::Style { border: iced::border::rounded(10), ..fill(sig) });
-    let frame = container(label).center_x(width).center_y(height).style(move |_| container::Style {
-        background: Some(Background::Color(Color { a: 0.18, ..sig })),
-        border: Border { color: sig, width: 2.0, radius: 14.0.into() },
-        ..Default::default()
-    });
+    let (ox, oy) = if d.outer {
+        (0, 0)
+    } else if let Some(w) = d.target.as_deref().and_then(|id| wm.win(id)) {
+        (w.at.0 - wm.f.mon.x, w.at.1 - wm.f.mon.y)
+    } else {
+        return Space::new().into();
+    };
+    let Some(rect) = d.preview else { return Space::new().into() };
+    let [dx, dy, width, height] = rect.map(|v| v.value);
+    let pad = 6.;
+    let x = ox as f32 + dx + pad;
+    let y = oy as f32 + dy + pad;
+    let frame = container(Space::new()).width((width - pad * 2.).max(1.)).height((height - pad * 2.).max(1.)).style(
+        move |_| container::Style {
+            background: Some(Background::Color(Color { a: 0.065, ..sig })),
+            border: Border { color: Color { a: 0.8, ..sig }, width: 1.5, radius: 18.0.into() },
+            ..Default::default()
+        },
+    );
     pin(frame).x(x).y(y).width(Length::Fill).height(Length::Fill).into()
 }
 

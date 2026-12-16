@@ -118,14 +118,14 @@ pub fn clear() {
     let _ = std::fs::write(path(), "");
 }
 
-/// "NOW", "5M", "2H", "3D": how long ago, in the log's short form.
+/// "Now", "5 min", "2 hr", "3 d": how long ago, in the log's short form.
 pub fn age(now: i64, t: i64) -> String {
     let s = (now - t).max(0);
     match s {
-        0..60 => "NOW".into(),
-        60..3600 => format!("{}M", s / 60),
-        3600..86400 => format!("{}H", s / 3600),
-        _ => format!("{}D", s / 86400),
+        0..60 => "Now".into(),
+        60..3600 => format!("{} min", s / 60),
+        3600..86400 => format!("{} hr", s / 3600),
+        _ => format!("{} d", s / 86400),
     }
 }
 
@@ -280,11 +280,11 @@ mod tests {
 
     #[test]
     fn ages_in_short_form() {
-        assert_eq!(age(100, 100), "NOW");
-        assert_eq!(age(100 + 300, 100), "5M");
-        assert_eq!(age(100 + 7200, 100), "2H");
-        assert_eq!(age(100 + 3 * 86400, 100), "3D");
-        assert_eq!(age(0, 50), "NOW");
+        assert_eq!(age(100, 100), "Now");
+        assert_eq!(age(100 + 300, 100), "5 min");
+        assert_eq!(age(100 + 7200, 100), "2 hr");
+        assert_eq!(age(100 + 3 * 86400, 100), "3 d");
+        assert_eq!(age(0, 50), "Now");
     }
 
     #[test]

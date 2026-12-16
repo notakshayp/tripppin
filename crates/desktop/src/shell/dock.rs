@@ -283,6 +283,7 @@ pub(super) fn icon_of(text: &str) -> (Option<String>, Option<String>) {
 /// The icon name of the launcher for `class`: the file is named after it, or says so.
 pub fn icon_name(class: &str, exec: &str) -> Option<String> {
     let first = exec.split_whitespace().next().and_then(|e| e.rsplit('/').next()).unwrap_or_default();
+    let mut matches = Vec::new();
     for dir in app_dirs() {
         let Ok(files) = std::fs::read_dir(dir) else { continue };
         for f in files.flatten() {
@@ -291,22 +292,37 @@ pub fn icon_name(class: &str, exec: &str) -> Option<String> {
             if path.extension().is_none_or(|e| e != "desktop") {
                 continue;
             }
-            let by_name = stem == class.to_lowercase() || (!first.is_empty() && stem == first.to_lowercase());
+            let by_name = stem == class.to_lowercase();
+            let by_exec = !first.is_empty() && stem == first.to_lowercase();
             let Ok(text) = std::fs::read_to_string(&path) else { continue };
             let (icon, wm) = icon_of(&text);
-            if (by_name || wm.is_some_and(|w| w.eq_ignore_ascii_case(class)))
+            let by_class = wm.is_some_and(|w| w.eq_ignore_ascii_case(class));
+            if (by_name || by_class || by_exec)
                 && let Some(icon) = icon
             {
-                return Some(icon);
+                // Prefer the window class over the command, which may be a shared wrapper.
+                let rank = if by_class {
+                    0
+                } else if by_name {
+                    1
+                } else {
+                    2
+                };
+                matches.push((rank, path, icon));
             }
         }
     }
-    None
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    matches.into_iter().next().map(|(_, _, icon)| icon).or_else(|| match class.to_ascii_lowercase().as_str() {
+        "chrome" | "google-chrome" | "google-chrome-stable" => Some("google-chrome".into()),
+        "chromium" | "chromium-browser" => Some("chromium".into()),
+        _ => None,
+    })
 }
 
 /// An icon name or path as a file: Papirus first, then the hicolor fallback and pixmaps.
 pub fn find_icon(name: &str) -> Option<PathBuf> {
-    find_icon_in(Path::new("/usr/share"), name)
+    super::launcher::dirs().iter().find_map(|share| find_icon_in(share, name))
 }
 
 pub(super) fn find_icon_in(share: &Path, name: &str) -> Option<PathBuf> {

@@ -1,0 +1,22 @@
+{
+  "title": "Trippers",
+  "kind": "declarative",
+  "w": 6,
+  "h": 4,
+  "permissions": {},
+  "sources": [{ "name": "t", "builtin": "trippers", "every_secs": 30 }],
+  "ui": {
+    "type": "list",
+    "items": "$t.items",
+    "max": 3,
+    "template": {
+      "type": "row",
+      "align": "center",
+      "gap": 8,
+      "children": [
+        { "type": "label", "text": "$item.name", "grow": 1 },
+        { "type": "label", "text": "$item.schedule", "size": "small", "tone": "muted" }
+      ]
+    }
+  }
+}

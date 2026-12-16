@@ -4,7 +4,8 @@
 use super::ui::{self, work};
 use crate::kit::{self, El, Key};
 use crate::theme::Palette;
-use iced::{Length, Task};
+use iced::widget::{column, container, row, text};
+use iced::{Alignment, Length, Task};
 use trip::builtins::{self, Entry};
 use trip::webwidget::{self as widgets, WebWidget as Widget};
 
@@ -100,93 +101,118 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
     }
 }
 
+fn widget_row<'a>(id: &str, title: &str, detail: &str, action: El<'a, Msg>, p: &'static Palette) -> El<'a, Msg> {
+    let mut desc = column![
+        text(title.to_owned())
+            .font(crate::theme::ui_bold())
+            .size(15)
+            .color(p.text)
+            .wrapping(text::Wrapping::WordOrGlyph)
+    ]
+    .spacing(3)
+    .width(Length::Fill);
+    if !detail.is_empty() {
+        desc = desc.push(ui::muted(detail, p));
+    }
+    let identity = row![kit::widget_mark(id, p), desc].spacing(12).align_y(Alignment::Center);
+    if kit::stacked() && description(id).is_empty() {
+        column![identity, container(action).padding(iced::Padding { left: 48., ..iced::Padding::ZERO })]
+            .spacing(5)
+            .into()
+    } else {
+        row![identity, action].spacing(10).align_y(Alignment::Center).into()
+    }
+}
+fn description(id: &str) -> &'static str {
+    match id {
+        "year-in-view" => "Days left this year",
+        "calendar" => "Today and progress through the week",
+        "clock" => "Local time and date",
+        "system" => "Live processor activity",
+        "trippers" => "Upcoming agent schedules",
+        "weather" => "Current conditions",
+        "memory" => "Memory usage and available capacity",
+        "battery" => "Charge level and power status",
+        "disk-space" => "Free storage on this computer",
+        _ => "",
+    }
+}
+
 pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let list: El<'_, Msg> = if s.list.is_empty() {
-        ui::muted(if s.loaded { "no widgets on the desk · add one below or ask the ai" } else { "reading..." }, p)
+        ui::muted(if s.loaded { "Your desktop has no widgets yet." } else { "Loading widgets…" }, p)
     } else {
         ui::table(
             s.list
                 .iter()
                 .map(|w| {
-                    let cmd: String = format!(
-                        "{} command(s) · net: {}",
-                        w.permissions.commands.len(),
-                        if w.permissions.net.is_empty() { "none".to_string() } else { w.permissions.net.join(", ") }
-                    );
-                    let title = ui::cell(
-                        ui::name(
-                            &kit::ellipsize(&w.title, if kit::stacked() { 22 } else { 38 }),
-                            &kit::ellipsize(&cmd, if kit::stacked() { 34 } else { 52 }),
-                            p,
-                        ),
-                        Length::Fill,
-                    );
-                    let meta = ui::cell(ui::muted(format!("{} · {}×{}", w.kind.name(), w.w, w.h), p), 150);
-                    let id = ui::cell(ui::muted(kit::ellipsize(&w.id, 18), p), 100);
-                    let hide = kit::key("Hide", Key::Ghost, Some(Msg::Hide(w.id.clone())), p);
-                    if kit::stacked() {
-                        iced::widget::column![title, ui::line(vec![meta, id]), hide]
-                            .spacing(8)
-                            .width(Length::Fill)
-                            .into()
-                    } else {
-                        ui::line(vec![title, meta, id, hide])
+                    let mut detail = String::new();
+                    if !w.permissions.commands.is_empty() {
+                        detail.push_str(&format!("{} permitted commands", w.permissions.commands.len()));
                     }
+                    if !w.permissions.net.is_empty() {
+                        if !detail.is_empty() {
+                            detail.push_str(" · ");
+                        }
+                        detail.push_str(&w.permissions.net.join(", "));
+                    }
+                    widget_row(
+                        &w.id,
+                        &w.title,
+                        &detail,
+                        kit::key("Hide", Key::Ghost, Some(Msg::Hide(w.id.clone())), p),
+                        p,
+                    )
                 })
                 .collect(),
             p,
         )
     };
     let addable: El<'_, Msg> = if s.catalog.is_empty() {
-        ui::muted("nothing hidden · every built-in widget is on the desk", p)
+        ui::muted(if s.loaded { "No widgets available to add." } else { "Loading catalog…" }, p)
     } else {
         ui::table(
             s.catalog
                 .iter()
                 .map(|e| {
-                    let how = if e.hidden { "hidden" } else { "built in" };
-                    let title = ui::cell(
-                        ui::name(&kit::ellipsize(&e.title, if kit::stacked() { 22 } else { 38 }), how, p),
-                        Length::Fill,
-                    );
-                    let meta = ui::cell(ui::muted(format!("{} · {}×{}", e.kind, e.w, e.h), p), 150);
-                    let add = kit::key("Add", Key::Signal, Some(Msg::Add(e.id.clone())), p);
-                    let mut actions = vec![add];
+                    let detail = description(&e.id);
+                    let mut actions =
+                        vec![kit::icon_button(kit::Icon::Plus, "Add widget", Some(Msg::Add(e.id.clone())), p)];
                     if e.hidden {
                         if s.confirm.as_deref() == Some(e.id.as_str()) {
-                            actions.push(kit::key("Delete for good?", Key::Solid, Some(Msg::Delete(e.id.clone())), p));
-                            actions.push(kit::key("No", Key::Ghost, Some(Msg::CancelDelete), p));
+                            actions.push(kit::key(
+                                "Delete permanently",
+                                Key::Solid,
+                                Some(Msg::Delete(e.id.clone())),
+                                p,
+                            ));
+                            actions.push(kit::key("Cancel", Key::Ghost, Some(Msg::CancelDelete), p));
                         } else {
-                            actions.push(kit::key("Trash", Key::Ghost, Some(Msg::AskDelete(e.id.clone())), p));
+                            actions.push(kit::key("Delete", Key::Ghost, Some(Msg::AskDelete(e.id.clone())), p));
                         }
                     }
-                    if kit::stacked() {
-                        iced::widget::column![title, meta, ui::line(actions)].spacing(8).width(Length::Fill).into()
-                    } else {
-                        let mut cells = vec![title, meta];
-                        cells.extend(actions);
-                        ui::line(cells)
-                    }
+                    widget_row(&e.id, &e.title, detail, ui::wrap_row(actions), p)
                 })
                 .collect(),
             p,
         )
     };
-    let arrange: El<'_, Msg> = iced::widget::row![
-        kit::key("Arrange", Key::Signal, Some(Msg::Arrange), p),
-        kit::key("+ New widget", Key::Ghost, Some(Msg::New), p),
-        ui::muted("drag widgets on the desktop · snaps to a 40 px grid · corner resizes · Super+W", p),
-    ]
-    .spacing(16)
-    .align_y(iced::Alignment::Center)
-    .into();
     ui::page(
         &s.msg,
         vec![
-            ui::spec("Arrange", arrange, p),
-            ui::spec(&format!("On the desk · {}", s.list.len()), list, p),
-            ui::spec(&format!("Add a widget · {}", s.catalog.len()), addable, p),
+            ui::block(&format!("On the desktop · {}", s.list.len()), list, p),
+            ui::block("Widget library", addable, p),
         ],
         p,
     )
+}
+
+pub fn toolbar(p: &'static Palette, side: f32) -> El<'static, Msg> {
+    iced::widget::container(ui::wrap_row(vec![
+        kit::key("Arrange", Key::Signal, Some(Msg::Arrange), p),
+        kit::key("New widget", Key::Ghost, Some(Msg::New), p),
+    ]))
+    .padding(iced::Padding { left: side, right: side, top: 0., bottom: 16. })
+    .width(iced::Length::Fill)
+    .into()
 }

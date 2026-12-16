@@ -61,14 +61,125 @@ pub fn dispatch(args: &str) {
     let _ = request(&format!("dispatch {args}"));
 }
 
-/// Everything the bar and dock need, in four quick requests.
+/// Everything the bar and dock need.
 pub fn snapshot() -> Option<Snapshot> {
-    Some(Snapshot {
-        active: parse_active(&request("j/activewindow").ok()?),
-        workspace: parse_active_workspace(&request("j/activeworkspace").ok()?),
-        workspaces: parse_workspaces(&request("j/workspaces").ok()?),
-        clients: parse_clients(&request("j/clients").ok()?),
-    })
+    let active = parse_active(&request("j/activewindow").ok()?);
+    let workspace = parse_active_workspace(&request("j/activeworkspace").ok()?);
+    let clients = parse_clients(&request("j/clients").ok()?);
+    let workspaces = client_desktops(&clients);
+    Some(Snapshot { active, workspace, workspaces, clients })
+}
+
+/// Widget hosts can occupy a workspace without a user window.
+pub fn client_desktops(clients: &[Client]) -> Vec<i64> {
+    let mut ids: Vec<_> = clients
+        .iter()
+        .filter(|c| c.workspace > 0 && !c.class.to_lowercase().starts_with("tripppin-widgets"))
+        .map(|c| c.workspace)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Display numbers follow the order of visible desktops. Dispatch retains the workspace ID.
+pub fn desktop_number(ids: &[i64], id: i64) -> Option<usize> {
+    ids.iter().position(|&n| n == id).map(|i| i + 1)
+}
+
+/// Resolve a one-based display number to its compositor workspace ID.
+pub fn desktop_at(ids: &[i64], number: usize) -> Option<i64> {
+    number.checked_sub(1).and_then(|i| ids.get(i).copied())
+}
+
+/// Resolve the next ordinal only when it is exactly one past the visible desktops.
+pub fn desktop_target(ids: &[i64], number: usize) -> Option<Option<i64>> {
+    if let Some(id) = desktop_at(ids, number) {
+        Some(Some(id))
+    } else if number == ids.len() + 1 {
+        Some(None)
+    } else {
+        None
+    }
+}
+
+/// Choose an ID beyond all compositor workspaces, including hidden widget workspaces.
+pub fn next_unused_id(ids: &[i64], raw: &str) -> Option<i64> {
+    let value = json(raw);
+    let occupied = value.as_array().into_iter().flatten().filter_map(|w| w["id"].as_i64());
+    ids.iter().copied().chain(occupied).filter(|&id| id > 0).max().unwrap_or(0).checked_add(1)
+}
+
+pub fn new_desktop_id(ids: &[i64]) -> Option<i64> {
+    next_unused_id(ids, &request("j/workspaces").ok()?)
+}
+
+/// User-created empty desktops are shared with the overview for this session.
+fn pinned_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR").map(|d| std::path::PathBuf::from(d).join("tripppin-desktops.json"))
+}
+
+pub fn pinned_desktops() -> Vec<i64> {
+    pinned_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<Vec<i64>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&id| id > 0)
+        .collect()
+}
+
+pub fn save_pinned_desktops(ids: &[i64]) {
+    if let Some(path) = pinned_path()
+        && let Ok(data) = serde_json::to_vec(ids)
+    {
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&temp, data).is_ok() {
+            let _ = std::fs::rename(temp, path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod desktop_number_tests {
+    use super::*;
+
+    #[test]
+    fn numbers_are_contiguous_and_keep_real_ids() {
+        let ids = visible_desktops(vec![9, 3, 1, -99, 3], 3);
+        assert_eq!(ids, vec![1, 3, 9]);
+        assert_eq!(desktop_number(&ids, 3), Some(2));
+        assert_eq!(desktop_number(&ids, 9), Some(3));
+        assert_eq!(desktop_number(&ids, 7), None);
+        assert_eq!(desktop_at(&ids, 2), Some(3));
+        assert_eq!(desktop_at(&ids, 3), Some(9));
+        assert_eq!(desktop_at(&ids, 0), None);
+        assert_eq!(desktop_at(&ids, 4), None);
+    }
+
+    #[test]
+    fn next_number_creates_an_unused_id_without_exposing_hidden_workspaces() {
+        let ids = vec![1, 3];
+        assert_eq!(desktop_target(&ids, 2), Some(Some(3)));
+        assert_eq!(desktop_target(&ids, 3), Some(None));
+        assert_eq!(desktop_target(&ids, 4), None);
+        assert_eq!(desktop_target(&ids, 0), None);
+        assert_eq!(next_unused_id(&ids, r#"[{"id":1},{"id":3},{"id":8},{"id":-99}]"#), Some(9));
+        assert_eq!(next_unused_id(&ids, "[]"), Some(4));
+        assert_eq!(next_unused_id(&[i64::MAX], "[]"), None);
+    }
+
+    #[test]
+    fn widget_hosts_do_not_create_desktops() {
+        let clients = parse_clients(
+            r#"[{"class":"firefox","workspace":{"id":3}},
+            {"class":"tripppin-widgets","workspace":{"id":8}},
+            {"class":"tripppin-widgets-web","workspace":{"id":9}},
+            {"class":"kitty","workspace":{"id":3}},
+            {"class":"kitty","workspace":{"id":-99}}]"#,
+        );
+        assert_eq!(client_desktops(&clients), vec![3]);
+    }
 }
 
 fn json(s: &str) -> Value {
@@ -106,6 +217,7 @@ fn no_phantom_desktops() {
 }
 
 /// Ids of the real workspaces (special ones, like the scratchpad, have negative ids).
+#[cfg(test)]
 pub fn parse_workspaces(s: &str) -> Vec<i64> {
     let mut ids: Vec<i64> = json(s)
         .as_array()

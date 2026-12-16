@@ -153,12 +153,14 @@ fn ov_boot() -> (OvApp, Task<OvMsg>) {
 fn ov_update(a: &mut OvApp, m: OvMsg) -> Task<OvMsg> {
     match m {
         OvMsg::Ev(ev) => {
+            let refresh = matches!(ev, overview::Ev::Refresh);
             if a.0.update(ev) == Act::Close {
                 return iced::exit();
             }
+            return if refresh { a.0.refresh(true) } else { a.0.follow_up() }.map(OvMsg::Ev);
         }
         OvMsg::Sock => a.0.toggle(),
-        OvMsg::Hypr => return Task::perform(async { overview::fetch() }, |d| OvMsg::Ev(overview::Ev::Data(d))),
+        OvMsg::Hypr => return a.0.refresh(false).map(OvMsg::Ev),
         OvMsg::Shot(s) => return crate::shot::save(s),
         #[cfg(target_os = "linux")]
         _ => {}

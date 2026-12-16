@@ -1,0 +1,44 @@
+{
+  "title": "Year in view",
+  "kind": "declarative",
+  "w": 8,
+  "h": 5,
+  "permissions": {},
+  "sources": [
+    {
+      "name": "data",
+      "builtin": "time",
+      "every_secs": 900
+    }
+  ],
+  "ui": {
+    "type": "col",
+    "gap": 8,
+    "children": [
+      {
+        "type": "label",
+        "text": "$data.year · Day $data.day_of_year",
+        "size": "small",
+        "tone": "signal"
+      },
+      {
+        "type": "label",
+        "text": "$data.year_progress%",
+        "size": "huge",
+        "tone": "text"
+      },
+      {
+        "type": "cells",
+        "value": "$data.year_progress",
+        "max": 100,
+        "count": 20
+      },
+      {
+        "type": "label",
+        "text": "Days remaining · $data.days_left",
+        "size": "small",
+        "tone": "muted"
+      }
+    ]
+  }
+}

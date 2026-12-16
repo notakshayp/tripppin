@@ -2,20 +2,19 @@
 //! open, quick settings with the log under it, or the Tripppin menu, each over a catcher
 //! surface that closes them on an outside click.
 
+mod studio;
 use super::dictate::{self, Dictation};
 use super::launcher::{self, Launcher};
 use super::notify::{self, Note};
 use super::wm::{self, Ev as WmEv};
 use super::wmui;
-use super::{assist, desk, dock, hypr, overview, short_date, status, systheme};
+use super::{desk, dock, hypr, overview, status, systheme};
 use crate::kit::{self, El};
 use crate::spring::Spring;
 use crate::theme::Caps;
 use crate::theme::{self, Mode, Palette, label_bold, label_font, ui};
 use iced::futures::{SinkExt, StreamExt};
-use iced::widget::{
-    Space, button, column, container, image, mouse_area, responsive, row, scrollable, stack, svg, text,
-};
+use iced::widget::{Space, button, column, container, image, mouse_area, responsive, row, stack, svg, text};
 use iced::window::Id;
 use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, event, keyboard, window};
 use iced_layershell::build_pattern::daemon;
@@ -38,16 +37,9 @@ const KEY_W: f32 = 64.0;
 const DESK_KEY: f32 = 27.0;
 
 const PANEL_W: f32 = 440.0;
-const PANEL_H: u32 = 376;
-/// The row POWER opens under the panel.
-const POWER_ROW: u32 = 48;
-/// Room on the right of a panel for the gap to the screen edge, and the hard shadow.
-const GAP: u32 = 8;
+// Reserve space inside the scroll viewport for the floating shadow and scrollbar.
+const PANEL_MARGIN: f32 = 18.;
 const SHADOW: u32 = 10;
-const PANEL_TOP: i32 = 48;
-/// The slider track's width: panel less the icon, percentage, padding and gaps.
-const FADER_W: f32 = PANEL_W - 2.0 - 40.0 - 28.0 - 36.0 - 20.0;
-const NOTE_H: f32 = 128.0;
 const MENU_W: u32 = 200;
 const MENU_ROW: u32 = 36;
 const MENU_ITEMS: usize = 6;
@@ -96,6 +88,7 @@ pub fn run() -> anyhow::Result<()> {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
+    Handle,
     Dock,
     /// The widgets: under the windows, or over them while arranging.
     Desk,
@@ -105,8 +98,6 @@ enum Kind {
     Dictate,
     /// The desktops overview, full screen.
     Overview,
-    /// Shortcut assist: the list of Super combos, shown while Super is held.
-    Assist,
     /// The app launcher, full screen.
     Launcher,
     /// The strip of controls on the focused window.
@@ -130,6 +121,7 @@ enum Switch {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum PanelKind {
+    App { left: i32 },
     QuickLog,
     Menu,
     Dock { left: i32 },
@@ -157,10 +149,8 @@ struct Shell {
     desk_cache: iced::widget::canvas::Cache,
     /// The desk background chosen in Settings → Appearance, and how far its terrain has evolved.
     desk_style: theme::Desk,
-    /// How far the topography has evolved, in seconds since the shell started.
-    desk_secs: f32,
-    desk_t0: Instant,
-    desk_frames: (u32, Instant),
+    desk_ask_started: Option<Instant>,
+    desk_ask_progress: f32,
     /// The lock screen is up: the desk animation stops.
     locked: bool,
     snap_busy: bool,
@@ -179,6 +169,8 @@ struct Shell {
     notified: usize,
     /// An automatic update is running (#110).
     auto_busy: bool,
+    quiet: bool,
+    clock_shown: bool,
     notes: Vec<Note>,
     tail: notify::Tail,
 
@@ -192,9 +184,6 @@ struct Shell {
     ov: Option<(Id, overview::Overview)>,
     /// The app launcher, while it is open.
     apps: Option<(Id, Launcher)>,
-    /// Shortcut assist: Super is down and the hold timer runs; its surface and list once shown.
-    assist_wait: Option<(Instant, std::time::Duration)>,
-    assist: Option<(Id, Vec<assist::Group>, Instant)>,
     /// The dock surface when visible (`None` when hidden in Settings -> Desktop).
     dock_id: Option<Id>,
     /// The dock key whose menu is open.
@@ -202,6 +191,10 @@ struct Shell {
     /// Window controls, drag, focus mode and the tile limit.
     wm: wm::Wm,
     /// The controls' surface and where it sits (monitor pixels).
+    handles: HashMap<Id, super::edge::Seam>,
+    divider_until: Option<Instant>,
+    divider_hover: Option<Id>,
+    context_app: Option<String>,
     ctl: Option<(Id, (i32, i32))>,
     drop_id: Option<Id>,
     shelf_id: Option<Id>,
@@ -221,9 +214,6 @@ struct Shell {
     ws_rename: Option<(i64, String)>,
     /// A short line under quick settings when a control's command failed.
     qerr: Option<String>,
-    /// The fader being dragged and where the pointer last was in each.
-    fader_drag: Option<usize>,
-    fader_x: [f32; 2],
 }
 
 impl Shell {
@@ -255,9 +245,8 @@ impl Shell {
             desk_scroll: 0,
             desk_cache: iced::widget::canvas::Cache::new(),
             desk_style: theme::load_desk(),
-            desk_secs: 0.0,
-            desk_t0: Instant::now(),
-            desk_frames: (0, Instant::now()),
+            desk_ask_started: None,
+            desk_ask_progress: 0.0,
             locked: false,
             snap_busy: true,
             snap_again: false,
@@ -271,6 +260,8 @@ impl Shell {
             updates: 0,
             notified: 0,
             auto_busy: false,
+            quiet: false,
+            clock_shown: clock_visible(),
             notes,
             tail,
             surfaces,
@@ -280,11 +271,13 @@ impl Shell {
             dict_id: None,
             ov: None,
             apps: None,
-            assist_wait: None,
-            assist: None,
             dock_id,
             dock_menu: None,
             wm: wm::Wm::new(),
+            handles: HashMap::new(),
+            divider_until: None,
+            divider_hover: None,
+            context_app: None,
             ctl: None,
             drop_id: None,
             shelf_id: None,
@@ -293,12 +286,10 @@ impl Shell {
             apps_stamp: dock::apps_stamp(),
             applied: (Mode::load(), signal),
             ws_names: overview::load_names(),
-            pinned_ws: Vec::new(),
+            pinned_ws: hypr::pinned_desktops(),
             ws_menu: None,
             ws_rename: None,
             qerr: None,
-            fader_drag: None,
-            fader_x: [0.0; 2],
         };
         s.rebuild_keys();
         let dock = match dock_id {
@@ -335,7 +326,7 @@ impl Shell {
     fn rebuild_keys(&mut self) {
         let focused = self.snap.active.as_ref().map_or("", |a| a.0.as_str());
         self.keys = dock::merge(&self.pins, &self.snap.clients, focused, &self.installed);
-        for k in self.keys.iter().filter(|k| k.glyph.is_none()) {
+        for k in &self.keys {
             self.icons.entry(k.class.to_lowercase()).or_insert_with(|| {
                 let name = dock::icon_name(&k.class, &k.exec).unwrap_or_else(|| k.class.to_lowercase());
                 dock::find_icon(&name)
@@ -402,14 +393,7 @@ impl Shell {
         diag::log("shell", "PANEL", "close", &format!("ids={ids:?}"));
         Task::batch(ids.into_iter().map(window::close))
     }
-
-    fn quick_height(&self) -> u32 {
-        PANEL_H + if self.power { POWER_ROW } else { 0 }
-    }
 }
-
-/// How often the contours move: the terrain changes slowly, so a dozen frames a second is smooth.
-const DESK_FRAME: std::time::Duration = std::time::Duration::from_micros(1_000_000 / desk::FPS);
 
 impl Shell {
     /// Windows cover the desktop in view: the desk shows nothing and stays still.
@@ -417,26 +401,10 @@ impl Shell {
         self.snap.clients.iter().any(|c| c.workspace == self.snap.workspace)
     }
 
-    fn desk_animating(&self) -> bool {
-        !crate::spring::reduced() && self.desk_style == theme::Desk::Topography && !self.locked && !self.desk_covered()
-    }
-
     /// The look changed: redraw the ground in the new colours.
     fn reload_desk(&mut self) {
         self.desk_style = theme::load_desk();
         self.desk_cache.clear();
-    }
-
-    /// Moves the terrain on to where the clock says it is now.
-    fn tick_desk(&mut self) {
-        self.desk_secs = self.desk_t0.elapsed().as_secs_f32();
-        let (n, since) = &mut self.desk_frames;
-        *n += 1;
-        if since.elapsed().as_secs() >= 10 {
-            diag::log("shell", "DESK", "fps", &format!("{:.1}", *n as f32 / since.elapsed().as_secs_f32()));
-            *n = 0;
-            *since = Instant::now();
-        }
     }
 }
 
@@ -484,6 +452,13 @@ fn spawn(cmd: &str) {
 #[to_layer_message(multi)]
 #[derive(Debug, Clone)]
 enum Msg {
+    RefreshTiles,
+    Geometry(Vec<wm::Win>),
+    DividerHover(Id, bool),
+    Grip(String, String),
+    WindowMenu(String),
+    Activate(String),
+    WindowAction(String, wm::Act),
     Tick,
     Frame(Instant),
     Hypr(Option<hypr::Snapshot>),
@@ -518,11 +493,8 @@ enum Msg {
     Toggle(Switch),
     Bright(u8),
     Volume(u8),
-    /// A fader (0 display, 1 sound) was pressed, dragged (x in the bar) or let go.
-    FaderPress(usize),
-    FaderAt(usize, f32),
-    FaderRelease,
     PowerRow,
+    Quiet,
     DismissNote(Note),
     ClearLog,
     Dict(dictate::Event),
@@ -531,13 +503,9 @@ enum Msg {
     /// `tripppin-desktop shell --overview` was run: open the overview, or close it.
     OvToggle,
     Ov(overview::Ev),
+    OvCaptured(Id, overview::Ev),
     /// `tripppin-desktop shell --apps` (or the dock's last key): open the launcher, or close it.
     AppsToggle,
-    /// Super went down or up (from Hyprland), the hold elapsed, or something else ended the list.
-    AssistDown,
-    AssistUp,
-    AssistShow,
-    AssistHide,
     Apps(launcher::Ev),
     /// A right-click on a dock key.
     DockMenu(usize),
@@ -550,6 +518,7 @@ enum Msg {
     DeskScroll(i32),
     /// Time for the next topography frame.
     DeskFrame,
+    DividerSettle,
     Wm(WmEv),
 }
 
@@ -581,46 +550,9 @@ enum DockAct {
 fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
     let _span = diag::Span::start("shell", "update", format!("{m:?}").chars().take(64).collect::<String>(), 10);
     match m {
-        Msg::Wm(WmEv::HoldStart) => return Task::batch([update(s, Msg::AssistHide), wm_update(s, WmEv::HoldStart)]),
         Msg::Wm(ev) => return wm_update(s, ev),
         Msg::OvToggle => return ov_toggle(s),
         Msg::AppsToggle => return apps_toggle(s),
-        Msg::AssistDown => {
-            if s.assist.is_none() && s.ov.is_none() && s.apps.is_none() && s.wm.drag.is_none() && s.wm.hold.is_none() {
-                s.assist_wait = assist::hold().map(|delay| (Instant::now(), delay));
-            }
-            return Task::none();
-        }
-        Msg::AssistUp | Msg::AssistHide => {
-            s.assist_wait = None;
-            return s.assist.take().map_or_else(Task::none, |(id, ..)| window::close(id));
-        }
-        Msg::AssistShow => {
-            if !s.assist_wait.is_some_and(|(start, delay)| start.elapsed() >= delay) || s.assist.is_some() {
-                return Task::none();
-            }
-            let id = Id::unique();
-            s.assist_wait = None;
-            s.surfaces.insert(id, Kind::Assist);
-            s.assist = Some((id, assist::load(), Instant::now()));
-            let settings = NewLayerShellSettings {
-                size: Some((0, 0)),
-                layer: Layer::Overlay,
-                anchor: Anchor::all(),
-                exclusive_zone: Some(-1),
-                keyboard_interactivity: KeyboardInteractivity::Exclusive,
-                namespace: Some("tripppin-assist".into()),
-                ..Default::default()
-            };
-            return Task::done(Msg::NewLayerShell { settings, id });
-        }
-        Msg::HyprEvent if s.assist_wait.is_some() => {
-            s.assist_wait = None;
-            return update_main(s, Msg::HyprEvent);
-        }
-        Msg::HyprEvent if s.assist.as_ref().is_some_and(|a| a.2.elapsed() > std::time::Duration::from_millis(300)) => {
-            return Task::batch([update_main(s, Msg::HyprEvent), update(s, Msg::AssistHide)]);
-        }
         Msg::Apps(ev) => {
             let Some((id, l)) = &mut s.apps else { return Task::none() };
             let id = *id;
@@ -666,8 +598,23 @@ fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
             }
             return Task::none();
         }
+        Msg::DividerSettle => {
+            if s.divider_until.is_some_and(|until| Instant::now() >= until) {
+                s.divider_until = None;
+                return wm_fetch(s);
+            }
+            return Task::none();
+        }
         Msg::DeskFrame => {
-            s.tick_desk();
+            if let Some(start) = s.desk_ask_started {
+                let t = (start.elapsed().as_secs_f32() / 0.22).min(1.0);
+                s.desk_ask_progress = t * t * (3.0 - 2.0 * t);
+                if t >= 1.0 {
+                    s.desk_ask_started = None;
+                    s.desk_ask_progress = 0.0;
+                    spawn("tripppin-desktop ask --quick");
+                }
+            }
             return Task::none();
         }
         Msg::RefreshLook => {
@@ -682,25 +629,29 @@ fn update(s: &mut Shell, m: Msg) -> Task<Msg> {
             }
             return Task::none();
         }
-        Msg::Ov(ev) => {
+        Msg::OvCaptured(id, _) if s.ov.as_ref().is_none_or(|(current, _)| *current != id) => return Task::none(),
+        Msg::Ov(ev) | Msg::OvCaptured(_, ev) => {
             let Some((id, o)) = &mut s.ov else { return Task::none() };
             let id = *id;
+            let refresh = matches!(ev, overview::Ev::Refresh);
             if o.update(ev) == overview::Act::Close {
                 s.ov = None;
                 return window::close(id);
             }
-            return Task::none();
+            return if refresh { o.refresh(true) } else { o.follow_up() }.map(move |ev| Msg::OvCaptured(id, ev));
         }
         Msg::HyprEvent if s.ov.is_some() => {
-            return Task::batch([update_main(s, Msg::HyprEvent), ov_fetch()]);
+            return Task::batch([update_main(s, Msg::HyprEvent), ov_fetch(s)]);
         }
         _ => {}
     }
     update_main(s, m)
 }
 
-fn ov_fetch() -> Task<Msg> {
-    Task::perform(async { overview::fetch() }, |d| Msg::Ov(overview::Ev::Data(d)))
+fn ov_fetch(s: &mut Shell) -> Task<Msg> {
+    let Some((id, o)) = &mut s.ov else { return Task::none() };
+    let id = *id;
+    o.refresh(false).map(move |ev| Msg::OvCaptured(id, ev))
 }
 
 fn apps_toggle(s: &mut Shell) -> Task<Msg> {
@@ -719,6 +670,7 @@ fn apps_toggle(s: &mut Shell) -> Task<Msg> {
         layer: Layer::Overlay,
         anchor: Anchor::all(),
         exclusive_zone: Some(-1),
+        margin: Some((BAR_H as i32, 0, 0, 0)),
         keyboard_interactivity: KeyboardInteractivity::Exclusive,
         namespace: Some("tripppin-apps".into()),
         ..Default::default()
@@ -864,11 +816,77 @@ fn ov_toggle(s: &mut Shell) -> Task<Msg> {
         namespace: Some("tripppin-overview".into()),
         ..Default::default()
     };
-    closing.chain(Task::done(Msg::NewLayerShell { settings, id })).chain(ov_fetch())
+    closing.chain(Task::done(Msg::NewLayerShell { settings, id })).chain(ov_fetch(s))
 }
 
 fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
     match m {
+        Msg::DividerHover(id, entered) => {
+            if entered && s.handles.contains_key(&id) {
+                s.divider_hover = Some(id);
+            } else if !entered && s.divider_hover == Some(id) {
+                s.divider_hover = None;
+            }
+            return Task::none();
+        }
+        Msg::RefreshTiles => return wm_fetch(s),
+        Msg::Geometry(wins) => {
+            if s.locked || s.wm.drag.is_some() {
+                return Task::none();
+            }
+            // A resize can change both neighbours without a window event.
+            // Recover missing tiles instead of waiting for another pointer move.
+            let ws = s.wm.f.ws;
+            let tiled = |w: &&wm::Win| w.ws == ws && !w.floating;
+            if wins.iter().filter(tiled).count() != super::edge::tiles(&s.wm.f).count()
+                || wins
+                    .iter()
+                    .filter(tiled)
+                    .any(|n| !super::edge::tiles(&s.wm.f).any(|w| w.addr == n.addr && w.pid == n.pid))
+            {
+                return wm_fetch(s);
+            }
+            let mut changed = false;
+            for w in &mut s.wm.f.wins {
+                if w.ws == s.wm.f.ws
+                    && !w.floating
+                    && let Some(n) =
+                        wins.iter().find(|n| n.addr == w.addr && n.ws == w.ws && n.pid == w.pid && !n.floating)
+                    && (w.at, w.size) != (n.at, n.size)
+                {
+                    w.at = n.at;
+                    w.size = n.size;
+                    changed = true;
+                }
+            }
+            return if changed { wm_sync(s) } else { Task::none() };
+        }
+        Msg::Grip(src, partner) => {
+            let origin = wm::cursor();
+            let task = wm_update(s, WmEv::Address(src, wm::Act::Grip));
+            if let Some(d) = &mut s.wm.drag {
+                d.partner = origin.map(|_| partner);
+                d.origin = origin;
+            }
+            return task;
+        }
+        Msg::Activate(addr) => {
+            if s.wm.win(&addr).is_some() {
+                let close = s.apps.take().map_or_else(Task::none, |(id, _)| window::close(id));
+                return close.chain(wm_run(vec![format!("focuswindow address:{addr}")]));
+            }
+        }
+        Msg::WindowMenu(addr) => {
+            let mon = s.wm.f.mon;
+            let left =
+                wm::cursor().map_or(100., |pt| pt.0 - mon.x as f32 - 18.).clamp(4., (mon.w - 224.).max(4.)) as i32;
+            s.context_app = Some(addr);
+            return s.open_overlay_panel(PanelKind::App { left });
+        }
+        Msg::WindowAction(addr, act) => {
+            let close = s.close_panel();
+            return close.chain(Task::done(Msg::Wm(WmEv::Address(addr, act))));
+        }
         Msg::Tick => return tick(s),
         Msg::Dict(e) => {
             s.dict.on(e, Instant::now());
@@ -889,6 +907,10 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
         }
         Msg::Hypr(snap) => {
             if let Some(snap) = snap {
+                // A numbered shortcut can pin an empty desktop from another process.
+                if s.snap.workspace != snap.workspace {
+                    s.pinned_ws = hypr::pinned_desktops();
+                }
                 s.snap = snap;
             }
             s.rebuild_keys();
@@ -952,6 +974,10 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
         Msg::WindowClosed(id) => {
             diag::trace("shell", "window_closed", &format!("id={id:?}"));
             s.surfaces.remove(&id);
+            s.handles.remove(&id);
+            if s.divider_hover == Some(id) {
+                s.divider_hover = None;
+            }
             if s.drop_id == Some(id) {
                 s.drop_id = None;
                 s.wm.drag = None;
@@ -961,9 +987,6 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             }
             if s.dock_id == Some(id) {
                 s.dock_id = None;
-            }
-            if s.assist.as_ref().is_some_and(|a| a.0 == id) {
-                s.assist = None;
             }
             if s.open.as_ref().is_some_and(|o| o.panel == id) {
                 s.open = None;
@@ -1008,7 +1031,10 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
         }
         Msg::WsAdd => {
             let cur = s.snap.workspace;
-            let n = cur.max(s.snap.workspaces.iter().chain(&s.pinned_ws).copied().max().unwrap_or(0)).saturating_add(1);
+            let mut ids = s.snap.workspaces.clone();
+            ids.extend(&s.pinned_ws);
+            ids.push(cur);
+            let Some(n) = hypr::new_desktop_id(&ids) else { return Task::none() };
             diag::log("shell", "WS", "add", &format!("cur={cur} new={n}"));
             if !s.pinned_ws.contains(&cur) {
                 s.pinned_ws.push(cur);
@@ -1016,6 +1042,7 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             if !s.pinned_ws.contains(&n) {
                 s.pinned_ws.push(n);
             }
+            hypr::save_pinned_desktops(&s.pinned_ws);
             std::thread::spawn(move || {
                 let _ = hypr::request(&format!("keyword workspace {cur},persistent:true"));
                 let _ = hypr::request(&format!("keyword workspace {n},persistent:true"));
@@ -1025,6 +1052,7 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
         Msg::WsMenu(n) => return open_ws_menu(s, n),
         Msg::WsAct(WsAct::Close(n)) => {
             s.pinned_ws.retain(|&w| w != n);
+            hypr::save_pinned_desktops(&s.pinned_ws);
             let mut ids = s.snap.workspaces.clone();
             for &w in &s.pinned_ws {
                 if !ids.contains(&w) {
@@ -1063,7 +1091,7 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
                     let i = (n - 1).max(0) as usize;
                     let have = s.ws_names.len();
                     if have <= i {
-                        s.ws_names.extend((have..=i).map(|j| overview::name_of(&[], j as i64 + 1)));
+                        s.ws_names.resize(i + 1, String::new());
                     }
                     s.ws_names[i] = name.trim().caps();
                     overview::save_names(&s.ws_names);
@@ -1116,18 +1144,6 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
                 Msg::QuickDone,
             );
         }
-        Msg::FaderAt(k, x) => {
-            s.fader_x[k.min(1)] = x;
-            if s.fader_drag != Some(k) {
-                return Task::none();
-            }
-            return fader_set(s, k);
-        }
-        Msg::FaderPress(k) => {
-            s.fader_drag = Some(k);
-            return fader_set(s, k);
-        }
-        Msg::FaderRelease => s.fader_drag = None,
         Msg::Volume(p) => {
             s.st.vol = Some((p, false));
             crate::settings::save_volume(Some(p), Some(false));
@@ -1142,6 +1158,9 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
         }
         Msg::PowerRow => {
             s.power = !s.power;
+        }
+        Msg::Quiet => {
+            s.quiet = !s.quiet;
         }
         Msg::DismissNote(note) => {
             if let Some(i) = s.notes.iter().position(|n| n == &note)
@@ -1161,7 +1180,11 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
             return Task::none();
         }
         Msg::Desk(desk::Msg::Ask) => {
-            spawn("tripppin-desktop ask --quick");
+            if crate::spring::reduced() {
+                spawn("tripppin-desktop ask --quick");
+            } else if s.desk_ask_started.is_none() {
+                s.desk_ask_started = Some(Instant::now());
+            }
             return Task::none();
         }
         Msg::Desk(desk::Msg::Add) => {
@@ -1182,10 +1205,13 @@ fn update_main(s: &mut Shell, m: Msg) -> Task<Msg> {
     Task::none()
 }
 
-/// Applies the pointer's place in fader `k`: 0 is display, 1 is sound.
-fn fader_set(s: &mut Shell, k: usize) -> Task<Msg> {
-    let pct = (s.fader_x[k.min(1)] / FADER_W * 100.0).round().clamp(0.0, 100.0) as u8;
-    update_main(s, if k == 0 { Msg::Bright(pct.max(1)) } else { Msg::Volume(pct) })
+fn clock_visible() -> bool {
+    let Some(home) = std::env::var_os("HOME") else { return false };
+    let folder = PathBuf::from(home).join(".local/share/tripppin/widgets/clock");
+    std::fs::read_to_string(folder.join("widget.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .is_some_and(|w| w["hidden"] != true)
 }
 
 fn tick(s: &mut Shell) -> Task<Msg> {
@@ -1225,6 +1251,10 @@ fn tick(s: &mut Shell) -> Task<Msg> {
     }
 
     if s.ticks.is_multiple_of(STATUS_EVERY) {
+        s.clock_shown = clock_visible();
+        if !s.handles.is_empty() && s.wm.drag.is_none() {
+            tasks.push(wm_fetch(s));
+        }
         tasks.push(Task::done(Msg::HyprEvent));
         let prev = s.st.clone();
         tasks.push(Task::perform(async move { status::read(&prev, false) }, Msg::Status));
@@ -1335,38 +1365,18 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
                 "dock-off" => Msg::DockSet(false),
                 "look" => Msg::RefreshLook,
                 l if l.starts_with("desk-scroll ") => Msg::DeskScroll(l[12..].trim().parse().unwrap_or(0)),
-                "assist-down" => Msg::AssistDown,
                 "mdrag-down" => Msg::Wm(WmEv::HoldStart),
                 "mdrag-up" => Msg::Wm(WmEv::HoldEnd),
-                "assist-up" => Msg::AssistUp,
+                "assist-down" | "assist-up" => Msg::Wm(WmEv::Noop), // Older session bindings.
                 _ => Msg::OvToggle,
             })
         }),
     ];
-    if s.desk_animating() {
-        subs.push(iced::time::every(DESK_FRAME).map(|_| Msg::DeskFrame));
+    if s.divider_until.is_some() {
+        subs.push(iced::time::every(std::time::Duration::from_millis(20)).map(|_| Msg::DividerSettle));
     }
-    if let Some((_, delay)) = s.assist_wait {
-        subs.push(iced::time::every(delay).map(|_| Msg::AssistShow));
-    }
-    if s.assist.is_some() {
-        // Release bindings can be lost on a seat change or a missed IPC event.
-        subs.push(iced::time::every(std::time::Duration::from_secs(12)).map(|_| Msg::AssistHide));
-    }
-    if s.assist.is_some() || s.assist_wait.is_some() {
-        subs.push(event::listen_with(|e, _, _| match e {
-            iced::Event::Keyboard(keyboard::Event::KeyReleased {
-                key: keyboard::Key::Named(keyboard::key::Named::Super | keyboard::key::Named::Meta),
-                ..
-            })
-            | iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_)) => Some(Msg::AssistHide),
-            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, repeat: false, .. })
-                if !matches!(key, keyboard::Key::Named(keyboard::key::Named::Super | keyboard::key::Named::Meta)) =>
-            {
-                Some(Msg::AssistHide)
-            }
-            _ => None,
-        }));
+    if s.desk_ask_started.is_some() {
+        subs.push(iced::time::every(std::time::Duration::from_millis(16)).map(|_| Msg::DeskFrame));
     }
     if let Some((_, o)) = &s.ov {
         subs.push(overview::subscription(o, true).map(Msg::Ov));
@@ -1378,10 +1388,18 @@ fn subscription(s: &Shell) -> Subscription<Msg> {
         subs.push(window::frames().map(Msg::Frame));
     }
     subs.push(Subscription::run(dictate_events));
+    if !s.locked
+        && s.wm.drag.is_none()
+        && super::edge::tiles(&s.wm.f).nth(1).is_some()
+        && s.apps.is_none()
+        && !s.has_panel()
+    {
+        subs.push(Subscription::run(studio::geometry));
+    }
     if s.wm.polling() {
         subs.push(iced::time::every(s.wm.poll_every()).map(|_| Msg::Wm(WmEv::Poll)));
     }
-    if s.wm.drag.is_some() {
+    if s.wm.drag.is_some() || (!s.handles.is_empty() && !s.wm.shelf_visible()) {
         subs.push(event::listen_with(|e, _, _| match e {
             iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
                 Some(Msg::Wm(WmEv::DragEnd))
@@ -1501,7 +1519,7 @@ fn wm_events() -> impl iced::futures::Stream<Item = Msg> {
 
 /// Runs Hyprland commands off the UI thread.
 fn wm_run(cmds: Vec<String>) -> Task<Msg> {
-    Task::perform(async move { wm::dispatch_all(&cmds) }, |()| Msg::Wm(WmEv::Noop))
+    Task::perform(async move { wm::dispatch_all(&cmds) }, |()| Msg::RefreshTiles)
 }
 
 fn wm_fetch(s: &mut Shell) -> Task<Msg> {
@@ -1527,6 +1545,12 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
             let name = l.split(">>").next().unwrap_or_default();
             let mut tasks = Vec::new();
             match name {
+                "workspacev2" | "workspace" => {
+                    // Divider surfaces are fixed to the monitor. Hide them while
+                    // Hyprland slides the workspaces underneath them.
+                    s.divider_until = Some(now + std::time::Duration::from_millis(205));
+                    tasks.push(wm_sync(s));
+                }
                 "openwindow" => {
                     let a = wm::event_args(&l, 4);
                     if let [address, ws, ..] = a.as_slice() {
@@ -1567,8 +1591,7 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
             s.wm.fetch_busy = false;
             if let Some(f) = f {
                 s.wm.apply(*f, now);
-                let classes: Vec<String> =
-                    s.wm.shelf().iter().chain(s.wm.minimised().iter()).map(|w| w.class.clone()).collect();
+                let classes: Vec<String> = s.wm.f.wins.iter().map(|w| w.class.clone()).collect();
                 for c in classes {
                     ensure_icon(s, &c);
                 }
@@ -1623,7 +1646,28 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
                     run = wm_run(cmds);
                 }
             }
-            Task::batch([run, wm_sync(s)])
+            // Map the preview only after leaving the click tolerance. A keyboard
+            // takeover during the press can cause a synthetic release on Hyprland.
+            let preview = if s.drop_id.is_none() && s.wm.drag.as_ref().is_some_and(|d| d.partner.is_none()) {
+                let id = Id::unique();
+                s.drop_id = Some(id);
+                s.surfaces.insert(id, Kind::Drop);
+                Task::done(Msg::NewLayerShell {
+                    settings: NewLayerShellSettings {
+                        size: Some((0, 0)),
+                        layer: Layer::Overlay,
+                        anchor: Anchor::all(),
+                        exclusive_zone: Some(-1),
+                        keyboard_interactivity: KeyboardInteractivity::None,
+                        namespace: Some("tripppin-drop".into()),
+                        ..Default::default()
+                    },
+                    id,
+                })
+            } else {
+                Task::none()
+            };
+            Task::batch([run, wm_sync(s), preview])
         }
         WmEv::Hover(h) => {
             s.wm.hover = h;
@@ -1635,8 +1679,9 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
             }
             Task::none()
         }
-        WmEv::Press(act) | WmEv::Native(_, act) => {
+        WmEv::Press(act) | WmEv::Native(_, act) | WmEv::Address(_, act) => {
             let source = match ev {
+                WmEv::Address(ref addr, _) => s.wm.win(addr).filter(|w| w.ws == s.wm.f.ws),
                 WmEv::Native(pid, _) => {
                     s.wm.f.wins.iter().find(|w| pid != 0 && w.pid == pid && w.ws == s.wm.f.ws && wm::framed(w))
                 }
@@ -1649,7 +1694,6 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
                     s.wm.from_ws.insert(w.addr.clone(), w.ws);
                     wm_run(vec![format!("movetoworkspacesilent {},address:{}", wm::MINIMISED, w.addr)])
                 }
-                wm::Act::Focus => wm_update(s, WmEv::FocusToggle),
                 wm::Act::Maximise => wm_run(vec![focus, wm::maximise_cmd(&w)]),
                 wm::Act::Close => wm_run(vec![format!("closewindow address:{}", w.addr)]),
                 wm::Act::Grip => {
@@ -1657,21 +1701,8 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
                         return Task::none();
                     }
                     s.wm.drag = Some(wm::Drag::new(w.addr, s.wm.f.ws));
-                    let id = Id::unique();
-                    s.drop_id = Some(id);
-                    s.surfaces.insert(id, Kind::Drop);
-                    Task::done(Msg::NewLayerShell {
-                        settings: NewLayerShellSettings {
-                            size: Some((0, 0)),
-                            layer: Layer::Overlay,
-                            anchor: Anchor::all(),
-                            exclusive_zone: Some(-1),
-                            keyboard_interactivity: KeyboardInteractivity::Exclusive,
-                            namespace: Some("tripppin-drop".into()),
-                            ..Default::default()
-                        },
-                        id,
-                    })
+                    // Keep the pointer grab on its original surface for clicks.
+                    Task::none()
                 }
             }
         }
@@ -1680,10 +1711,36 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
             None => Task::none(),
         },
         WmEv::DragEnd | WmEv::Cancel => {
+            // Fast releases can arrive between compositor pointer samples.
+            if matches!(ev, WmEv::DragEnd)
+                && s.wm.drag.is_some()
+                && let Some(c) = wm::cursor()
+            {
+                s.wm.pointer(c, None, Instant::now());
+            }
             let Some(d) = s.wm.drag.take() else { return Task::none() };
             let close = s.drop_id.take().map_or_else(Task::none, window::close);
             let end = matches!(ev, WmEv::DragEnd);
-            let cmds = if end && d.edge != 0 && d.switched {
+            if end
+                && d.partner.is_none()
+                && (d.outer || d.target.is_some())
+                && let Some(cmds) = super::edge::pair_drop(&s.wm.f, &d.src, d.zone)
+            {
+                return Task::batch([close, wm_run(cmds)]);
+            }
+            if end && d.outer {
+                let ws = s.wm.f.ws;
+                return close.chain(Task::perform(
+                    async move {
+                        super::edge::promote(&d.src, d.zone, ws);
+                        wm::fetch()
+                    },
+                    |f| Msg::Wm(WmEv::Fetched(f.map(Box::new))),
+                ));
+            }
+            let cmds = if end && d.partner.as_ref().is_some_and(|a| s.wm.win(a).is_some_and(|w| w.ws == s.wm.f.ws)) {
+                wm::drop_cmds(&d.src, d.partner.as_deref().unwrap_or_default(), wm::Zone::Swap, s.wm.f.ws)
+            } else if end && d.edge != 0 && d.switched {
                 // It already went there while held: drop it where it is.
                 vec![format!("focuswindow address:{}", d.src)]
             } else if end {
@@ -1698,7 +1755,7 @@ fn wm_update(s: &mut Shell, ev: WmEv) -> Task<Msg> {
             } else {
                 Vec::new()
             };
-            Task::batch([close, wm_run(cmds)])
+            close.chain(wm_run(cmds))
         }
         WmEv::FocusToggle => {
             if let Some(f) = s.wm.focus.take() {
@@ -1754,6 +1811,7 @@ fn wm_sync(s: &mut Shell) -> Task<Msg> {
     let mut tasks = Vec::new();
     let new = |settings, id| Task::done(Msg::NewLayerShell { settings, id });
 
+    studio::sync(s, &mut tasks);
     // The controls on the focused window (hidden while a panel overlay is open).
     let want =
         s.wm.cand_win()
@@ -1866,21 +1924,32 @@ fn panel_view<'a>(s: &'a Shell) -> El<'a, Msg> {
     let slide = (18.0 * (1.0 - s.panel_in.value)).max(0.0);
     let overlay: El<'_, Msg> = match o.kind {
         PanelKind::QuickLog => responsive(move |size| {
-            let max_log_h =
-                (size.height - PANEL_TOP as f32 - s.quick_height() as f32 - SHADOW as f32 - 8.0).max(NOTE_H + 44.0);
-            let mut panels = column![quick(s)].align_x(Alignment::End);
+            let width = (size.width - 2. * PANEL_MARGIN).clamp(1., PANEL_W);
+            // Only the notification feed owns the wheel. Keep all switches and
+            // the feed header in fixed positions as items arrive and disappear.
+            let mut panels = column![absorb(quick(s, width, size.height))].spacing(10).width(width);
             if !s.notes.is_empty() {
-                panels = panels.push(log(s, max_log_h));
+                panels = panels.push(absorb(log(s, width)));
             }
-            container(absorb(panels.into()))
+            container(panels)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .align_x(Alignment::End)
                 .align_y(Alignment::Start)
-                .padding(Padding { top: (PANEL_TOP as f32 - slide).max(0.0), ..Padding::ZERO })
+                .padding(Padding {
+                    top: (BAR_H as f32 + 12. - slide).max(0.),
+                    bottom: 12.,
+                    left: PANEL_MARGIN,
+                    right: PANEL_MARGIN,
+                })
                 .into()
         })
         .into(),
+        PanelKind::App { left } => container(absorb(studio::menu(s)))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding { top: (BAR_H as f32 + 5. - slide).max(0.), left: left as f32, ..Padding::ZERO })
+            .into(),
         PanelKind::Menu => container(absorb(menu(s)))
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1915,16 +1984,14 @@ fn view(s: &Shell, id: Id) -> El<'_, Msg> {
         None => bar(s),
         Some(Kind::Dock) => dock_view(s),
         Some(Kind::Desk) => {
-            desk::view(s.p(), s.desk_scroll, s.desk_covered(), &s.desk_cache, s.desk_style, s.desk_secs).map(Msg::Desk)
+            desk::view(s.p(), s.desk_scroll, s.desk_covered(), &s.desk_cache, s.desk_style, s.desk_ask_progress)
+                .map(Msg::Desk)
         }
+        Some(Kind::Handle) => studio::handle(s, id),
         Some(Kind::Panel) => panel_view(s),
         Some(Kind::Dictate) => dictate::view(&s.dict, s.p()),
         Some(Kind::Overview) => match &s.ov {
             Some((_, o)) => overview::view(o).map(Msg::Ov),
-            None => Space::new().into(),
-        },
-        Some(Kind::Assist) => match &s.assist {
-            Some((_, g, _)) => assist::view(g, s.p(), Msg::AssistHide),
             None => Space::new().into(),
         },
         Some(Kind::Launcher) => match &s.apps {
@@ -1971,10 +2038,14 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     let p = s.p();
 
     // Just the mark, centred in a square cell.
-    let menu = flat(container(svg(kit::logo(p)).width(16).height(19)).center(Length::Fill), p, Some(Msg::OpenMenu))
-        .width(BAR_H as f32 - 1.)
-        .height(Length::Fill);
-    let ids = s.snap.workspaces.clone();
+    let menu = mouse_area(
+        flat(container(svg(kit::logo(p)).width(26).height(31)).center(Length::Fill), p, Some(Msg::AppsToggle))
+            .width(40)
+            .height(Length::Fill),
+    )
+    .on_right_press(Msg::OpenMenu);
+    let mut ids = s.snap.workspaces.clone();
+    ids.extend(&s.pinned_ws);
     let ids = hypr::visible_desktops(ids, s.snap.workspace);
     let key = |label: String, on: bool, bold: bool, msg: Msg, right: Option<Msg>| -> El<'_, Msg> {
         let (fg, bg) = if on { (p.on_signal, p.signal) } else { (p.muted, Color::TRANSPARENT) };
@@ -2012,11 +2083,11 @@ fn bar(s: &Shell) -> El<'_, Msg> {
             None => b,
         }
     };
-    let mut squares = row![].spacing(4).align_y(Alignment::Center);
+    let mut squares = row![].spacing(2).align_y(Alignment::Center);
     for &n in &ids {
         let on = n == s.snap.workspace;
-        squares =
-            squares.push(key(if on { "●" } else { "○" }.to_owned(), on, on, Msg::Workspace(n), Some(Msg::WsMenu(n))));
+        let number = hypr::desktop_number(&ids, n).unwrap_or(1);
+        squares = squares.push(key(number.to_string(), on, on, Msg::Workspace(n), Some(Msg::WsMenu(n))));
     }
     squares = squares.push(key("+".into(), false, true, Msg::WsAdd, None));
     // A name the owner gave the desktop in view shows beside the keys.
@@ -2025,27 +2096,8 @@ fn bar(s: &Shell) -> El<'_, Msg> {
         squares = squares.push(kit::mono(n.caps(), 10.5, p.dim));
     }
 
-    let tool = |icon, _label: &'static str, msg| {
-        flat(container(kit::icon(icon, 17., p.text)).center(Length::Fill), p, Some(msg)).width(36).height(36)
-    };
-    let mut tools = row![
-        tool(kit::Icon::Apps, "Apps", Msg::AppsToggle),
-        tool(kit::Icon::Widgets, "Arrange widgets · Super+W", Msg::Desk(desk::Msg::Edit)),
-        tool(kit::Icon::Windows, "Window overview", Msg::OvToggle),
-        tool(kit::Icon::Search, "Ask · Super+Space", Msg::Desk(desk::Msg::Ask))
-    ]
-    .align_y(Alignment::Center);
-    if s.wm.focus.is_some() {
-        tools = tools.push(kit::ikey(
-            kit::Icon::Restore,
-            "Exit focus",
-            kit::Key::Ghost,
-            Some(Msg::Wm(WmEv::FocusToggle)),
-            p,
-        ));
-    }
     let mut status_row = row![].height(Length::Fill);
-    if s.updates > 0 {
+    if s.updates > 0 && !s.quiet {
         status_row = status_row.push(cell(
             row![kit::led(p.signal, 6.0), kit::mono(format!("UPD {}", s.updates), 11.5, p.signal)]
                 .spacing(8)
@@ -2061,30 +2113,21 @@ fn bar(s: &Shell) -> El<'_, Msg> {
     }
     if let Some(b) = s.st.bat {
         status_row = status_row.push(cell(
-            row![
-                kit::icon(kit::Icon::Battery, 17., p.text),
-                text(format!("{b}%")).font(label_font()).size(13).color(p.text)
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center),
+            row![kit::battery_level(b, 19., p.text), text(format!("{b}%")).font(label_font()).size(13).color(p.text)]
+                .spacing(5)
+                .align_y(Alignment::Center),
             5.,
             p,
         ));
     }
-    status_row = status_row.push(cell(text(s.now.hhmm()).font(label_bold()).size(14.).color(p.text), 10., p));
+    if s.snap.clients.iter().any(|c| c.workspace == s.snap.workspace) || !s.clock_shown {
+        status_row = status_row.push(cell(text(s.now.hhmm()).font(label_bold()).size(14.).color(p.text), 10., p));
+    }
     let status_btn = flat(status_row, p, Some(Msg::OpenQuick)).height(Length::Fill);
 
-    let content = row![
-        menu,
-        tools,
-        cell(squares, 12., p),
-        Space::new().width(Length::Fill),
-        status_btn,
-        tool(kit::Icon::Settings, "Settings", Msg::Run("tripppin-desktop settings".into())),
-        tool(kit::Icon::Lock, "Lock", Msg::Run("tripppin-desktop lock || loginctl lock-session".into())),
-    ]
-    .height(Length::Fixed(BAR_H as f32 - 1.0))
-    .align_y(Alignment::Center);
+    let content = row![menu, cell(squares, 8., p), studio::apps(s), Space::new().width(Length::Fill), status_btn,]
+        .height(Length::Fixed(BAR_H as f32 - 1.0))
+        .align_y(Alignment::Center);
     // Opaque, so widgets scrolled up behind the bar do not show through it.
     container(content).padding([0, 10]).width(Length::Fill).style(move |_| fill(p.ground)).into()
 }
@@ -2128,16 +2171,16 @@ fn dock_key<'a>(s: &'a Shell, i: usize, k: &'a dock::Key) -> El<'a, Msg> {
     let p = s.p();
     let scale = s.scales[i].value.max(0.0);
     let size = 34.0 * scale;
-    let builtin = match k.class.as_str() {
-        "tripppin-ask" => Some(kit::Icon::Spark),
-        "tripppin-trippers" => Some(kit::Icon::Widgets),
-        "tripppin-files" => Some(kit::Icon::Folder),
-        "tripppin-settings" => Some(kit::Icon::Settings),
-        "kitty" if k.glyph.is_some() => Some(kit::Icon::Terminal),
-        _ => None,
-    };
-    let art: El<'a, Msg> = if let Some(icon) = builtin {
-        kit::icon(icon, size, if k.class == "tripppin-ask" { p.spark } else { p.text })
+    let art: El<'a, Msg> = if let Some(handle) = super::marks::builtin(&k.class) {
+        svg(handle).width(size).height(size).into()
+    } else if let Some(Some(path)) = s.icons.get(&k.class.to_lowercase())
+        && !k.class.starts_with("tripppin-")
+    {
+        if path.extension().is_some_and(|e| e == "svg") {
+            svg(svg::Handle::from_path(path)).width(size).height(size).into()
+        } else {
+            image(image::Handle::from_path(path)).width(size).height(size).into()
+        }
     } else if let Some(g) = &k.glyph {
         // Just the glyph, as large as an icon.
         container(text(crate::theme::shown(g.clone())).font(label_bold()).size(24.0 * scale.max(0.5)).color(p.text))
@@ -2163,7 +2206,6 @@ fn dock_key<'a>(s: &'a Shell, i: usize, k: &'a dock::Key) -> El<'a, Msg> {
             .width(size)
             .height(size)
             .center(Length::Shrink)
-            .style(move |_| container::Style { border: line(p.line_strong), ..Default::default() })
             .into()
     };
     // The art sits in a fixed box so growing it never moves the label.
@@ -2281,111 +2323,177 @@ fn dock_menu(s: &Shell) -> El<'_, Msg> {
         .into()
 }
 
-/// The panel's shell: a floating body with room right and below for the gap and shadow.
-fn panel_frame<'a>(body: impl Into<El<'a, Msg>>, p: &'static Palette, shadow: bool) -> El<'a, Msg> {
-    let body = body.into();
-    let boxed: El<'a, Msg> = if shadow {
-        kit::floating(body, p).width(PANEL_W).into()
-    } else {
-        kit::panel(body, p.inset, p.line_strong).width(PANEL_W).into()
-    };
-    container(boxed).padding(Padding { right: (GAP + SHADOW) as f32, bottom: SHADOW as f32, ..Padding::ZERO }).into()
-}
-
-fn quick(s: &Shell) -> El<'_, Msg> {
+fn quick(s: &Shell, width: f32, height: f32) -> El<'_, Msg> {
     let p = s.p();
     let st = &s.st;
-    let net = st.net.as_deref().map_or("OFF".to_string(), |n| kit::ellipsize(&n.caps(), 14));
-    let keys: [(kit::Icon, &str, String, bool, Option<Msg>); 6] = [
+    let track_width = (width - 40. - 28. - 36. - 20.).max(1.);
+    let net = st.net.as_deref().map_or("On".to_string(), |n| kit::ellipsize(n, if width < 360. { 10 } else { 16 }));
+    let keys: [(kit::Icon, &str, String, bool, Msg); 6] = [
         (
             kit::Icon::Wifi,
             "Wi-Fi",
             if st.wifi_on || st.net.is_some() { net } else { "Off".into() },
             st.wifi_on || st.net.is_some(),
-            Some(Msg::Toggle(Switch::Wifi)),
+            Msg::Toggle(Switch::Wifi),
         ),
+        (kit::Icon::Sleep, "Do not disturb", if s.quiet { "On" } else { "Off" }.into(), s.quiet, Msg::Quiet),
         (
             kit::Icon::Bluetooth,
             "Bluetooth",
             if st.bt_on { "On" } else { "Off" }.into(),
             st.bt_on,
-            Some(Msg::Toggle(Switch::Bluetooth)),
-        ),
-        (kit::Icon::Windows, "Overview", "Windows".into(), false, Some(Msg::OvToggle)),
-        (
-            kit::Icon::Palette,
-            "Dark theme",
-            if s.mode == Mode::Dark { "On" } else { "Off" }.into(),
-            s.mode == Mode::Dark,
-            Some(Msg::Toggle(Switch::Dark)),
-        ),
-        (
-            kit::Icon::Mic,
-            "Microphone",
-            if st.mic_muted { "Muted" } else { "Live" }.into(),
-            !st.mic_muted,
-            Some(Msg::Toggle(Switch::Mic)),
+            Msg::Toggle(Switch::Bluetooth),
         ),
         (
             kit::Icon::Battery,
             "Battery saver",
             if st.saver { "On" } else { "Off" }.into(),
             st.saver,
-            Some(Msg::Toggle(Switch::Saver)),
+            Msg::Toggle(Switch::Saver),
+        ),
+        (
+            kit::Icon::Palette,
+            "Dark theme",
+            if s.mode == Mode::Dark { "On" } else { "Off" }.into(),
+            s.mode == Mode::Dark,
+            Msg::Toggle(Switch::Dark),
+        ),
+        (
+            kit::Icon::Mic,
+            "Microphone",
+            if st.mic_muted { "Muted" } else { "Unmuted" }.into(),
+            !st.mic_muted,
+            Msg::Toggle(Switch::Mic),
         ),
     ];
-    let mut grid = column![].spacing(8);
-    for chunk in keys.chunks(3) {
-        let mut tiles = row![].spacing(8).height(54);
-        for (icon, name, state, on, msg) in chunk {
-            tiles = tiles.push(toggle_key(*icon, name, state, *on, msg.clone(), p));
-        }
-        grid = grid.push(tiles);
-    }
-    let grid = container(grid).padding(Padding::from([4.0, 16.0]));
-
-    // A single hit area lets a press or drag anywhere on the track set its value.
-    let fader = |k: usize, icon: kit::Icon, value: Option<u8>| {
-        let pct = usize::from(value.unwrap_or(0).min(100));
-        let mut track = row![].width(FADER_W).height(20).align_y(Alignment::Center);
-        let filled = container(Space::new().width(Length::Fill).height(5)).style(move |_| rounded_fill(p.text, 4.0));
-        let empty = container(Space::new().width(Length::Fill).height(5)).style(move |_| rounded_fill(p.line, 4.0));
-        if pct == 0 {
-            track = track.push(empty);
-        } else if pct == 100 {
-            track = track.push(filled);
+    let compact = height < 620. || width < 340.;
+    let tight = height < 500. || width < 310.;
+    let gap = if compact { 5. } else { 8. };
+    let mut controls = column![].spacing(gap);
+    let mut pair = row![].spacing(gap);
+    let cols = 2;
+    for (i, (icon, name, state, on, msg)) in keys.into_iter().enumerate() {
+        let ink = if on { p.signal } else { p.muted };
+        let face: El<'_, Msg> = if tight {
+            let short = match name {
+                "Do not disturb" => "Quiet",
+                "Battery saver" => "Saver",
+                "Dark theme" => "Dark",
+                _ => name,
+            };
+            row![
+                kit::icon(icon, 16., ink),
+                text(short).font(crate::theme::ui_bold()).size(12).color(p.text).wrapping(text::Wrapping::None)
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into()
         } else {
-            track = track.push(container(filled).width(Length::FillPortion(pct as u16)));
-            track = track.push(container(empty).width(Length::FillPortion((100 - pct) as u16)));
-        }
-        let bar: El<'_, Msg> = if value.is_some() {
-            mouse_area(container(track).width(FADER_W).center_y(24))
-                .on_move(move |pt| Msg::FaderAt(k, pt.x))
-                .on_press(Msg::FaderPress(k))
-                .on_release(Msg::FaderRelease)
-                .on_exit(Msg::FaderRelease)
-                .into()
-        } else {
-            track.into()
+            let label = if compact && name == "Do not disturb" {
+                "Quiet"
+            } else if compact && name == "Battery saver" {
+                "Saver"
+            } else {
+                name
+            };
+            row![
+                kit::icon(icon, 18., ink),
+                column![
+                    text(label).font(crate::theme::ui_bold()).size(14).color(p.text),
+                    text(state.clone()).font(ui()).size(12).color(ink).wrapping(text::Wrapping::None),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                kit::led(if on { p.signal } else { p.line_strong }, 7.),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .clip(true)
+            .into()
         };
-        row![
-            container(kit::icon(icon, 18.0, p.muted)).width(28).center_y(28),
-            bar,
-            container(kit::mono(value.map_or("—".into(), |v| format!("{v}%")), 10.5, p.muted))
+        let tile = button(container(face).width(Length::Fill))
+            .width(Length::Fill)
+            .padding(if compact { [5, 8] } else { [10, 12] })
+            .style(move |_, status| button::Style {
+                background: match status {
+                    button::Status::Pressed => Some(Background::Color(p.selected())),
+                    button::Status::Hovered => Some(Background::Color(p.raised)),
+                    _ => None,
+                },
+                text_color: p.text,
+                border: Border { radius: 10.0.into(), ..Border::default() },
+                ..Default::default()
+            })
+            .on_press(msg);
+        let tile: El<'_, Msg> = if name == "Microphone" {
+            kit::tip(tile, if st.mic_muted { "Unmute microphone" } else { "Mute microphone" }, p)
+        } else if tight {
+            kit::tip(tile, format!("{name} · {state}"), p)
+        } else {
+            tile.into()
+        };
+        pair = pair.push(tile);
+        if i % cols == cols - 1 {
+            controls = controls.push(pair);
+            pair = row![].spacing(gap);
+        }
+    }
+    // Keep a consistent inset around the control grid; the floating surface owns
+    // its outer edge, so avoid adding a second box around the controls.
+    let controls = container(controls).padding(Padding::from([0., 16.]));
+    // The slider maps the initial press and subsequent drags using its own bounds.
+    let fader =
+        |k: usize, icon: kit::Icon, value: Option<u8>| {
+            use iced::widget::slider;
+            let bar: El<'_, Msg> =
+                match value {
+                    Some(v) => {
+                        let slider = slider(0..=100, v.min(100), move |pct| {
+                            if k == 0 { Msg::Bright(pct.max(1)) } else { Msg::Volume(pct) }
+                        })
+                        .width(track_width)
+                        .height(32)
+                        .style(move |_, status| {
+                            let active = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
+                            slider::Style {
+                                rail: slider::Rail {
+                                    backgrounds: (p.signal.into(), p.line.into()),
+                                    width: 5.,
+                                    border: iced::border::rounded(3),
+                                },
+                                handle: slider::Handle {
+                                    shape: slider::HandleShape::Circle { radius: if active { 8. } else { 6. } },
+                                    background: p.signal.into(),
+                                    border_width: 1.,
+                                    border_color: p.panel,
+                                },
+                            }
+                        });
+                        slider.into()
+                    }
+                    None => container(Space::new().width(track_width).height(32)).center_y(32).into(),
+                };
+            row![
+                container(kit::icon(icon, 18.0, p.muted)).width(28).center_y(32),
+                bar,
+                container(
+                    text(value.map_or("—".into(), |v| format!("{v}%"))).font(label_font()).size(12).color(p.muted)
+                )
                 .width(36)
                 .align_x(Alignment::End)
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-    };
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+        };
     let faders = container(
-        column![fader(1, kit::Icon::Sound, st.vol.map(|v| v.0)), fader(0, kit::Icon::Display, st.bright)].spacing(8),
+        column![fader(1, kit::Icon::Sound, st.vol.map(|v| v.0)), fader(0, kit::Icon::Display, st.bright)].spacing(4),
     )
-    .padding(Padding::from([10.0, 20.0]));
+    .padding(Padding::from([2.0, 18.0]));
 
     let (model, ready) = &st.model;
     let model_row = container(
         row![
+            crate::picker::model_mark(model, 18., p),
             kit::led(
                 if s.qerr.is_some() {
                     p.signal
@@ -2396,187 +2504,157 @@ fn quick(s: &Shell) -> El<'_, Msg> {
                 },
                 6.0
             ),
-            match &s.qerr {
-                Some(e) => kit::mono(e.clone(), 10.5, p.signal),
-                None => text(kit::ellipsize(if model.is_empty() { "Choose a model" } else { model }, 28))
-                    .font(label_font())
+            container(match &s.qerr {
+                Some(e) => text(e.clone())
+                    .font(crate::theme::ui())
                     .size(13)
-                    .color(p.text)
-                    .into(),
-            },
-            Space::new().width(Length::Fill),
-            flat(
-                text("Change ›").font(label_font()).size(13).color(p.muted),
-                p,
-                Some(Msg::Run("tripppin-desktop settings ai".into()))
-            )
+                    .color(p.signal)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                None => text(kit::ellipsize(if model.is_empty() { "Choose a model" } else { model }, 28))
+                    .font(crate::theme::ui())
+                    .size(13)
+                    .color(p.text),
+            })
+            .width(Length::Fill),
+            text("Change model").font(crate::theme::ui_bold()).size(13).color(p.signal),
+            kit::icon(kit::Icon::Forward, 14., p.muted),
         ]
         .spacing(10)
         .align_y(Alignment::Center),
     )
-    .padding(Padding::from([0.0, 16.0]))
-    .height(40);
-
-    let action = |name: &str, c: Color, msg: Msg| {
-        button(container(text(name.to_owned()).font(label_bold()).size(13).color(c)).center(Length::Fill))
+    .padding(Padding::from([8.0, 20.0]));
+    let model_row = flat(model_row, p, Some(Msg::Run("tripppin-desktop settings models".into()))).width(Length::Fill);
+    let action = |icon: kit::Icon, name: &str, c: Color, msg: Msg| {
+        let label =
+            row![kit::icon(icon, 17., c), text(name.to_owned()).font(crate::theme::ui_bold()).size(13).color(c)]
+                .spacing(7)
+                .align_y(Alignment::Center);
+        button(container(label).center(Length::Fill))
             .width(Length::Fill)
-            .height(40)
-            .padding(0)
-            .style(move |_, state| button::Style {
+            .height(38)
+            .padding([0, 5])
+            .style(move |_, status| button::Style {
                 background: Some(Background::Color(
-                    if matches!(state, button::Status::Hovered | button::Status::Pressed) { p.raised } else { p.inset },
+                    if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                        p.raised
+                    } else {
+                        p.inset
+                    },
                 )),
+                border: Border { radius: 9.0.into(), ..Border::default() },
                 text_color: c,
-                border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 9.0.into() },
                 ..Default::default()
             })
             .on_press(msg)
     };
     let actions = row![
-        action("Settings", p.muted, Msg::Run("tripppin-desktop settings".into())),
-        action("Lock", p.text, Msg::Run("tripppin-desktop lock || loginctl lock-session".into())),
-        action("Power", p.signal, Msg::PowerRow),
+        action(kit::Icon::Settings, "Settings", p.text, Msg::Run("tripppin-desktop settings".into())),
+        action(kit::Icon::Lock, "Lock", p.text, Msg::Run("tripppin-desktop lock || loginctl lock-session".into())),
+        action(kit::Icon::Power, "Power", p.signal, Msg::PowerRow),
     ]
-    .spacing(8)
-    .height(40);
-
-    let heading = container(
-        row![
-            text("Quick settings").font(label_bold()).size(17).color(p.text),
-            Space::new().width(Length::Fill),
-            text(short_date(&s.now)).font(label_font()).size(12).color(p.dim)
-        ]
-        .align_y(Alignment::Center),
-    )
-    .padding(Padding::from([0.0, 20.0]))
-    .height(40);
-    let mut all = column![heading, grid, faders, model_row, actions].spacing(4);
+    .spacing(8);
+    let mut all = column![controls, faders, model_row, container(actions).padding(Padding::from([0.0, 12.0]))].spacing(
+        if tight {
+            2
+        } else if compact {
+            5
+        } else {
+            10
+        },
+    );
     if s.power {
         all = all.push(
             row![
-                action("RESTART", p.signal, Msg::Power("doas -n /usr/bin/trip-root reboot", "RESTART")),
-                action("SHUT DOWN", p.signal, Msg::Power("doas -n /usr/bin/trip-root poweroff", "SHUT DOWN")),
+                action(
+                    kit::Icon::Restart,
+                    "Restart",
+                    p.signal,
+                    Msg::Power("doas -n /usr/bin/trip-root reboot", "RESTART")
+                ),
+                action(
+                    kit::Icon::Power,
+                    "Shut down",
+                    p.signal,
+                    Msg::Power("doas -n /usr/bin/trip-root poweroff", "SHUT DOWN")
+                ),
             ]
-            .spacing(8)
-            .height(40),
+            .spacing(8),
         );
     }
-    panel_frame(
-        container(all).padding(Padding::from([12.0, 0.0])).height(Length::Fixed(s.quick_height() as f32 - 2.0)),
-        p,
-        true,
-    )
+    kit::floating(container(all).padding(Padding::from([10.0, 0.0])), p).width(width).into()
 }
 
-fn toggle_key<'a>(
-    icon: kit::Icon,
-    name: &str,
-    state: &str,
-    on: bool,
-    msg: Option<Msg>,
-    p: &'static Palette,
-) -> El<'a, Msg> {
-    let (bg, fg) = if on { (p.raised, p.text) } else { (p.inset, p.text) };
-    let inert = msg.is_none();
-    let body = row![
-        container(kit::icon(icon, 17.0, if on { p.spark } else { fg })).width(18),
-        column![
-            text(name.to_owned()).font(label_bold()).size(12.0).color(if inert { p.dim } else { fg }),
-            text(kit::ellipsize(state, 11)).font(label_font()).size(11.).color(p.muted).wrapping(text::Wrapping::None),
-        ]
-        .spacing(2),
-    ]
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .align_y(Alignment::Center)
-    .spacing(7);
-    button(body)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(Padding::from([0.0, 10.0]))
-        .style(move |_, st| button::Style {
-            background: Some(Background::Color(if matches!(st, button::Status::Hovered | button::Status::Pressed) {
-                p.raised
-            } else {
-                bg
-            })),
-            text_color: fg,
-            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 9.0.into() },
-            ..Default::default()
-        })
-        .on_press_maybe(msg)
-        .into()
-}
-
-fn rounded_fill(color: Color, radius: f32) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(color)),
-        border: Border { color: Color::TRANSPARENT, width: 0.0, radius: radius.into() },
-        ..Default::default()
-    }
-}
-
-fn log(s: &Shell, max_h: f32) -> El<'_, Msg> {
+fn log(s: &Shell, width: f32) -> El<'_, Msg> {
     let p = s.p();
     let n = s.notes.len();
     let head = container(
         row![
-            text(format!("Notifications · {n}")).font(label_bold()).size(14).color(p.text),
+            text("Notifications").font(label_bold()).size(16).color(p.text),
+            text(format!("{n}")).font(label_font()).size(13).color(p.muted),
             Space::new().width(Length::Fill),
-            flat(text("Clear").font(label_font()).size(13).color(p.muted), p, (n > 0).then_some(Msg::ClearLog))
+            button(container(text("Clear all").font(ui()).size(14)).center(Length::Fill))
+                .style(move |_, state| button::Style {
+                    text_color: match state {
+                        button::Status::Hovered | button::Status::Pressed => p.text,
+                        button::Status::Disabled => p.dim,
+                        _ => p.signal,
+                    },
+                    ..Default::default()
+                })
+                .padding(0)
+                .on_press_maybe((n > 0).then_some(Msg::ClearLog))
+                .width(72)
+                .height(36)
         ]
+        .spacing(8)
         .align_y(Alignment::Center),
     )
-    .padding(Padding::from([0.0, 14.0]))
-    .center_y(40);
-    let mut col = column![head, kit::rule(p.line_strong)];
-    {
-        let mut entries = column![];
-        for note in &s.notes {
-            let tone = match note.tone.as_deref() {
-                Some("spark") => p.spark,
-                Some("signal") => p.signal,
-                _ => p.text,
-            };
-            let close = flat(
-                container(kit::icon(kit::Icon::Close, 14., p.muted)).center(Length::Fill),
-                p,
-                Some(Msg::DismissNote(note.clone())),
-            )
-            .width(30)
-            .height(30);
-            let header = row![
-                text(kit::ellipsize(&note.src, 30)).font(label_bold()).size(13).color(tone).width(Length::Fill),
-                text(notify::age(s.unix, note.t)).font(label_font()).size(12).color(p.muted),
-                close
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-            let preview = kit::ellipsize(&note.body.split_whitespace().collect::<Vec<_>>().join(" "), 134);
-            let mut body = column![
-                header,
-                text(preview)
-                    .font(ui())
-                    .size(14)
-                    .color(p.text)
-                    .width(Length::Fill)
-                    .wrapping(text::Wrapping::WordOrGlyph)
-            ]
-            .spacing(6);
-            if let (Some(action), Some(cmd)) = (&note.action, &note.cmd) {
-                body = body.push(kit::key(kit::ellipsize(action, 32), kit::Key::Ghost, Some(Msg::Run(cmd.clone())), p));
-            }
-            entries = entries.push(container(body).width(Length::Fill).padding(Padding {
-                top: 6.,
-                bottom: 12.,
-                left: 16.,
-                right: 24.,
-            }));
-            entries = entries.push(kit::rule(p.line));
+    .padding(Padding::from([0., 14.]))
+    .center_y(36);
+    let mut col = column![].spacing(8);
+    for note in &s.notes {
+        let tone = match note.tone.as_deref() {
+            Some("spark") => p.spark,
+            Some("signal") => p.signal,
+            _ => p.muted,
+        };
+        let close = flat(
+            container(kit::icon(kit::Icon::Close, 14., p.muted)).center(Length::Fill),
+            p,
+            Some(Msg::DismissNote(note.clone())),
+        )
+        .width(36)
+        .height(36);
+        let header = row![
+            text(crate::theme::shown(kit::ellipsize(&note.src, 30)))
+                .font(label_bold())
+                .size(14)
+                .color(tone)
+                .width(Length::Fill),
+            text(notify::age(s.unix, note.t)).font(label_font()).size(12).color(p.muted),
+            close
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        let preview = kit::ellipsize(&note.body, 1000);
+        let mut body = column![
+            header,
+            text(preview)
+                .font(ui())
+                .size(14)
+                .line_height(1.45)
+                .color(p.text)
+                .width(Length::Fill)
+                .wrapping(text::Wrapping::WordOrGlyph)
+        ]
+        .spacing(8);
+        if let (Some(action), Some(cmd)) = (&note.action, &note.cmd) {
+            body = body.push(kit::key(kit::ellipsize(action, 32), kit::Key::Ghost, Some(Msg::Run(cmd.clone())), p));
         }
-        col = col.push(container(scrollable(entries).height(Length::Shrink)).max_height((max_h - 42.0).max(NOTE_H)));
+        col = col.push(kit::rule(p.line)).push(container(body).width(Length::Fill).padding(Padding::from([4., 12.])));
     }
-    panel_frame(col, p, false)
+    let feed = kit::scroll(col).height(Length::Shrink).width(Length::Fill);
+    kit::floating(container(column![head, feed].spacing(8)).padding(Padding::from([12., 14.])), p).width(width).into()
 }
 
 fn menu(s: &Shell) -> El<'_, Msg> {

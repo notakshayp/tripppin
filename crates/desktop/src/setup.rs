@@ -3,7 +3,6 @@
 
 use crate::kit::{self, El, Key};
 use crate::settings::{ui, wifi};
-use crate::theme::Caps;
 use crate::theme::{self, Mode, Palette, ui_bold};
 use iced::widget::{column, container, row, text};
 use iced::{Alignment, Background, Length, Padding, Task};
@@ -176,40 +175,66 @@ fn update(a: &mut App, m: Msg) -> Task<Msg> {
 }
 
 fn view(a: &App) -> El<'_, Msg> {
+    iced::widget::responsive(move |size| setup_layout(a, size.width, size.height)).into()
+}
+
+fn setup_layout(a: &App, width: f32, height: f32) -> El<'_, Msg> {
+    let sidebar = width >= 820. && height >= 480.;
+    let slim = width < 540. || height < 440.;
     let p = a.mode.palette_for(a.signal);
-    let mut nav = column![].width(190).spacing(4);
+    let mut nav = column![].width(150).spacing(14);
     for (i, name) in STEPS.iter().enumerate() {
         let on = i == a.step;
-        let face = text(name.caps()).font(if on { ui_bold() } else { theme::ui() }).size(14).color(if on {
-            p.signal
-        } else {
-            p.muted
-        });
-        nav = nav.push(container(face).padding([12, 20]).width(Length::Fill));
+        nav = nav.push(
+            row![
+                kit::led(if i <= a.step { p.signal } else { p.line_strong }, 7.0),
+                text(*name).font(if on { ui_bold() } else { theme::ui() }).size(14).color(if on {
+                    p.signal
+                } else {
+                    p.muted
+                })
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
     }
     let last = a.step == STEPS.len() - 1;
     let foot = row![
-        kit::ikey(kit::Icon::Back, "Back", Key::Ghost, (a.step > 0).then_some(Msg::Go(a.step.saturating_sub(1))), p),
+        if a.step > 0 {
+            kit::ikey(kit::Icon::Back, "Back", Key::Ghost, Some(Msg::Go(a.step - 1)), p)
+        } else {
+            iced::widget::Space::new().into()
+        },
         iced::widget::Space::new().width(Length::Fill),
         if last {
             kit::key("Finish", Key::Solid, Some(Msg::Finish), p)
         } else {
-            kit::key(if a.step == 2 { "Next" } else { "Next / skip" }, Key::Solid, Some(Msg::Go(a.step + 1)), p)
+            kit::key(
+                if a.step == 1 && !a.ready && a.dl.is_none() { "Skip for now" } else { "Continue" },
+                Key::Solid,
+                Some(Msg::Go(a.step + 1)),
+                p,
+            )
         },
     ]
-    .padding(Padding::from([16, 32]));
+    .padding(Padding::from(if slim { [8, 14] } else { [16, 32] }));
     let body = column![
-        container(text(STEPS[a.step]).font(ui_bold()).size(32).color(p.text)).padding(Padding::from([22, 32])),
-        iced::widget::scrollable(page(a, p)).height(Length::Fill),
+        container(text(STEPS[a.step]).font(ui_bold()).size(if slim { 23 } else { 32 }).color(p.text))
+            .padding(Padding::from(if slim { [10, 14] } else { [22, 32] })),
+        crate::kit::scroll(
+            container(page(a, p, slim)).width(Length::Fill).padding(Padding { right: 14., ..Padding::ZERO })
+        )
+        .height(Length::Fill),
         kit::rule(p.line),
         foot,
     ]
     .width(Length::Fill);
-    let body = container(body)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() });
-    let all = row![container(nav).padding(Padding { top: 18.0, ..Padding::ZERO }), body];
+    let body = container(body).width(Length::Fill).height(Length::Fill);
+    let mut all = row![];
+    if sidebar {
+        all = all.push(container(nav).padding([24, 16]));
+    }
+    let all = all.push(body);
     container(all)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -217,21 +242,19 @@ fn view(a: &App) -> El<'_, Msg> {
         .into()
 }
 
-fn page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
-    kit::set_layout(false, false);
+fn page<'a>(a: &'a App, p: &'static Palette, slim: bool) -> El<'a, Msg> {
+    kit::set_layout(slim, false);
     match a.step {
         0 => column![
-            container(kit::body("Connect to the internet to download a model and get updates. You can skip this.", p))
-                .padding(Padding::from([18, 32])),
+            container(kit::body("Connect for model downloads and system updates.", p)).padding(Padding::from([18, 32])),
             wifi::view(&a.wifi, p).map(Msg::Wifi),
         ]
         .into(),
         1 => {
-            let mut rows = vec![];
-            let model = a.pick.as_ref().map_or("none fits this computer".to_string(), |m| m.tier.model.clone());
+            let model = a.pick.as_ref().map_or_else(|| "No compatible model found".into(), |m| m.tier.model.clone());
             let state: El<'a, Msg> = match &a.dl {
                 Some(d) => ui::progress(d, p),
-                None => row![
+                None => column![
                     kit::ikey(
                         kit::Icon::Download,
                         if a.ready { "Download again" } else { "Download" },
@@ -239,58 +262,52 @@ fn page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
                         a.pick.is_some().then_some(Msg::Download),
                         p
                     ),
-                    ui::muted(if a.note.is_empty() && a.ready { "a model is ready" } else { a.note.as_str() }, p),
+                    ui::muted(if a.note.is_empty() && a.ready { "Model ready" } else { a.note.as_str() }, p),
                 ]
-                .spacing(14)
-                .align_y(Alignment::Center)
+                .spacing(8)
                 .into(),
             };
-            rows.push(ui::spec("Recommended", column![ui::value(model, p), state].spacing(12), p));
-            rows.push(ui::spec(
-                "Other ways",
-                row![
-                    kit::key("USB file or cloud key", Key::Ghost, Some(Msg::OpenAi), p),
-                    ui::muted("opens Settings, AI and models", p)
-                ]
-                .spacing(14)
-                .align_y(Alignment::Center),
-                p,
-            ));
-            ui::page("", rows, p)
+            column![
+                kit::label("Recommended model", p),
+                kit::heading(model, 20.0, p),
+                state,
+                kit::key("Use a USB model or cloud key", Key::Ghost, Some(Msg::OpenAi), p),
+            ]
+            .spacing(14)
+            .padding(Padding::from(if slim { [8, 14] } else { [16, 32] }))
+            .into()
         }
         2 => {
             let rows = PRESETS
                 .iter()
                 .enumerate()
                 .map(|(i, (name, about, _))| {
-                    ui::spec(
-                        name,
-                        row![
-                            kit::key(
-                                if a.preset == Some(i) { "Chosen" } else { "Choose" },
-                                if a.preset == Some(i) { Key::Solid } else { Key::Ghost },
-                                Some(Msg::Preset(i)),
-                                p
-                            ),
-                            ui::muted(*about, p)
-                        ]
-                        .spacing(14)
-                        .align_y(Alignment::Center)
-                        .wrap(),
-                        p,
-                    )
+                    row![
+                        kit::key(
+                            if a.preset == Some(i) { format!("✓ {name}") } else { name.to_string() },
+                            if a.preset == Some(i) { Key::Solid } else { Key::Ghost },
+                            Some(Msg::Preset(i)),
+                            p
+                        ),
+                        text(*about)
+                            .size(theme::T_BODY)
+                            .color(if i == 2 { p.warning } else { p.muted })
+                            .wrapping(text::Wrapping::WordOrGlyph)
+                    ]
+                    .spacing(14)
+                    .align_y(Alignment::Center)
+                    .padding([10, 16])
+                    .wrap()
+                    .into()
                 })
                 .collect();
-            ui::page("Change this any time in Settings, Privacy and permissions.", rows, p)
+            ui::page("Choose when Ask needs your permission. Change this anytime in Settings.", rows, p)
         }
-        _ => ui::page(
-            "Three shortcuts to start.",
-            KEYS.iter()
-                .map(|(k, name, about)| {
-                    ui::spec(k, column![kit::heading(*name, 16.0, p), ui::muted(*about, p)].spacing(4), p)
-                })
-                .collect(),
-            p,
-        ),
+        _ => column(KEYS.iter().map(|(key, name, about)| {
+            column![kit::heading(*name, 16.0, p), kit::label_c(*key, p.signal), ui::muted(*about, p),].spacing(4).into()
+        }))
+        .spacing(18)
+        .padding(Padding::from(if slim { [8, 14] } else { [16, 32] }))
+        .into(),
     }
 }

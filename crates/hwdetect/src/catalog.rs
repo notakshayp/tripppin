@@ -29,6 +29,9 @@ pub struct Tier {
     pub sha256: String,
     /// Context window to run it with, in tokens.
     pub context: u32,
+    /// The local tool template can emit a looping prose preamble before a required call.
+    #[serde(default)]
+    pub direct_tool_calls: bool,
     /// Offered in Settings as another choice, never picked automatically.
     #[serde(default)]
     pub choice: bool,

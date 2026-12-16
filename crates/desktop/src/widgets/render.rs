@@ -10,6 +10,117 @@ use iced::{Alignment, Background, Color, Length};
 use serde_json::Value;
 use trip::widgetspec::{Action, Align, Body, Node, Scope, Size, Tmpl, Tone, num, nums, show};
 
+/// The shipped tiles have a quiet heading and a small, distinct colour cue. Custom
+/// widgets supply their own headings in their UI tree.
+pub fn builtin_heading<'a, M: 'a>(
+    id: &str,
+    title: &str,
+    data: &serde_json::Map<String, Value>,
+    content: El<'a, M>,
+    p: &'static Palette,
+) -> El<'a, M> {
+    use crate::kit::Icon;
+    let light = p.panel.r > 0.5;
+    let (icon, color) = match id {
+        "clock" => (Icon::History, p.signal),
+        "weather" => (Icon::Spark, if light { Color::from_rgb8(151, 82, 25) } else { Color::from_rgb8(255, 187, 112) }),
+        "system" => {
+            (Icon::Display, if light { Color::from_rgb8(77, 87, 151) } else { Color::from_rgb8(166, 182, 255) })
+        }
+        "trippers" => (Icon::Trippers, p.signal),
+        _ => return content,
+    };
+    if id == "clock" {
+        return content;
+    }
+    let mark = if id == "weather" || id == "system" {
+        let svg = if id == "system" { ACTIVITY } else { GLOBE };
+        iced::widget::svg(iced::widget::svg::Handle::from_memory(svg.as_bytes()))
+            .width(18)
+            .height(18)
+            .style(move |_, _| iced::widget::svg::Style { color: Some(color) })
+            .into()
+    } else {
+        kit::icon(icon, 18.0, color)
+    };
+    let content = if id == "weather" {
+        let condition =
+            data.get("w").and_then(|v| v.pointer("/current_condition/0/weatherDesc/0/value")).and_then(Value::as_str);
+        if let Some(condition) = condition {
+            row![
+                container(content).width(Length::FillPortion(3)),
+                container(weather_art(condition, p.text)).width(Length::FillPortion(1))
+            ]
+            .align_y(Alignment::Center)
+            .spacing(8)
+            .into()
+        } else {
+            content
+        }
+    } else {
+        content
+    };
+    let heading = if id == "weather" {
+        data.get("w")
+            .and_then(|v| v.pointer("/nearest_area/0/areaName/0/value"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(title)
+    } else if id == "system" {
+        "CPU"
+    } else {
+        title
+    };
+    column![
+        row![mark, text(kit::ellipsize(heading, 32)).font(ui_bold()).size(14).color(p.muted)]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        content
+    ]
+    .spacing(10)
+    .width(Length::Fill)
+    .into()
+}
+
+const ACTIVITY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>"#;
+const GLOBE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>"#;
+
+/// Draw the reported conditions using the same stroke as the desktop icons.
+fn weather_art<'a, M: 'a>(condition: &str, color: Color) -> El<'a, M> {
+    let c = condition.to_ascii_lowercase();
+    const CLEAR: &str = r#"<circle cx="24" cy="24" r="9"/><path d="M24 5v5m0 28v5M5 24h5m28 0h5M10 10l4 4m20 20 4 4M38 10l-4 4M14 34l-4 4"/>"#;
+    const CLOUD: &str = r#"<path d="M13 35a7 7 0 0 1-1-14 11 11 0 0 1 21 2 6 6 0 0 1 1 12Z"/>"#;
+    const PART: &str = r#"<path d="M23 16a7 7 0 1 1 10 7M30 5v4m10 0-3 4m7 6h-4M18 8l3 4"/>"#;
+    const RAIN: &str = r#"<path d="m17 38-2 5m11-5-2 5m11-5-2 5"/>"#;
+    const SNOW: &str = r#"<path d="M16 40h.1m9 3h.1m9-3h.1" stroke-width="3"/>"#;
+    const FOG: &str = r#"<path d="M13 39h22m-18 5h14"/>"#;
+    let art = if c.contains("thunder") {
+        format!(r#"{CLOUD}<path d="m25 34-5 7h5l-2 6 8-10h-6l3-3"/>"#)
+    } else if c.contains("snow") || c.contains("sleet") || c.contains("ice") {
+        format!("{CLOUD}{SNOW}")
+    } else if c.contains("rain") || c.contains("drizzle") || c.contains("shower") {
+        format!("{CLOUD}{RAIN}")
+    } else if c.contains("fog") || c.contains("mist") || c.contains("haze") {
+        format!("{CLOUD}{FOG}")
+    } else if c.contains("partly") || c.contains("sunny") && c.contains("cloud") {
+        format!("{PART}{CLOUD}")
+    } else if c.contains("cloud") || c.contains("overcast") {
+        CLOUD.into()
+    } else if c.contains("sun") || c.contains("clear") {
+        CLEAR.into()
+    } else {
+        return Space::new().into();
+    };
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">{art}</svg>"#
+    );
+    iced::widget::svg(iced::widget::svg::Handle::from_memory(svg.into_bytes()))
+        .width(52)
+        .height(52)
+        .style(move |_, _| iced::widget::svg::Style { color: Some(color) })
+        .into()
+}
+
 /// An action with its bindings resolved (what the host runs).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Do {
@@ -67,11 +178,16 @@ fn fill(c: Color) -> container::Style {
 
 /// The element for one node.
 pub fn node<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
-    let el = body(n, sc, p);
+    body(n, sc, p)
+}
+
+fn child<'a>(n: &Node, sc: &Scope, p: &'static Palette, horizontal: bool) -> El<'a, W> {
+    let el = node(n, sc, p);
     if n.grow == 0 {
         return el;
     }
-    container(el).width(Length::FillPortion(n.grow)).height(Length::FillPortion(n.grow)).into()
+    let c = container(el);
+    if horizontal { c.width(Length::FillPortion(n.grow)).into() } else { c.height(Length::FillPortion(n.grow)).into() }
 }
 
 fn align(a: Align) -> Alignment {
@@ -85,11 +201,11 @@ fn align(a: Align) -> Alignment {
 fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
     match &n.body {
         Body::Col(s) => {
-            let kids = s.children.iter().map(|c| node(c, sc, p));
+            let kids = s.children.iter().map(|c| child(c, sc, p, false));
             column(kids).spacing(f32::from(s.gap)).align_x(align(s.align)).width(Length::Fill).into()
         }
         Body::Row(s) => {
-            let kids = s.children.iter().map(|c| node(c, sc, p));
+            let kids = s.children.iter().map(|c| child(c, sc, p, true));
             row(kids).spacing(f32::from(s.gap)).align_y(align(s.align)).width(Length::Fill).into()
         }
         Body::Label { text: t, size, tone, mono } => {
@@ -97,17 +213,13 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
             let value = t.text(sc);
             // A time readout can use the width of its own tile without changing other metrics.
             if matches!(size, Size::Huge)
-                && value.len() == 5
-                && value.as_bytes()[2] == b':'
-                && value.bytes().enumerate().all(|(i, b)| i == 2 || b.is_ascii_digit())
+                && let Some(face) = kit::readout(&value, c, p.signal)
             {
-                return iced::widget::responsive(move |bounds| {
-                    let size = (bounds.width / 3.25).min(bounds.height / 1.25).clamp(24., 120.);
-                    text(value.clone()).font(ui_bold()).size(size).color(c).into()
-                })
-                .width(Length::Fill)
-                .height(92)
-                .into();
+                return iced::widget::svg(face)
+                    .content_fit(iced::ContentFit::Contain)
+                    .width(Length::Fill)
+                    .height(92)
+                    .into();
             }
             let face = if *mono { crate::theme::code_font() } else { ui() };
             let big = matches!(size, Size::Big | Size::Huge);
@@ -160,7 +272,7 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
             let filled = ((v / max).clamp(0.0, 1.0) * *count as f64).round() as usize;
             kit::cells(*count, filled, p.signal, p)
         }
-        Body::Spark { values, height } => spark(&nums(&values.eval(sc)), f32::from(*height), p),
+        Body::Spark { values, height, max } => spark(&nums(&values.eval(sc)), f32::from(*height), *max, p),
         Body::LineChart { values, height, unit } => {
             let program = chart::Line {
                 vals: nums(&values.eval(sc)),
@@ -191,18 +303,7 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
                 .size(T_BODY)
                 .padding(8)
                 .on_input(move |s| W::Set(key.clone(), s))
-                .style(move |_, st| text_input::Style {
-                    background: Background::Color(p.inset),
-                    border: iced::Border {
-                        color: if matches!(st, text_input::Status::Focused { .. }) { p.signal } else { p.line_strong },
-                        width: 1.0,
-                        radius: 6.0.into(),
-                    },
-                    icon: p.muted,
-                    placeholder: p.dim,
-                    value: p.text,
-                    selection: Color { a: 0.24, ..p.signal },
-                });
+                .style(move |_, status| kit::field_style(p, status));
             if let Some(a) = on_submit {
                 i = i.on_submit(W::Do(resolve(a, sc)));
             }
@@ -215,7 +316,7 @@ fn body<'a>(n: &Node, sc: &Scope, p: &'static Palette) -> El<'a, W> {
                 let msg = W::Set(bind.clone(), o.clone());
                 r = r.push(kit::key(o, if *o == cur { Key::Solid } else { Key::Ghost }, Some(msg), p));
             }
-            r.into()
+            r.wrap().into()
         }
     }
 }
@@ -232,9 +333,9 @@ fn bar_of<'a>(frac: f64, c: Color, p: &'static Palette) -> El<'a, W> {
     container(r).width(Length::Fill).style(move |_| fill(p.line)).into()
 }
 
-fn spark<'a>(vals: &[f64], height: f32, p: &'static Palette) -> El<'a, W> {
-    let hi = vals.iter().cloned().fold(0.0, f64::max).max(1e-9);
-    let lo = vals.iter().cloned().fold(f64::MAX, f64::min).min(0.0);
+fn spark<'a>(vals: &[f64], height: f32, max: Option<f64>, p: &'static Palette) -> El<'a, W> {
+    let hi = max.unwrap_or_else(|| vals.iter().cloned().fold(0.0, f64::max)).max(1e-9);
+    let lo = if max.is_some() { 0.0 } else { vals.iter().cloned().fold(f64::MAX, f64::min).min(0.0) };
     let mut r = row![].spacing(2).height(height).align_y(Alignment::End);
     for v in vals.iter().take(60) {
         let h = (((v - lo) / (hi - lo)).clamp(0.02, 1.0) * 1000.0) as u16;
