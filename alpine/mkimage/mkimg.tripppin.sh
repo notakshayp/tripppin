@@ -30,7 +30,10 @@ profile_tripppin() {
 	kernel_flavors="lts"
 	kernel_addons=
 	initfs_features="ata base cdrom ext4 btrfs kms mmc nvme scsi squashfs usb virtio"
-	initfs_cmdline="modules=loop,squashfs,sd-mod,usb-storage,btrfs quiet"
+	# Alpine unpacks the live desktop into tmpfs before OpenRC starts. The
+	# default half of RAM leaves less than 1 MiB free on a 3 GiB ARM guest.
+	# This is a ceiling, not a reservation. Installed disks use their own rootflags.
+	initfs_cmdline="modules=loop,squashfs,sd-mod,usb-storage,btrfs rootflags=size=65% quiet"
 	kernel_cmdline="loglevel=3 console=tty1"
 
 	apks="alpine-base alpine-conf busybox openrc mkinitfs

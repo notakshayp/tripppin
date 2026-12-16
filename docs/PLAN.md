@@ -2,6 +2,11 @@
 
 The full picture, with diagrams, is in `site/roadmap.html`. This file is the working checklist: what's done, what's next and what's blocked. Update it in the same PR as the work.
 
+## Live image boot
+
+- [x] Allow the live root filesystem to grow to 65% of memory while Alpine unpacks the desktop. Use the size limit shipped in the ISO for direct kernel tests. Leave installed disk mounts unchanged.
+- [x] Fail the boot test on package extraction space errors and print the first errors even when the desktop test service could not be installed.
+
 ## Windowless design study implementation · design/desktop-refresh
 
 - [x] Refresh overview tiles after a move and while the overview is visible. Preserve window proportions, omit title strips and keep previews in memory.
