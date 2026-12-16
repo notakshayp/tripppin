@@ -1,9 +1,10 @@
-//! Settings: numbered pages down the left, the chosen page on the right.
+//! Settings: icon navigation on the left, the chosen page on the right.
 
 mod about;
 mod ai;
 mod battery;
 mod bluetooth;
+mod defaults;
 mod display;
 mod find;
 mod input;
@@ -19,14 +20,13 @@ mod widgets;
 pub(crate) mod wifi;
 pub(crate) mod windows;
 
-use crate::kit::{self, El, Key};
-use crate::theme::Caps;
+use crate::kit::{self, El};
 use crate::theme::{self, Mode, Palette, ui_bold};
-use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
+use iced::widget::{button, column, container, row, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
 use trip::diag;
 
-pub const PAGES: [&str; 14] = [
+pub const PAGES: [&str; 15] = [
     "Wi-Fi",
     "Bluetooth",
     "Display",
@@ -41,17 +41,18 @@ pub const PAGES: [&str; 14] = [
     "Battery",
     "Updates",
     "About",
+    "Default apps",
 ];
 
 const MOTION: [&str; 3] = ["Fluid", "Quick", "Off"];
 const WEIGHTS: [&str; 3] = ["Regular", "Medium", "Bold"];
 const FAMILIES: [&str; 3] = ["Mixed", "Sans", "Mono"];
-const CASES: [&str; 2] = ["UPPERCASE", "Normal"];
-const DESKS: [&str; 2] = ["Dots", "Topography"];
+const DESKS: [&str; 3] = ["Plain", "Dots", "Topography"];
 
 #[derive(Clone, Debug)]
 pub enum Msg {
     Look(Mode),
+    StepField(bool),
     Page(usize),
     Find(String),
     FindGo,
@@ -62,7 +63,6 @@ pub enum Msg {
     Motion(usize),
     Weight(usize),
     Family(usize),
-    Case(usize),
     Desk(usize),
     Grid,
     Win(kit::Win),
@@ -84,6 +84,7 @@ pub enum Msg {
     Battery(battery::Msg),
     Updates(updates::Msg),
     About(about::Msg),
+    Defaults(defaults::Msg),
 }
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize, Default)]
@@ -92,7 +93,7 @@ struct Appearance {
     /// `None`: follow the time of day.
     #[serde(default)]
     auto: bool,
-    #[serde(default)]
+    #[serde(default = "default_signal")]
     signal: usize,
     #[serde(default)]
     motion: usize,
@@ -101,11 +102,13 @@ struct Appearance {
     #[serde(default)]
     weight: theme::Weight,
     #[serde(default)]
-    case: theme::Case,
-    #[serde(default)]
     family: theme::Family,
     #[serde(default)]
     desk: theme::Desk,
+}
+
+fn default_signal() -> usize {
+    theme::DEFAULT_SIGNAL
 }
 
 fn yes() -> bool {
@@ -120,10 +123,10 @@ impl Appearance {
         let mut a: Self = std::fs::read_to_string(Self::path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(Appearance { grid: true, ..Default::default() });
+            .unwrap_or(Appearance { grid: true, signal: theme::DEFAULT_SIGNAL, ..Default::default() });
         a.motion = a.motion.min(2);
         crate::spring::set_motion(a.motion);
-        theme::set_type(a.weight, a.case, a.family);
+        theme::set_type(a.weight, a.family);
         a
     }
     fn save(&self) {
@@ -158,6 +161,7 @@ pub struct Settings {
     battery: battery::State,
     updates: updates::State,
     about: about::State,
+    defaults: defaults::State,
 }
 
 impl Settings {
@@ -182,6 +186,7 @@ impl Settings {
             battery: Default::default(),
             updates: Default::default(),
             about: Default::default(),
+            defaults: Default::default(),
         }
     }
 }
@@ -233,6 +238,7 @@ fn open(page: usize) -> Task<Msg> {
         9 => privacy::open().map(Msg::Privacy),
         11 => battery::open().map(Msg::Battery),
         13 => about::open().map(Msg::About),
+        14 => defaults::open().map(Msg::Defaults),
         _ => Task::none(),
     }
 }
@@ -249,7 +255,14 @@ fn subscription(s: &Settings) -> iced::Subscription<Msg> {
     });
     // Frames only while a page slides in; at rest nothing ticks.
     let frames = if s.page_in.moving() { iced::window::frames().map(Msg::Frame) } else { iced::Subscription::none() };
-    iced::Subscription::batch([tick, frames, sock, kit::win_events().map(Msg::Ev), theme::watch().map(Msg::Look)])
+    iced::Subscription::batch([
+        tick,
+        frames,
+        sock,
+        kit::win_events().map(Msg::Ev),
+        kit::form_tabs().map(Msg::StepField),
+        theme::watch().map(Msg::Look),
+    ])
 }
 
 pub fn run(page: Option<&str>) -> anyhow::Result<()> {
@@ -257,10 +270,13 @@ pub fn run(page: Option<&str>) -> anyhow::Result<()> {
     if crate::shell::overview::signal("tripppin-settings", page.unwrap_or("")) {
         return Ok(());
     }
-    let start =
-        page.and_then(|p| PAGES.iter().position(|n| n.to_lowercase().starts_with(&p.to_lowercase()))).unwrap_or(0);
+    let (start, models) = resolve_page(page.unwrap_or(""));
     iced::application(
-        move || (Settings::new(start), Task::batch([crate::shot::take(Msg::Shot), open(start)])),
+        move || {
+            let mut settings = Settings::new(start);
+            let load = if models { ai::select_models(&mut settings.ai).map(Msg::Ai) } else { open(start) };
+            (settings, Task::batch([crate::shot::take(Msg::Shot), load]))
+        },
         update,
         view,
     )
@@ -281,12 +297,37 @@ pub fn run(page: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Resolve command shortcuts consistently for new and already open windows.
+fn resolve_page(page: &str) -> (usize, bool) {
+    let page = page.trim().to_lowercase();
+    if page == "models" {
+        return (7, true);
+    }
+    let index = if page.is_empty() {
+        0
+    } else {
+        PAGES.iter().position(|name| name.to_lowercase().starts_with(&page)).unwrap_or(0)
+    };
+    (index, false)
+}
+
 fn update(s: &mut Settings, m: Msg) -> Task<Msg> {
     let was = s.page;
+    let shortcut = matches!(&m,Msg::Goto(page) if !page.is_empty());
     let t = update_page(s, m);
     if s.page != was {
         s.page_in.set(0.0);
         s.page_in.to(1.0);
+    }
+    if shortcut || s.page != was {
+        s.ai.conceal_keys();
+        return Task::batch([
+            t,
+            iced::widget::operation::scroll_to(
+                "settings-content",
+                iced::widget::scrollable::AbsoluteOffset { x: None, y: Some(0.) },
+            ),
+        ]);
     }
     t
 }
@@ -301,6 +342,7 @@ fn update_page(s: &mut Settings, m: Msg) -> Task<Msg> {
             return open(i);
         }
         Msg::Tick => {}
+        Msg::StepField(backward) => return kit::step_field(backward),
         Msg::Look(m) => {
             s.look = Appearance::load();
             s.look.mode = m;
@@ -327,10 +369,15 @@ fn update_page(s: &mut Settings, m: Msg) -> Task<Msg> {
         }
         Msg::Goto(page) => {
             kit::focus_self();
-            if let Some(i) = PAGES.iter().position(|n| n.to_lowercase().starts_with(&page.to_lowercase())) {
+            let query = page.trim().to_lowercase();
+            if query == "models"
+                || (!query.is_empty() && PAGES.iter().any(|name| name.to_lowercase().starts_with(&query)))
+            {
+                let (i, models) = resolve_page(&page);
                 s.page = i;
+                s.find.clear();
                 s.run = None;
-                return open(i);
+                return if models { ai::select_models(&mut s.ai).map(Msg::Ai) } else { open(i) };
             }
         }
         Msg::Ask(find::Msg::Goto(i)) => {
@@ -372,17 +419,12 @@ fn update_page(s: &mut Settings, m: Msg) -> Task<Msg> {
         Msg::Weight(i) => {
             s.look.weight = [theme::Weight::Regular, theme::Weight::Medium, theme::Weight::Bold][i.min(2)];
             s.look.save();
-            theme::set_type(s.look.weight, s.look.case, s.look.family);
-        }
-        Msg::Case(i) => {
-            s.look.case = if i == 0 { theme::Case::Upper } else { theme::Case::Normal };
-            s.look.save();
-            theme::set_type(s.look.weight, s.look.case, s.look.family);
+            theme::set_type(s.look.weight, s.look.family);
         }
         Msg::Family(i) => {
             s.look.family = [theme::Family::Mixed, theme::Family::Sans, theme::Family::Mono][i.min(2)];
             s.look.save();
-            theme::set_type(s.look.weight, s.look.case, s.look.family);
+            theme::set_type(s.look.weight, s.look.family);
         }
         Msg::Motion(i) => {
             s.look.motion = i;
@@ -396,7 +438,7 @@ fn update_page(s: &mut Settings, m: Msg) -> Task<Msg> {
             .map(|()| Msg::Tick);
         }
         Msg::Desk(i) => {
-            s.look.desk = if i == 0 { theme::Desk::Dots } else { theme::Desk::Topography };
+            s.look.desk = [theme::Desk::Plain, theme::Desk::Dots, theme::Desk::Topography][i.min(2)];
             s.look.save();
             crate::shell::signal_look();
         }
@@ -422,15 +464,23 @@ fn update_page(s: &mut Settings, m: Msg) -> Task<Msg> {
         Msg::Battery(m) => return battery::update(&mut s.battery, m).map(Msg::Battery),
         Msg::Updates(m) => return updates::update(&mut s.updates, m).map(Msg::Updates),
         Msg::About(m) => return about::update(&mut s.about, m).map(Msg::About),
+        Msg::Defaults(m) => return defaults::update(&mut s.defaults, m).map(Msg::Defaults),
     }
     Task::none()
 }
 
 /// Below this width the page list collapses to an icon rail.
-const RAIL_AT: f32 = 760.0;
+const RAIL_AT: f32 = 700.0;
+const NAV_WIDTH: f32 = 264.0;
+const MAX_WIDTH: f32 = 1080.0;
 const RAIL: f32 = 52.0;
 
 fn view(s: &Settings) -> El<'_, Msg> {
+    let p = s.look.mode.palette_for(s.look.signal);
+    kit::frame("Settings", kit::Icon::Settings, app_content(s), Msg::Win, p)
+}
+
+fn app_content(s: &Settings) -> El<'_, Msg> {
     let p = s.look.mode.palette_for(s.look.signal);
     iced::widget::responsive(move |size| {
         if kit::is_tiny(size) { kit::tiny(kit::Icon::Settings, "Settings", Msg::Win, p) } else { full_view(s) }
@@ -442,18 +492,41 @@ fn full_view(s: &Settings) -> El<'_, Msg> {
     let p = s.look.mode.palette_for(s.look.signal);
     let body = iced::widget::responsive(move |size| {
         let rail = size.width <= RAIL_AT;
-        let content = size.width - if rail { RAIL } else { 280.0 };
-        kit::set_layout(content < 560.0, content < 640.0);
-        row![nav(s, p, rail), kit::vrule(p.line), page(s, p, content < 560.0)].height(Length::Fill).into()
+        let outer = if rail { 8.0 } else { size.width * 0.08 };
+        let width = (size.width - 2.0 * outer).min(MAX_WIDTH);
+        let side = if rail { 14.0 } else { (size.width * 0.06).min(80.0) };
+        let nav_width = if rail { RAIL } else { NAV_WIDTH };
+        let content_width = width - nav_width - 1.0 - side;
+        let stack_at = if s.page == 4 { 480.0 } else { 550.0 };
+        kit::set_layout(content_width < 480.0, content_width < stack_at);
+        container(
+            container(
+                row![
+                    nav(s, p, rail),
+                    container(iced::widget::Space::new()).width(1).height(Length::Fill).style(move |_| {
+                        container::Style { background: Some(Background::Color(p.line)), ..Default::default() }
+                    }),
+                    page(s, p, side),
+                ]
+                .height(Length::Fill),
+            )
+            .width(Length::Fill)
+            .max_width(width)
+            .height(Length::Fill)
+            .padding(Padding::from([if rail { 12.0 } else { 30.0 }, 0.0])),
+        )
+        .center_x(Length::Fill)
+        .into()
     });
     container(body)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
+        .center_x(Length::Fill)
+        .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })
         .into()
 }
 
-const PAGE_ICONS: [kit::Icon; 14] = [
+const PAGE_ICONS: [kit::Icon; 15] = [
     kit::Icon::Wifi,
     kit::Icon::Bluetooth,
     kit::Icon::Display,
@@ -468,34 +541,43 @@ const PAGE_ICONS: [kit::Icon; 14] = [
     kit::Icon::Battery,
     kit::Icon::Update,
     kit::Icon::Info,
+    kit::Icon::Apps,
 ];
+
+fn nav_mark<'a>(i: usize, size: f32, on: bool, p: &'static Palette) -> El<'a, Msg> {
+    if matches!(PAGE_ICONS[i], kit::Icon::Spark) {
+        iced::widget::svg(kit::logo(p)).width(size).height(size).into()
+    } else {
+        kit::icon(PAGE_ICONS[i], size, if on { p.selected_ink() } else { p.muted })
+    }
+}
 
 fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
     if rail {
         return nav_rail(s, p);
     }
     let find = row![
-        kit::label_c("Find", p.spark),
-        text_input("or say what to change", &s.find)
+        kit::icon(kit::Icon::Search, 16.0, p.muted),
+        text_input("Find a setting or ask…", &s.find)
             .on_input(Msg::Find)
             .on_submit(Msg::FindGo)
-            .font(theme::label_font())
+            .font(theme::ui())
             .size(crate::theme::T_LABEL)
             .padding(0)
             .style(move |_, _| text_input::Style {
                 background: Background::Color(Color::TRANSPARENT),
-                border: Border::default(),
+                border: iced::Border::default(),
                 icon: p.muted,
                 placeholder: p.dim,
                 value: p.text,
                 selection: Color { a: 0.35, ..p.signal },
             }),
     ]
-    .spacing(10)
-    .align_y(Alignment::Center)
-    .padding(Padding::from([16, 16]));
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let find = container(find).width(Length::Fill).padding(Padding::from([10, 10]));
     let q = s.find.clone();
-    let mut list = column![find, kit::rule(p.line)];
+    let mut list = column![].spacing(3);
     for (i, name) in PAGES.iter().enumerate() {
         if !find::matches(i, &q) {
             continue;
@@ -503,42 +585,47 @@ fn nav<'a>(s: &'a Settings, p: &'static Palette, rail: bool) -> El<'a, Msg> {
         let on = i == s.page;
         let item = button(
             row![
-                text(crate::theme::shown(format!("{:02}", i + 1)))
-                    .font(theme::label_font())
-                    .size(crate::theme::T_LABEL)
-                    .color(p.dim)
-                    .width(30),
-                container(kit::icon(PAGE_ICONS[i], 14.0, if on { p.text } else { p.muted }))
-                    .padding(Padding { right: 10.0, ..Padding::ZERO }),
-                text(name.caps()).font(theme::label_font()).size(crate::theme::T_LABEL).color(if on {
-                    p.text
+                nav_mark(i, 17., on, p),
+                text(*name).font(if on { ui_bold() } else { theme::ui() }).size(14).color(if on {
+                    p.selected_ink()
                 } else {
-                    p.muted
+                    p.text
                 }),
             ]
+            .spacing(13)
+            .height(Length::Fill)
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
-        .padding(Padding { top: 8.0, bottom: 8.0, left: 12.0, right: 14.0 })
+        .height(37)
+        .padding(Padding::from([0, 10]))
         .style(move |_, status| button::Style {
-            background: Some(Background::Color(if on || matches!(status, button::Status::Hovered) {
+            background: Some(Background::Color(if on {
+                p.selected()
+            } else if matches!(status, button::Status::Hovered) {
                 p.raised
             } else {
                 Color::TRANSPARENT
             })),
-            border: Border { color: if on { p.signal } else { Color::TRANSPARENT }, width: 0.0, radius: 0.0.into() },
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 9.0.into() },
             ..Default::default()
         })
         .on_press(Msg::Page(i));
-        // The chosen page is marked by a signal bar on its left edge.
-        let marker =
-            container(Space::new().width(2).height(Length::Fill)).height(40).style(move |_| container::Style {
-                background: Some(Background::Color(if on { p.signal } else { Color::TRANSPARENT })),
-                ..Default::default()
-            });
-        list = list.push(column![row![marker, item].height(40), kit::rule(p.line)]);
+        list = list.push(item);
     }
-    container(crate::elastic::elastic(scrollable(list))).width(280).height(Length::Fill).into()
+    let side = column![
+        container(text("Settings").font(ui_bold()).size(23).color(p.text)).padding(Padding::from([0, 10])),
+        crate::elastic::elastic(crate::kit::scroll(list).height(Length::Fill)),
+        find
+    ]
+    .spacing(16)
+    .width(Length::Fill);
+    container(side)
+        .width(NAV_WIDTH)
+        .height(Length::Fill)
+        .padding(Padding { top: 2.0, bottom: 0.0, left: 0.0, right: 24.0 })
+        .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })
+        .into()
 }
 
 /// The page list as a column of icons, each with a tooltip.
@@ -546,39 +633,39 @@ fn nav_rail<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
     let mut list = column![];
     for (i, name) in PAGES.iter().enumerate() {
         let on = i == s.page;
-        let b =
-            button(container(kit::icon(PAGE_ICONS[i], 18.0, if on { p.text } else { p.muted })).center(Length::Fill))
-                .width(Length::Fill)
-                .height(44)
-                .padding(0)
-                .style(move |_, status| button::Style {
-                    background: Some(Background::Color(if on || matches!(status, button::Status::Hovered) {
-                        p.raised
-                    } else {
-                        Color::TRANSPARENT
-                    })),
-                    ..Default::default()
-                })
-                .on_press(Msg::Page(i));
-        let marker = container(Space::new().width(2).height(44)).style(move |_| container::Style {
-            background: Some(Background::Color(if on { p.signal } else { Color::TRANSPARENT })),
-            ..Default::default()
-        });
-        list = list.push(column![row![marker, kit::tip(b, *name, p)], kit::rule(p.line)]);
+        let b = button(container(nav_mark(i, 18., on, p)).center(Length::Fill))
+            .width(RAIL)
+            .height(44)
+            .padding(0)
+            .style(move |_, status| button::Style {
+                background: Some(Background::Color(if on {
+                    p.selected()
+                } else if matches!(status, button::Status::Hovered) {
+                    p.raised
+                } else {
+                    Color::TRANSPARENT
+                })),
+                border: iced::border::rounded(10),
+                ..Default::default()
+            })
+            .on_press(Msg::Page(i));
+        list = list.push(kit::tip(b, *name, p));
     }
-    container(scrollable(list)).width(RAIL).height(Length::Fill).into()
+    container(crate::kit::scroll(list)).width(RAIL).height(Length::Fill).into()
 }
 
-fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
-    let head = row![
-        text(crate::theme::shown(format!("{:02}", s.page + 1))).font(theme::label_font()).size(12).color(p.dim),
-        text(PAGES[s.page]).font(ui_bold()).size(if narrow { 22 } else { 32 }).color(p.text),
-    ]
-    .spacing(16)
-    .align_y(Alignment::End)
-    .padding(if narrow { Padding::from([16, 16]) } else { Padding::from([24, 32]) });
+fn page<'a>(s: &'a Settings, p: &'static Palette, side: f32) -> El<'a, Msg> {
+    let head = container(
+        text(PAGES[s.page])
+            .font(ui_bold())
+            .size(if kit::stacked() { 30 } else { 40 })
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .color(p.text),
+    )
+    .width(Length::Fill)
+    .padding(Padding { top: 0.0, bottom: 25.0, left: side, right: 0.0 });
     if let Some(r) = &s.run {
-        return column![head, kit::rule(p.line), find::view(r, p).map(Msg::Ask)].width(Length::Fill).into();
+        return column![head, find::view(r, p).map(Msg::Ask)].spacing(8).width(Length::Fill).into();
     }
     let content: El<'a, Msg> = match s.page {
         0 => wifi::view(&s.wifi, p).map(Msg::Wifi),
@@ -594,15 +681,27 @@ fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
         10 => input::view(&s.input, p).map(Msg::Input),
         11 => battery::view(&s.battery, p).map(Msg::Battery),
         12 => updates::view(&s.updates, p).map(Msg::Updates),
+        14 => defaults::view(&s.defaults, p).map(Msg::Defaults),
         _ => about::view(&s.about, p).map(Msg::About),
     };
     // A new page rises into place.
     let rise = 16.0 * (1.0 - s.page_in.value);
-    let content = container(content).padding(Padding { top: rise.max(0.0), ..Padding::ZERO });
+    let content = container(content).width(Length::Fill).padding(Padding {
+        top: rise.max(0.0),
+        bottom: 28.0,
+        left: side,
+        right: 0.0,
+    });
+    let head = if s.page == 6 {
+        column![head, widgets::toolbar(p, side).map(Msg::Widgets)].width(Length::Fill)
+    } else {
+        column![head].width(Length::Fill)
+    };
     column![
         head,
-        kit::rule(p.line),
-        crate::elastic::elastic(scrollable(content).width(Length::Fill).height(Length::Fill))
+        crate::elastic::elastic(
+            crate::kit::scroll(content).id("settings-content").width(Length::Fill).height(Length::Fill)
+        )
     ]
     .width(Length::Fill)
     .into()
@@ -610,116 +709,83 @@ fn page<'a>(s: &'a Settings, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
 
 fn appearance<'a>(s: &'a Settings, p: &'static Palette) -> El<'a, Msg> {
     let look = s.look;
-    let theme_card = |name: &'static str, mode: Option<Mode>| {
-        let chosen = if look.auto { mode.is_none() } else { mode == Some(look.mode) };
-        let swatch: El<'a, Msg> = match mode {
-            Some(m) => container(Space::new().width(134).height(80))
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(m.palette().ground)),
-                    border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-                    ..Default::default()
-                })
-                .into(),
-            None => row![
-                container(Space::new().width(67).height(80)).style(|_| container::Style {
-                    background: Some(Background::Color(theme::LIGHT.ground)),
-                    ..Default::default()
-                }),
-                container(Space::new().width(67).height(80)).style(|_| container::Style {
-                    background: Some(Background::Color(theme::DARK.ground)),
-                    ..Default::default()
-                }),
-            ]
-            .into(),
-        };
-        let framed = container(swatch).padding(3).style(move |_| container::Style {
-            border: Border {
-                color: if chosen { p.signal } else { Color::TRANSPARENT },
-                width: 1.0,
-                radius: 0.0.into(),
-            },
+    let mode_index = if look.auto {
+        2
+    } else if look.mode == Mode::Light {
+        0
+    } else {
+        1
+    };
+    let mut swatches = row![].spacing(5).align_y(Alignment::Center);
+    for i in 0..theme::SIGNALS.len() {
+        let c = look.mode.palette_for(i).signal;
+        let chosen = i == look.signal;
+        let linear = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        let luminance = 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b);
+        let mark = if luminance > 0.179 { Color::BLACK } else { Color::WHITE };
+        let face: El<'a, Msg> =
+            if chosen { kit::icon(kit::Icon::Check, 16., mark) } else { iced::widget::Space::new().into() };
+        let dot = container(face).center(24).style(move |_| container::Style {
+            background: Some(Background::Color(c)),
+            border: iced::border::rounded(12),
             ..Default::default()
         });
-        button(column![framed, kit::label_c(name, p.text)].spacing(8))
-            .padding(0)
-            .style(|_, _| button::Style::default())
-            .on_press(Msg::Theme(mode))
-    };
-    let themes =
-        row![theme_card("Graphite", Some(Mode::Dark)), theme_card("Bone", Some(Mode::Light)), theme_card("Auto", None)]
-            .spacing(16)
-            .wrap();
-
-    let mut swatches = row![].spacing(10).align_y(Alignment::Center);
-    for (i, (_, rgb)) in theme::SIGNALS.iter().enumerate() {
-        let c = Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, *rgb as u8);
-        let chosen = i == look.signal;
-        swatches = swatches.push(
-            button(
-                container(Space::new().width(30).height(30))
-                    .style(move |_| container::Style { background: Some(Background::Color(c)), ..Default::default() }),
-            )
-            .padding(3)
-            .style(move |_, _| button::Style {
+        let swatch = button(dot)
+            .width(36)
+            .height(36)
+            .padding(6)
+            .style(move |_, status| button::Style {
+                background: matches!(status, button::Status::Hovered).then_some(Background::Color(p.raised)),
                 border: Border {
                     color: if chosen { p.text } else { Color::TRANSPARENT },
                     width: 1.0,
-                    radius: 0.0.into(),
+                    radius: 18.0.into(),
                 },
                 ..Default::default()
             })
-            .on_press(Msg::Signal(i)),
-        );
+            .on_press(Msg::Signal(i));
+        swatches = swatches.push(kit::tip(swatch, theme::SIGNALS[i].0, p));
     }
-    let swatches =
-        column![swatches, kit::label(theme::SIGNALS[look.signal.min(theme::SIGNALS.len() - 1)].0, p)].spacing(8);
-
-    let motion = row![
-        kit::segmented(&MOTION, look.motion, Msg::Motion, p),
-        Space::new().width(16),
-        kit::label(["300 ms · soft spring", "160 ms · no overshoot", "instant"][look.motion], p),
-    ]
-    .align_y(Alignment::Center)
-    .wrap();
-
-    let weight = kit::segmented(&WEIGHTS, look.weight as usize, Msg::Weight, p);
-    let family = kit::segmented(&FAMILIES, look.family as usize, Msg::Family, p);
-    let case = kit::segmented(&CASES, look.case as usize, Msg::Case, p);
-    let desk = row![
-        kit::segmented(&DESKS, look.desk as usize, Msg::Desk, p),
-        Space::new().width(16),
-        kit::label(
-            match look.desk {
-                theme::Desk::Dots => "dots on the 40 px grid · still",
-                theme::Desk::Topography => "moving contour lines · pauses when covered or locked",
-            },
-            p,
+    let rows = [
+        (
+            "Theme",
+            ui::segments(
+                &["Light", "Dark", "Automatic"],
+                mode_index,
+                |i| Msg::Theme([Some(Mode::Light), Some(Mode::Dark), None][i]),
+                p,
+            ),
         ),
-    ]
-    .align_y(Alignment::Center)
-    .wrap();
+        ("Accent", swatches.wrap().into()),
+        ("Motion", ui::segments(&MOTION, look.motion, Msg::Motion, p)),
+        ("Font weight", ui::segments(&WEIGHTS, look.weight as usize, Msg::Weight, p)),
+        ("Font", ui::segments(&FAMILIES, look.family as usize, Msg::Family, p)),
+        ("Show grid while arranging", kit::toggle(look.grid, Msg::Grid, p)),
+        ("Desktop background", ui::segments(&DESKS, look.desk as usize, Msg::Desk, p)),
+    ];
+    let mut preferences = column![].width(Length::Fill);
+    for (label, control) in rows {
+        let label = text(label).font(ui_bold()).size(theme::T_BODY).color(p.text).width(Length::Fill);
+        let line: El<'a, Msg> = if kit::stacked() {
+            column![label, control].spacing(10).into()
+        } else {
+            row![label, control].spacing(12).align_y(Alignment::Center).into()
+        };
+        preferences = preferences
+            .push(container(line).width(Length::Fill).padding(Padding::from([17, 2])))
+            .push(kit::rule(p.line));
+    }
+    preferences.into()
+}
 
-    let grid = row![
-        kit::toggle(look.grid, Msg::Grid, p),
-        kit::mono(if look.grid { "ON · 40 PX · WIDGETS SNAP TO IT" } else { "OFF" }, crate::theme::T_LABEL, p.text)
-    ]
-    .spacing(14)
-    .align_y(Alignment::Center);
-    let corners = kit::mono("SHARP · 0 PX", crate::theme::T_LABEL, p.text);
-    let lock = kit::mono("THE MARK, LARGE · READOUT ON", crate::theme::T_LABEL, p.text);
+#[cfg(test)]
+mod route_tests {
+    use super::resolve_page;
 
-    column![
-        kit::spec_row("Theme", themes, p),
-        kit::spec_row("Signal colour", swatches, p),
-        kit::spec_row("Motion", motion, p),
-        kit::spec_row("Font weight", weight, p),
-        kit::spec_row("Font", family, p),
-        kit::spec_row("Letter case", case, p),
-        kit::spec_row("Grid", grid, p),
-        kit::spec_row("Desk background", desk, p),
-        kit::spec_row("Corners", corners, p),
-        kit::spec_row("Lock screen", lock, p),
-        container(kit::key("Done", Key::Ghost, Some(Msg::Win(kit::Win::Close)), p)).padding(32),
-    ]
-    .into()
+    #[test]
+    fn models_and_ai_open_the_ai_page() {
+        assert_eq!(resolve_page("models"), (7, true));
+        assert_eq!(resolve_page(" AI "), (7, false));
+        assert_eq!(resolve_page("AI and models"), (7, false));
+    }
 }

@@ -3,22 +3,16 @@
 //! password is checked with PAM. Elsewhere it is an ordinary window, so it can be previewed
 //! (`--shot`); there the password is `tripppin`.
 //!
-//! The picture is the Lock mock: the mark drawn huge on a construction grid, the clock, a
-//! readout, and the sign-in field. It is laid out on the mock's 1440x900 sheet and scaled to
-//! whatever the screen is.
+//! A centered clock and a compact sign-in area on a solid background.
 
-use crate::kit::{self, El, Key};
+use crate::kit::{self, El};
 use crate::spring::Spring;
-use crate::theme::{self, Caps, Mode, Palette, label_bold, label_font, ui};
-use iced::widget::{Space, button, canvas, container, responsive, stack, svg, text, text_input};
-use iced::{Alignment, Background, Border, Color, Length, Padding, Point, Rectangle, Size, Subscription, Task};
-use iced::{event, keyboard, mouse};
+use crate::theme::{self, Mode, Palette, ui_bold};
+use iced::widget::{Space, container, responsive, text, text_input};
+use iced::{Alignment, Background, Border, Color, Length, Padding, Size, Subscription, Task};
+use iced::{event, keyboard};
 use std::time::{Duration, Instant};
 use trip::timex::{Clock, Local, MONTHS, WEEKDAYS};
-
-/// The mock's sheet.
-const W: f32 = 1440.0;
-const H: f32 = 900.0;
 
 const FIELD: &str = "lock-password";
 
@@ -42,17 +36,41 @@ pub fn is_locked() -> bool {
 
 fn unmark() {
     if let Some(m) = marker() {
+        let _ = std::fs::remove_file(m.with_file_name("tripppin-lock-confirmed"));
         let _ = std::fs::remove_file(m);
     }
 }
 
 pub fn run() -> anyhow::Result<()> {
-    if let Some(m) = marker() {
-        let _ = std::fs::write(m, std::process::id().to_string());
-    }
     #[cfg(target_os = "linux")]
     {
-        iced_sessionlock::application(Lock::new, update, view_on)
+        // Hold a separate advisory lock for the entire session, even before
+        // the compositor grants the lock. Concurrent requests never replace it.
+        let runtime = marker().ok_or_else(|| anyhow::anyhow!("Missing runtime directory"))?;
+        let guard = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(runtime.with_file_name("tripppin-lock.guard"))?;
+        match guard.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        unmark();
+        let _ = sessionlockev::LOCK_STATE.set(|locked| {
+            if locked {
+                if let Some(path) = marker() {
+                    let pid = std::process::id();
+                    let _ = std::fs::write(&path, pid.to_string());
+                    let _ = std::fs::write(path.with_file_name("tripppin-lock-confirmed"), format!("{pid}\n"));
+                }
+            } else {
+                unmark();
+                std::process::exit(1);
+            }
+        });
+        let result = iced_sessionlock::application(Lock::new, update, view_on)
             .subscription(subscription)
             .theme(|s: &Lock| theme::iced_theme(s.mode))
             .style(|s: &Lock, _| iced::theme::Style {
@@ -68,7 +86,9 @@ pub fn run() -> anyhow::Result<()> {
             .font(theme::MONO_MEDIUM)
             .font(theme::MONO_BOLD)
             .font(theme::MONO_EXTRABOLD)
-            .run()?;
+            .run();
+        unmark();
+        result?;
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
@@ -106,42 +126,14 @@ struct Lock {
     now: Local,
     user: String,
     password: String,
+    entry_since: Option<Instant>,
+    reveal: Spring,
     phase: Phase,
     /// The field's sideways offset in sheet pixels, and the swings it still has to make.
     shake: Spring,
     swings: Vec<f32>,
-    readout: Readout,
     /// Caps lock looks to be on (guessed from the letters typed).
     caps: bool,
-    /// Short name of the active keyboard layout, e.g. "US".
-    layout: String,
-}
-
-/// The four rows under the clock.
-#[derive(Clone, Debug)]
-struct Readout {
-    system: String,
-    model: String,
-    next: String,
-    power: String,
-}
-
-fn readout() -> Readout {
-    let (model, local) = trip::models::model_label();
-    let model = format!("{} · {}", model.caps(), if local { "LOCAL" } else { "CLOUD" });
-    let power = match trip::sysx::battery() {
-        Some((pct, charging, hours)) => {
-            let rest = match (charging, hours) {
-                (true, _) => " · CHARGING".to_string(),
-                (false, Some(h)) => format!(" · {}H {:02}M", h as u32, ((h.fract()) * 60.0) as u32),
-                _ => String::new(),
-            };
-            format!("BAT {pct}{rest}")
-        }
-        None => "MAINS".into(),
-    };
-    // No calendar is connected yet, so there is never a next event to show.
-    Readout { system: "NOMINAL · 0 ERRORS".into(), model, next: "NOTHING SCHEDULED".into(), power }
 }
 
 #[cfg_attr(target_os = "linux", iced_sessionlock::to_session_message)]
@@ -153,7 +145,7 @@ enum Msg {
     Submit,
     /// The password field's text.
     Pw(String),
-    /// A click anywhere: put the cursor in the password field.
+    /// Activate the account before accepting password input.
     Focus,
     Checked(bool),
     Run(&'static str),
@@ -164,6 +156,16 @@ impl Lock {
     fn new() -> (Self, Task<Msg>) {
         let mut clock = Clock::new();
         let now = clock.now();
+        #[cfg(target_os = "linux")]
+        let user = std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|u| u.trim().to_owned())
+            .unwrap_or_default();
+        #[cfg(not(target_os = "linux"))]
         let user = std::env::var("USER").ok().filter(|u| !u.is_empty()).unwrap_or_else(|| "trip".into());
         let lock = Lock {
             mode: Mode::load(),
@@ -171,14 +173,28 @@ impl Lock {
             now,
             user,
             password: String::new(),
+            entry_since: None,
+            reveal: Spring::with(0., 0.32, 1.),
             phase: Phase::Typing,
             shake: Spring::new(0.0),
             swings: Vec::new(),
-            readout: readout(),
             caps: false,
-            layout: layout_name(),
         };
-        (lock, Task::batch([iced::widget::operation::focus(field_id()), crate::shot::take(Msg::Shot)]))
+        (lock, crate::shot::take(Msg::Shot))
+    }
+}
+
+impl Lock {
+    fn dismiss(&mut self) {
+        self.password.clear();
+        self.caps = false;
+        self.shake = Spring::new(0.);
+        self.swings.clear();
+        if self.phase != Phase::Checking {
+            self.phase = Phase::Typing;
+            self.entry_since = None;
+            self.reveal.to(0.);
+        }
     }
 }
 
@@ -186,9 +202,15 @@ fn update(s: &mut Lock, m: Msg) -> Task<Msg> {
     match m {
         Msg::Tick => {
             s.now = s.clock.now();
-            s.readout = readout();
+            if s.phase != Phase::Checking
+                && s.password.is_empty()
+                && s.entry_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(15))
+            {
+                s.dismiss();
+            }
         }
         Msg::Frame(now) => {
+            s.reveal.tick(now);
             s.shake.tick(now);
             if let Some(&next) = s.swings.first()
                 && (s.shake.value - s.shake.target()).abs() < 3.0
@@ -198,34 +220,58 @@ fn update(s: &mut Lock, m: Msg) -> Task<Msg> {
             }
         }
         Msg::Key(keyboard::Event::KeyPressed { key, text, modifiers, .. }) => {
+            if s.entry_since.is_none() {
+                if matches!(
+                    key.as_ref(),
+                    keyboard::Key::Named(keyboard::key::Named::Enter | keyboard::key::Named::Space)
+                ) {
+                    return update(s, Msg::Focus);
+                }
+                // The editor is mounted only after activation. Preserve the
+                // initial printable key, but never interpret shortcuts as text.
+                if !modifiers.control()
+                    && !modifiers.logo()
+                    && !modifiers.alt()
+                    && let Some(first) = text.as_deref().filter(|t| !t.is_empty() && !t.chars().any(char::is_control))
+                {
+                    s.password.push_str(first);
+                    return update(s, Msg::Focus).chain(iced::widget::operation::move_cursor_to_end(field_id()));
+                }
+                return Task::none();
+            }
             // Caps lock: a capital letter without Shift, or a small one with it.
             if let Some(c) = text.as_deref().and_then(|t| t.chars().next()).filter(|c| c.is_alphabetic()) {
                 s.caps = c.is_uppercase() != modifiers.shift();
             }
-            if s.phase == Phase::Checking {
-                return Task::none();
-            }
             if matches!(key.as_ref(), keyboard::Key::Named(keyboard::key::Named::Escape)) {
-                s.password.clear();
-                s.phase = Phase::Typing;
+                s.dismiss();
             }
         }
+        Msg::Pw(_) if s.entry_since.is_none() => return Task::none(),
         Msg::Pw(v) => {
+            s.entry_since = Some(Instant::now());
+            // Submit moved the previous attempt into the worker. Accept edits
+            // for the next one without queueing a second authentication.
+            s.password = v;
             if s.phase != Phase::Checking {
-                s.password = v;
                 s.phase = Phase::Typing;
             }
         }
-        Msg::Focus => return iced::widget::operation::focus(field_id()),
+        Msg::Focus => {
+            s.reveal.to(1.);
+            s.entry_since = Some(Instant::now());
+            return iced::widget::operation::focus(field_id());
+        }
         Msg::Key(_) => {}
         Msg::Submit => {
-            if s.password.is_empty() || s.phase == Phase::Checking {
+            if s.user.is_empty() || s.password.is_empty() || s.phase == Phase::Checking {
                 return Task::none();
             }
             s.phase = Phase::Checking;
-            let (user, pw) = (s.user.clone(), s.password.clone());
-            return Task::perform(async move { check(&user, &pw) }, Msg::Checked);
+            let (user, pw) = (s.user.clone(), std::mem::take(&mut s.password));
+            return crate::picker::work(move || check(&user, &pw)).map(Msg::Checked);
         }
+        Msg::Checked(_) if s.phase != Phase::Checking => return Task::none(),
         Msg::Checked(true) => {
             s.password.clear();
             unmark();
@@ -234,12 +280,18 @@ fn update(s: &mut Lock, m: Msg) -> Task<Msg> {
             #[cfg(not(target_os = "linux"))]
             return iced::exit();
         }
-        Msg::Checked(false) => {
-            s.password.clear();
+        Msg::Checked(false) if !s.password.is_empty() => {
             s.phase = Phase::Wrong;
+            s.entry_since = Some(Instant::now());
+            return iced::widget::operation::focus(field_id());
+        }
+        Msg::Checked(false) => {
+            s.phase = Phase::Wrong;
+            s.entry_since = Some(Instant::now());
             // Left, right, left, right, settling: each swing starts when the last one is nearly there.
             s.shake.to(-26.0);
             s.swings = vec![20.0, -12.0, 6.0, 0.0];
+            return iced::widget::operation::focus(field_id());
         }
         Msg::Run(cmd) => {
             std::thread::spawn(move || {
@@ -276,103 +328,18 @@ fn check(_user: &str, password: &str) -> bool {
     password == "tripppin"
 }
 
-/// The active keyboard layout as a short code ("US"), from Hyprland; "--" when unknown.
-fn layout_name() -> String {
-    let out = std::process::Command::new("hyprctl").args(["devices", "-j"]).output().ok();
-    let json = out.and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok());
-    let name = json
-        .as_ref()
-        .and_then(|v| v["keyboards"].as_array())
-        .and_then(|k| k.iter().find(|k| k["main"].as_bool() == Some(true)).or_else(|| k.first()))
-        .and_then(|k| k["active_keymap"].as_str().map(str::to_string));
-    match name {
-        Some(n) => match (n.find('('), n.find(')')) {
-            (Some(a), Some(b)) if b > a + 1 => n[a + 1..b].caps(),
-            _ => n.chars().take(2).collect::<String>().caps(),
-        },
-        None => "--".into(),
-    }
-}
-
 fn subscription(s: &Lock) -> Subscription<Msg> {
     let mut subs = vec![
         iced::time::every(Duration::from_secs(2)).map(|_| Msg::Tick),
         event::listen_with(|e, _, _| match e {
             iced::Event::Keyboard(k) => Some(Msg::Key(k)),
-            iced::Event::Mouse(mouse::Event::ButtonPressed(_)) => Some(Msg::Focus),
             _ => None,
         }),
     ];
-    if s.shake.moving() || !s.swings.is_empty() {
+    if s.reveal.moving() || s.shake.moving() || !s.swings.is_empty() {
         subs.push(iced::time::every(Duration::from_millis(16)).map(Msg::Frame));
     }
     Subscription::batch(subs)
-}
-
-// ---- drawing ----------------------------------------------------------------------------
-
-fn hex(c: Color) -> String {
-    let [r, g, b, _] = c.into_rgba8();
-    format!("#{r:02x}{g:02x}{b:02x}")
-}
-
-/// The mark: the ring in the text colour and the spark in green. (The mock's dotted line on the
-/// ring is left out; it is a construction detail too fine to read.)
-fn mark(p: &Palette) -> svg::Handle {
-    svg::Handle::from_memory(
-        format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="27 12 146 175"><path d="M58.32 70.84 A60 60 0 1 0 141.68 70.84" fill="none" stroke="{}" stroke-width="22"/><path d="M100 14 106.11 43.89 136 50 106.11 56.11 100 86 93.89 56.11 64 50 93.89 43.89Z" fill="{}"/></svg>"#,
-            hex(p.text),
-            hex(p.spark)
-        )
-        .into_bytes(),
-    )
-}
-
-/// The grid and the dashed construction frame.
-struct Backdrop {
-    p: &'static Palette,
-    k: f32,
-    ox: f32,
-    oy: f32,
-}
-
-impl<M> canvas::Program<M> for Backdrop {
-    type State = ();
-
-    fn draw(
-        &self,
-        _: &(),
-        renderer: &iced::Renderer,
-        _: &iced::Theme,
-        bounds: Rectangle,
-        _: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut f = canvas::Frame::new(renderer, bounds.size());
-        let step = 40.0 * self.k;
-        let grid = canvas::Stroke::default().with_color(self.p.grid).with_width(1.0);
-        let mut x = self.ox.rem_euclid(step);
-        while x < bounds.width {
-            f.stroke(&canvas::Path::line(Point::new(x, 0.0), Point::new(x, bounds.height)), grid);
-            x += step;
-        }
-        let mut y = self.oy.rem_euclid(step);
-        while y < bounds.height {
-            f.stroke(&canvas::Path::line(Point::new(0.0, y), Point::new(bounds.width, y)), grid);
-            y += step;
-        }
-        let k = self.k;
-        let frame = canvas::Path::rectangle(
-            Point::new(self.ox + 60.0 * k, self.oy + 50.0 * k),
-            Size::new(660.0 * k, 784.0 * k),
-        );
-        let dashed = canvas::Stroke {
-            line_dash: canvas::LineDash { segments: &[4.0, 3.0], offset: 0 },
-            ..canvas::Stroke::default().with_color(self.p.line_strong).with_width(1.0)
-        };
-        f.stroke(&frame, dashed);
-        vec![f.into_geometry()]
-    }
 }
 
 /// The session lock asks for a view per screen; they all show the same.
@@ -386,150 +353,159 @@ fn view(s: &Lock) -> El<'_, Msg> {
     responsive(move |size| sheet(s, p, size)).into()
 }
 
+fn capitalized(value: &str) -> String {
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+// Measure the login block from the available screen height. Leave room
+// for feedback and the power actions even on a short display.
+fn login_top(height: f32) -> f32 {
+    (height * 0.71 - 40.).min(height - 138. - 64.).max(0.)
+}
+
 fn sheet<'a>(s: &'a Lock, p: &'static Palette, size: Size) -> El<'a, Msg> {
-    let k = (size.width / W).min(size.height / H);
-    let (ox, oy) = ((size.width - W * k) / 2.0, (size.height - H * k) / 2.0);
-    let at = |x: f32, y: f32, e: El<'a, Msg>| -> El<'a, Msg> {
-        container(e).padding(Padding { left: ox + x * k, top: oy + y * k, right: 0.0, bottom: 0.0 }).into()
-    };
-    let small = |t: &str, size: f32, c: Color| -> El<'a, Msg> {
-        text(crate::theme::shown(t)).font(label_font()).size(size * k).color(c).into()
-    };
-
-    let backdrop = canvas(Backdrop { p, k, ox, oy }).width(Length::Fill).height(Length::Fill);
-    let logo = svg(mark(p)).width(620.0 * k).height(744.0 * k);
-
     let date = format!(
-        "{} {:02} {} {}",
-        WEEKDAYS[s.now.weekday as usize % 7],
+        "{} {} {}",
+        capitalized(WEEKDAYS[s.now.weekday as usize % 7]),
         s.now.day,
-        MONTHS[(s.now.month as usize + 11) % 12],
-        s.now.year
-    )
-    .caps();
-    let clock = text(format!("{:02}:{:02}", s.now.hour, s.now.min))
-        .font(iced::Font { weight: iced::font::Weight::Light, ..ui() })
-        .size(176.0 * k)
+        capitalized(MONTHS[(s.now.month as usize + 11) % 12]),
+    );
+    let time = format!("{:02}:{:02}", s.now.hour, s.now.min);
+    // Keep time legible at a distance, with the same sans face as the account.
+    let clock_size = (size.width * 0.235).min(size.height * 0.16).clamp(36., 152.);
+    let clock = text(time)
+        .font(iced::Font { weight: iced::font::Weight::Bold, ..iced::Font::with_name("Inter") })
+        .size(clock_size)
+        .line_height(iced::widget::text::LineHeight::Relative(1.06))
         .color(p.text);
-
-    let row_of = |label: &str, value: El<'a, Msg>, first: bool| -> El<'a, Msg> {
-        let line = |c| container(Space::new().width(Length::Fill).height(1)).style(move |_| kit_fill(c));
-        let r = iced::widget::row![
-            container(small(label, 12.0, p.dim)).width(140.0 * k),
-            container(value).width(Length::Fill)
-        ]
-        .align_y(Alignment::Center)
-        .padding(Padding::from([10.0 * k, 0.0]));
-        let mut col = iced::widget::column![];
-        if first {
-            col = col.push(line(p.line));
-        }
-        col.push(r).push(line(p.line)).into()
-    };
-    let system = iced::widget::row![
-        kit::led(p.spark, 7.0 * k),
-        Space::new().width(8.0 * k),
-        small(&s.readout.system, 12.0, p.text)
-    ]
-    .align_y(Alignment::Center);
-    let readout = container(iced::widget::column![
-        row_of("SYSTEM", system.into(), true),
-        row_of("MODEL", small(&s.readout.model, 12.0, p.text), false),
-        row_of("NEXT", small(&s.readout.next, 12.0, p.text), false),
-        row_of("POWER", small(&s.readout.power, 12.0, p.text), false),
-    ])
-    .width(520.0 * k);
-
-    // The password field: dots, and the orange arrow key.
-    let input = text_input("PASSWORD", &s.password)
+    let t = s.reveal.value.clamp(0., 1.);
+    let fade = ((t - 0.45) / 0.55).clamp(0., 1.);
+    let input = text_input("", &s.password)
         .id(field_id())
         .secure(true)
         .on_input(Msg::Pw)
         .on_submit(Msg::Submit)
-        .font(label_font())
-        .size(15.0 * k)
-        .padding(0)
+        .font(theme::ui())
+        .size(19.0)
+        .align_x(Alignment::Center)
+        .padding(Padding::from([9, 4]))
         .style(move |_, _| text_input::Style {
             background: Background::Color(Color::TRANSPARENT),
             border: Border::default(),
             icon: p.muted,
-            placeholder: p.dim,
-            value: p.text,
+            placeholder: p.muted,
+            value: p.text.scale_alpha(fade),
             selection: Color { a: 0.35, ..p.signal },
         });
-    let shown: El<'a, Msg> = input.into();
-    let arrow = button(container(kit::icon(kit::Icon::Forward, 22.0 * k, p.on_signal)).center(Length::Fill))
-        .width(52.0 * k)
-        .height(Length::Fill)
-        .padding(0)
-        .style(move |_, _| button::Style {
-            background: Some(Background::Color(p.signal)),
-            text_color: p.on_signal,
-            border: Border { color: p.text, width: 0.0, radius: 0.0.into() },
+    let line = if s.phase == Phase::Wrong {
+        p.danger
+    } else if s.password.is_empty() {
+        p.line_strong
+    } else {
+        p.signal
+    };
+    let hint = match s.phase {
+        Phase::Wrong => Some(
+            text(if s.password.is_empty() { "Wrong password" } else { "Previous password was incorrect" })
+                .font(ui_bold())
+                .size(13)
+                .color(p.danger),
+        ),
+        Phase::Checking => Some(text("Checking…").font(theme::ui()).size(13).color(p.muted)),
+        Phase::Typing if s.caps => Some(text("Caps Lock is on").font(ui_bold()).size(13).color(p.signal)),
+        Phase::Typing => None,
+    };
+    let shake = s.shake.value.clamp(-24.0, 24.0);
+    // Keep the badge at its natural width. Moving one row preserves the
+    // optical alignment of the ring and the account name throughout.
+    let width = (size.width - 40.).clamp(112., 264.);
+    let name = kit::ellipsize(&capitalized(&s.user), ((width - 56.) / 13.) as usize);
+    let badge = iced::widget::button(
+        iced::widget::row![
+            iced::widget::svg(kit::logo(p)).width(25).height(31),
+            container(text(name).font(ui_bold()).size(20).color(p.text)).padding(Padding { top: 4., ..Padding::ZERO }),
+        ]
+        .spacing(11)
+        .align_y(Alignment::Center),
+    )
+    .padding([4, 8])
+    .style(move |_, _| iced::widget::button::Style { text_color: p.text, ..Default::default() })
+    .on_press(Msg::Focus);
+    let identity = container(badge).height(60).padding(Padding { top: 20. * (1. - t), ..Padding::ZERO });
+
+    // The line grows from the centre. The field and arrow keep their final
+    // bounds from the first frame so typing never shifts the dots.
+    let entry: El<'a, Msg> = if s.entry_since.is_some() {
+        let ready = !s.password.is_empty() && s.phase != Phase::Checking;
+        let ink = if ready { p.text } else { p.muted };
+        let action = iced::widget::button(
+            container(kit::icon(kit::Icon::Forward, 18., ink.scale_alpha(fade))).center(theme::HIT),
+        )
+        .style(move |_, status| iced::widget::button::Style {
+            background: matches!(status, iced::widget::button::Status::Hovered | iced::widget::button::Status::Pressed)
+                .then_some(Background::Color(p.inset)),
+            border: iced::border::rounded(theme::HIT / 2.),
             ..Default::default()
         })
-        .on_press(Msg::Submit);
-    let field = container(
+        .padding(0)
+        .on_press_maybe(ready.then_some(Msg::Submit));
         iced::widget::row![
-            container(shown).padding(Padding::from([0.0, 16.0 * k])).center_y(Length::Fill).width(Length::Fill),
-            container(Space::new().width(1).height(Length::Fill)).style(move |_| kit_fill(p.text)),
-            arrow,
+            Space::new().width(theme::HIT),
+            container(input).width(Length::Fill).padding(Padding {
+                left: shake.max(0.),
+                right: (-shake).max(0.),
+                ..Padding::ZERO
+            }),
+            action,
         ]
-        .height(Length::Fill),
-    )
-    .width(520.0 * k)
-    .height(52.0 * k)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(p.inset)),
-        border: Border { color: p.text, width: 1.0, radius: 0.0.into() },
-        ..Default::default()
-    });
-    let hint = match s.phase {
-        Phase::Wrong => text(crate::theme::shown("WRONG PASSWORD")).font(label_bold()).size(12.0 * k).color(p.signal),
-        Phase::Checking => text(crate::theme::shown("CHECKING…")).font(label_font()).size(12.0 * k).color(p.muted),
-        Phase::Typing => {
-            if s.caps {
-                text(crate::theme::shown("CAPS LOCK IS ON")).font(label_bold()).size(12.0 * k).color(p.signal)
-            } else {
-                text(crate::theme::shown("OR FINGERPRINT · OR SAY \"UNLOCK\" (VOICE MATCH OFF)"))
-                    .font(label_font())
-                    .size(12.0 * k)
-                    .color(p.dim)
-            }
-        }
+        .height(42)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        Space::new().height(42).into()
     };
-    // The field shakes; the label and hint stay put.
-    let shake = s.shake.value;
-
+    let progress = ((t - 0.18) / 0.82).clamp(0., 1.);
+    let underline = container(kit::rule(line.scale_alpha(progress))).width(width * progress);
+    let feedback = container(hint).width(Length::Fill).align_x(Alignment::Center).padding([7, 0]);
+    let form =
+        iced::widget::column![identity, entry, underline, feedback].width(width).height(138).align_x(Alignment::Center);
     let keys = iced::widget::row![
-        kit::key("SLEEP", Key::Ghost, Some(Msg::Run("loginctl suspend || doas -n /usr/bin/trip-root suspend")), p),
-        kit::key("RESTART", Key::Ghost, Some(Msg::Run("doas -n /usr/bin/trip-root reboot")), p),
-        kit::key("OFF", Key::Ghost, Some(Msg::Run("doas -n /usr/bin/trip-root poweroff")), p),
-    ];
-
-    stack![
-        backdrop,
-        at(80.0, 70.0, logo.into()),
-        at(60.0, 28.0, small("FIG. 01 — POWER, WITH INTELLIGENCE INSIDE", 11.5, p.muted)),
-        at(60.0, 842.0, small("R60 · STROKE 22 · GAP 44° · SPARK 4PT", 11.5, p.muted)),
-        at(800.0, 120.0, small(&date, 12.0, p.muted)),
-        at(800.0, 142.0, clock.into()),
-        at(800.0, 380.0, readout.into()),
-        at(800.0, 610.0, small(&format!("USER 01 / {}", s.user.caps()), 12.0, p.dim)),
-        at(800.0 + shake, 634.0, field.into()),
-        at(800.0, 696.0, hint.into()),
-        at(
-            800.0 + 520.0 - 70.0,
-            610.0,
-            container(small(&format!("KB {}", s.layout), 12.0, p.muted)).width(70.0 * k).align_x(Alignment::End).into()
-        ),
-        at(800.0, 826.0, keys.into()),
+        kit::icon_button(kit::Icon::Sleep, "Sleep", Some(Msg::Run("doas -n /usr/bin/trip-root suspend")), p),
+        kit::icon_button(kit::Icon::Restart, "Restart", Some(Msg::Run("doas -n /usr/bin/trip-root reboot")), p),
+        kit::icon_button(kit::Icon::Power, "Power off", Some(Msg::Run("doas -n /usr/bin/trip-root poweroff")), p),
     ]
-    .into()
-}
+    .spacing(16)
+    .wrap();
 
-fn kit_fill(c: Color) -> container::Style {
-    container::Style { background: Some(Background::Color(c)), ..Default::default() }
+    // Anchor the clock and power controls independently of the animated row.
+    let header = iced::widget::column![
+        clock,
+        text(date).font(theme::ui()).size(if size.height < 440. { 15 } else { 18 }).color(p.muted)
+    ]
+    .spacing(8)
+    .align_x(Alignment::Center);
+    let header_height = login_top(size.height);
+    let top = (header_height - clock_size * 1.06 - 34.).clamp(0., size.height * 0.085);
+    container(
+        iced::widget::column![
+            container(header).height(header_height).padding(Padding { top, ..Padding::ZERO }),
+            form,
+            container(keys)
+                .height(Length::Fill)
+                .align_y(Alignment::End)
+                .padding(Padding { bottom: if size.height < 400. { 8. } else { 24. }, ..Padding::ZERO }),
+        ]
+        .align_x(Alignment::Center)
+        .width(Length::Fill)
+        .max_width(720),
+    )
+    .center(Length::Fill)
+    .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })
+    .into()
 }
 
 #[cfg(test)]
@@ -537,19 +513,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn account_leaves_room_for_feedback_and_power_controls() {
+        for height in [360., 480., 580., 760., 864., 1080., 1440.] {
+            let top = login_top(height);
+            assert!(top + 40. > height * 0.5);
+            assert!(top + 138. + 60. <= height);
+            assert!(top > height * 0.16 * 1.06 + 34.);
+        }
+    }
+
+    #[test]
+    fn identity_is_quiet_until_activated_and_clears_on_dismiss() {
+        let (mut s, _) = Lock::new();
+        assert!(s.entry_since.is_none());
+        let _ = update(&mut s, Msg::Pw("hidden".into()));
+        assert!(s.password.is_empty());
+        let _ = update(&mut s, Msg::Focus);
+        assert!(s.entry_since.is_some());
+        let _ = update(&mut s, Msg::Pw("abc".into()));
+        s.dismiss();
+        assert!(s.entry_since.is_none() && s.password.is_empty());
+        s.entry_since = Some(Instant::now() - Duration::from_secs(17));
+        let _ = update(&mut s, Msg::Tick);
+        assert!(s.entry_since.is_none());
+    }
+    #[test]
+    fn opening_and_dismissing_reverse_the_same_motion() {
+        let (mut s, _) = Lock::new();
+        let _ = update(&mut s, Msg::Focus);
+        assert_eq!(s.reveal.target(), 1.);
+        let _ = update(&mut s, Msg::Frame(Instant::now()));
+        let progress = s.reveal.value;
+        s.dismiss();
+        assert_eq!(s.reveal.value, progress);
+        assert_eq!(s.reveal.target(), 0.);
+        let _ = update(&mut s, Msg::Focus);
+        assert_eq!(s.reveal.target(), 1.);
+    }
+
+    #[test]
     fn typing_builds_the_password_and_a_wrong_one_shakes() {
         let (mut s, _) = Lock::new();
+        let _ = update(&mut s, Msg::Focus);
         let _ = update(&mut s, Msg::Pw("a".into()));
         let _ = update(&mut s, Msg::Pw("ab".into()));
         assert_eq!(s.password, "ab");
+        // Simulate the handoff to PAM without starting a real login attempt.
+        s.phase = Phase::Checking;
+        let _submitted = std::mem::take(&mut s.password);
         let _ = update(&mut s, Msg::Checked(false));
         assert!(s.phase == Phase::Wrong && s.password.is_empty());
         assert!(s.shake.moving() && !s.swings.is_empty());
     }
 
     #[test]
-    fn the_readout_has_four_rows_of_text() {
-        let r = readout();
-        assert!(r.model.contains('·') && !r.power.is_empty() && !r.next.is_empty());
+    fn pending_edits_are_never_resubmitted_or_lost() {
+        let (mut s, _) = Lock::new();
+        let _ = update(&mut s, Msg::Focus);
+        s.phase = Phase::Checking;
+        let _ = update(&mut s, Msg::Pw("next".into()));
+        let _ = update(&mut s, Msg::Submit);
+        assert!(s.phase == Phase::Checking);
+        let _ = update(&mut s, Msg::Checked(false));
+        assert_eq!(s.password, "next");
+        assert!(s.phase == Phase::Wrong && s.swings.is_empty());
+    }
+
+    #[test]
+    fn ignores_unexpected_auth_results() {
+        let (mut s, _) = Lock::new();
+        let _ = update(&mut s, Msg::Checked(false));
+        assert!(s.phase == Phase::Typing);
     }
 }

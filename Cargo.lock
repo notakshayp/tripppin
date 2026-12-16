@@ -1163,6 +1163,7 @@ dependencies = [
  "png 0.18.1",
  "serde",
  "serde_json",
+ "sessionlockev",
  "syntect",
  "trip",
  "zbus",
@@ -4667,8 +4668,6 @@ dependencies = [
 [[package]]
 name = "sessionlockev"
 version = "0.19.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a50dd03affe5176bca3e763ebfc3b68f423e0096b4c1c6662d598b103b64c3be"
 dependencies = [
  "calloop 0.14.5",
  "calloop-wayland-source 0.4.1",

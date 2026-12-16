@@ -143,56 +143,69 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
 pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let d = &s.data;
     if s.loaded && !d.adapter {
-        return ui::page("no wi-fi adapter found on this machine", vec![], p);
+        return ui::page("No Wi-Fi adapter found", vec![], p);
     }
     let on = d.powered != Some(false);
     let power = row![
         kit::toggle(on, Msg::Toggle, p),
-        ui::value(if on { "on" } else { "off" }, p),
-        if s.busy { ui::muted("working...", p) } else { kit::key("Rescan", Key::Ghost, Some(Msg::Rescan), p) },
+        ui::value(if on { "On" } else { "Off" }, p),
+        if s.busy { ui::muted("Working…", p) } else { kit::key("Rescan", Key::Ghost, Some(Msg::Rescan), p) },
     ]
     .spacing(16)
     .align_y(Alignment::Center);
-    let mut rows = vec![ui::spec("Wi-Fi", power, p)];
+    let mut rows = vec![ui::preference("Wi-Fi power", "", power.wrap(), p)];
 
     let here: El<'_, Msg> = match &d.current {
         Some(c) => {
             let bars = d.nets.iter().find(|n| n.connected).map_or(4, |n| n.bars);
-            ui::line(vec![
-                ui::cell(ui::name(c, "", p), Length::Fill),
-                ui::cell(kit::cells(4, usize::from(bars), p.spark, p), 70),
-                kit::key("Forget", Key::Ghost, Some(Msg::Forget(c.clone())), p),
-            ])
+            let name = ui::name(c, "", p);
+            let signal = ui::cell(kit::cells(4, usize::from(bars), p.spark, p), 70);
+            let forget = kit::key("Forget", Key::Ghost, Some(Msg::Forget(c.clone())), p);
+            if kit::stacked() {
+                column![name, ui::line(vec![signal, forget])].spacing(8).width(Length::Fill).into()
+            } else {
+                row![name, signal, forget].spacing(12).align_y(Alignment::Center).into()
+            }
         }
-        None => ui::muted(if s.loaded { "not connected" } else { "looking..." }, p),
+        None => ui::muted(if s.loaded { "Not connected" } else { "Looking…" }, p),
     };
     rows.push(ui::spec("Connected", here, p));
 
     let mut list = Vec::new();
     for n in d.nets.iter().filter(|n| !n.connected) {
-        list.push(ui::line(vec![
-            ui::cell(ui::name(&n.name, "", p), Length::Fill),
-            ui::cell(ui::muted(if n.secured { "secured" } else { "open" }, p), 90),
-            ui::cell(kit::cells(4, usize::from(n.bars), p.muted, p), 70),
-            kit::key("Connect", Key::Ghost, Some(Msg::Connect(n.name.clone())), p),
-        ]));
+        let name = ui::name(&n.name, "", p);
+        let secured = ui::cell(ui::muted(if n.secured { "Secured" } else { "Open" }, p), 90);
+        let signal = ui::cell(kit::cells(4, usize::from(n.bars), p.muted, p), 70);
+        let connect = kit::key("Connect", Key::Ghost, Some(Msg::Connect(n.name.clone())), p);
+        list.push(if kit::stacked() {
+            column![name, ui::line(vec![secured, signal, connect])].spacing(8).width(Length::Fill).into()
+        } else {
+            row![name, secured, signal, connect].spacing(12).align_y(Alignment::Center).into()
+        });
         if s.pw_for.as_deref() == Some(n.name.as_str()) {
-            list.push(ui::line(vec![
-                ui::muted("password", p),
-                ui::field("network password", &s.pw, true, Msg::Pw, Some(Msg::Join), p),
-                kit::key("Join", Key::Signal, Some(Msg::Join), p),
-                kit::key("Cancel", Key::Ghost, Some(Msg::Cancel), p),
-            ]));
+            list.push(ui::setting(
+                "Network password",
+                "",
+                column![
+                    ui::field("Password", &s.pw, true, Msg::Pw, Some(Msg::Join), p),
+                    ui::wrap_row(vec![
+                        kit::key("Join", Key::Signal, Some(Msg::Join), p),
+                        kit::key("Cancel", Key::Ghost, Some(Msg::Cancel), p),
+                    ]),
+                ]
+                .spacing(8),
+                p,
+            ));
         }
     }
     let nets: El<'_, Msg> = if list.is_empty() {
         ui::muted(
             if !s.loaded {
-                "scanning..."
+                "Scanning…"
             } else if on {
-                "none found"
+                "None found"
             } else {
-                "wi-fi is off"
+                "Wi-Fi is off"
             },
             p,
         )

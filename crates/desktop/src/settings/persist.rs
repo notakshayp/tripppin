@@ -98,14 +98,14 @@ pub fn render(c: &Conf) -> String {
     let gaps = c.desk.gaps;
     let sig = SIGNALS[c.signal.min(SIGNALS.len() - 1)].1;
     o.push_str(&format!(
-        "\ngeneral {{\n    gaps_in = {}\n    gaps_out = {gaps}\n    col.active_border = rgb({sig:06x})\n}}\n",
+        "\ngeneral {{\n    gaps_in = {}\n    gaps_out = 0\n    col.active_border = rgb({sig:06x})\n}}\n",
         gaps / 2
     ));
     if c.motion == 2 {
         o.push_str("\nanimations {\n    enabled = false\n}\n");
     } else if c.motion == 1 {
         o.push_str(
-            "\nanimations {\n    enabled = true\n    animation = windowsIn, 1, 1.6, settle, popin 94%\n    animation = windowsOut, 1, 1.4, out, popin 96%\n    animation = windowsMove, 1, 1.6, settle\n    animation = border, 1, 1.6, settle\n    animation = layersIn, 1, 1.6, settle, slide\n    animation = layersOut, 1, 1.4, out, slide\n    animation = workspaces, 1, 1.8, settle, slide\n}\n",
+            "\nanimations {\n    enabled = true\n    animation = windowsIn, 1, 1.6, settle, popin 94%\n    animation = windowsOut, 1, 1.4, out, popin 96%\n    animation = windowsMove, 0\n    animation = border, 1, 1.6, settle\n    animation = layersIn, 1, 1.6, settle, slide\n    animation = layersOut, 1, 1.4, out, slide\n    animation = workspaces, 1, 1.8, settle, slide\n}\n",
         );
     }
     o.push_str("\ninput {\n");
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn defaults_keep_the_system_look() {
         let t = render(&conf());
-        assert!(t.contains("gaps_in = 4") && t.contains("gaps_out = 8"));
+        assert!(t.contains("gaps_in = 12") && t.contains("gaps_out = 0"));
         assert!(t.contains("follow_mouse = 1"));
         assert!(!t.contains("monitor =") && !t.contains("kb_layout") && !t.contains("windowrule"));
     }
@@ -314,7 +314,7 @@ mod tests {
             "sensitivity = 0.50",
             "follow_mouse = 0",
             "gaps_in = 8",
-            "gaps_out = 16",
+            "gaps_out = 0",
             "windowrule = float on, match:class .*",
         ] {
             assert!(t.contains(want), "missing {want}\n{t}");

@@ -1,0 +1,57 @@
+{
+  "title": "Calendar",
+  "kind": "declarative",
+  "w": 8,
+  "h": 5,
+  "permissions": {},
+  "sources": [
+    {
+      "name": "data",
+      "builtin": "time",
+      "every_secs": 60
+    }
+  ],
+  "ui": {
+    "type": "col",
+    "gap": 8,
+    "children": [
+      {
+        "type": "label",
+        "text": "$data.weekday · $data.month $data.year",
+        "size": "small",
+        "tone": "signal"
+      },
+      {
+        "type": "label",
+        "text": "$data.day",
+        "size": "huge",
+        "tone": "text"
+      },
+      {
+        "type": "row",
+        "gap": 8,
+        "align": "center",
+        "children": [
+          {
+            "type": "label",
+            "text": "Week $data.week",
+            "size": "small",
+            "tone": "muted"
+          },
+          {
+            "type": "label",
+            "text": "$data.week_progress%",
+            "size": "small",
+            "tone": "muted"
+          }
+        ]
+      },
+      {
+        "type": "cells",
+        "value": "$data.week_progress",
+        "max": 100,
+        "count": 7
+      }
+    ]
+  }
+}

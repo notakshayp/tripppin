@@ -20,6 +20,8 @@ pub const MAX_H: u32 = 12;
 /// How wide the desktop is assumed to be, in cells, when placing a new widget.
 pub const DESK_COLS: u32 = 32;
 pub const DESK_ROWS: u32 = 18;
+/// The desktop Ask control and its bottom padding occupy this many grid rows.
+pub const ASK_ROWS: i32 = 3;
 pub const MAX_COMMAND: usize = 600;
 pub const MAX_HTML: usize = 40_000;
 pub const MAX_JS: usize = 40_000;
@@ -39,7 +41,7 @@ pub struct Bounds {
 
 impl Default for Bounds {
     fn default() -> Self {
-        Self { cols: DESK_COLS, rows: DESK_ROWS, top_cell: 1, bottom_cell: (DESK_ROWS as i32) - 2 }
+        Self { cols: DESK_COLS, rows: DESK_ROWS, top_cell: 1, bottom_cell: (DESK_ROWS as i32) - ASK_ROWS }
     }
 }
 
@@ -60,7 +62,7 @@ pub fn parse_bounds(json: &str) -> Option<Bounds> {
     let res_top = m["reserved"].get(1).and_then(Value::as_f64).unwrap_or(40.0).max(0.0);
     let res_bottom = m["reserved"].get(3).and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
     let top_cell = ((res_top / cell).ceil() as i32).max(1);
-    let bottom_reserved = (res_bottom / cell).ceil() as i32;
+    let bottom_reserved = ((res_bottom / cell).ceil() as i32).max(ASK_ROWS);
     let bottom_cell = (rows as i32 - bottom_reserved).clamp(top_cell + MIN_H as i32, rows as i32);
     Some(Bounds { cols, rows, top_cell, bottom_cell })
 }
@@ -279,7 +281,7 @@ pub fn save(w: &WebWidget) -> Result<(), String> {
 pub fn place_in(others: &[WebWidget], w: u32, h: u32, b: Bounds) -> (i32, i32) {
     let min_x = if b.cols.saturating_sub(w) >= 1 { 1 } else { 0 };
     let max_x = b.cols.saturating_sub(w).max(min_x) as i32;
-    let max_y = (b.bottom_cell - h as i32).max(b.top_cell) + 200;
+    let max_y = b.bottom_cell - h as i32;
     for y in b.top_cell..=max_y {
         for x in min_x as i32..=max_x {
             if !others.iter().any(|o| o.overlaps(x, y, w, h)) {
@@ -287,7 +289,15 @@ pub fn place_in(others: &[WebWidget], w: u32, h: u32, b: Bounds) -> (i32, i32) {
             }
         }
     }
-    (min_x as i32, b.top_cell)
+    // Overflow lives below the screen and can be reached by scrolling.
+    for y in b.rows as i32..=b.rows as i32 + 200 {
+        for x in min_x as i32..=max_x {
+            if !others.iter().any(|o| o.overlaps(x, y, w, h)) {
+                return (x, y);
+            }
+        }
+    }
+    (min_x as i32, b.rows as i32)
 }
 
 /// The first free spot for a `w`x`h` widget among `others`, scanning rows from the top.
@@ -300,7 +310,8 @@ pub fn place(others: &[WebWidget], w: u32, h: u32, cols: u32) -> (i32, i32) {
 pub fn load_placed_in(b: Bounds) -> Vec<WebWidget> {
     let mut all = list();
     for i in 0..all.len() {
-        if !all[i].hidden && (all[i].x < 0 || all[i].y < 0) {
+        let in_ask_area = all[i].y < b.rows as i32 && all[i].y + all[i].h as i32 > b.bottom_cell;
+        if !all[i].hidden && (all[i].x < 0 || all[i].y < 0 || in_ask_area) {
             let (x, y) = place_in(&all, all[i].w, all[i].h, b);
             all[i].x = x;
             all[i].y = y;
@@ -404,7 +415,10 @@ pub fn set_hidden_in(name: &str, hidden: bool, b: Bounds) -> bool {
 
 /// Where a widget shown again goes: its last place when that is free, else the first free cell.
 pub fn shown_at(w: &WebWidget, others: &[WebWidget], b: Bounds) -> (i32, i32) {
-    let free = w.x >= 0 && w.y >= 0 && !others.iter().any(|o| o.overlaps(w.x, w.y, w.w, w.h));
+    let free = w.x >= 0
+        && w.y >= b.top_cell
+        && (w.y >= b.rows as i32 || w.y + w.h as i32 <= b.bottom_cell)
+        && !others.iter().any(|o| o.overlaps(w.x, w.y, w.w, w.h));
     if free { (w.x, w.y) } else { place_in(others, w.w, w.h, b) }
 }
 
@@ -950,6 +964,18 @@ mod tests {
         let (x, y) = place_in(std::slice::from_ref(&full_row), 8, 4, b);
         assert!(x >= 0 && x + 8 <= b.cols as i32);
         assert!(y >= b.top_cell && !full_row.overlaps(x, y, 8, 4));
+    }
+
+    #[test]
+    fn ask_area_is_reserved_even_without_a_bottom_panel() {
+        let b = parse_bounds(r#"[{"width":1280,"height":720,"scale":1,"reserved":[0,40,0,0]}]"#).unwrap();
+        assert_eq!(b.bottom_cell, b.rows as i32 - ASK_ROWS);
+        let mut w: WebWidget = serde_json::from_str(r#"{"title":"Full","x":0,"y":1,"w":32,"h":14}"#).unwrap();
+        let (_, y) = place_in(std::slice::from_ref(&w), 8, 4, b);
+        assert!(y >= b.rows as i32 || y + 4 <= b.bottom_cell);
+        w.y = b.bottom_cell;
+        w.h = 2;
+        assert_ne!(shown_at(&w, &[], b), (w.x, w.y));
     }
 
     #[test]

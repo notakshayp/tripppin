@@ -1,29 +1,29 @@
-/* Tripppin widget design: the Industrial look. Injected into every widget page.
+/* Tripppin widget styles. Injected into every widget page.
    Colours follow the desktop theme (data-theme on <html>, switched live). */
 @font-face { font-family: "Inter"; src: url("/_/fonts/Inter.ttf"); font-weight: 100 900; }
 @font-face { font-family: "JetBrains Mono"; src: url("/_/fonts/JetBrainsMono.ttf"); font-weight: 100 800; }
 
 :root, :root[data-theme="dark"] {
-  --ground: #101010; --grid: #1a1a1a; --panel: #151515; --inset: #0c0c0c; --raised: #1f1f1f;
-  --line: #3d3d3d; --line-strong: #6b6b6b; --text: #e8e4dc; --muted: #a8a49c; --dim: #8f8c85;
-  --signal: #ff5a1f; --spark: #3ddc84; --on-signal: #0c0c0c;
-  --ok: #3ddc84; --warn: #ffb020; --bad: #ff4d3d;
-  --wt: 400; --wt-bold: 600; --case: uppercase;
+  --ground: #131514; --grid: #252925; --panel: #242725; --inset: #171a18; --raised: #2b302d;
+  --line: #363c39; --line-strong: #757f79; --text: #f4f4ef; --muted: #b6bcb8; --dim: #9ca59e;
+  --signal: #89d7ae; --spark: #89d7ae; --on-signal: #131514;
+  --ok: #89d7ae; --warn: #ffbf78; --bad: #ff918a;
+  --wt: 400; --wt-bold: 600; --case: none;
   --ui: "Inter", system-ui, sans-serif; --mono: "JetBrains Mono", ui-monospace, monospace;
 }
 :root[data-theme="light"] {
-  --ground: #e6e3dc; --grid: #dcd8d0; --panel: #f4f2ed; --inset: #ebe8e1; --raised: #fbfaf7;
-  --line: #bab5ab; --line-strong: #78746b; --text: #121212; --muted: #4d4a45; --dim: #5f5c56;
-  --signal: #ff5a1f; --spark: #1f9d55; --on-signal: #0c0c0c;
-  --ok: #1f9d55; --warn: #c07800; --bad: #d63a2a;
+  --ground: #eeede7; --grid: #dadbd4; --panel: #fcfbf7; --inset: #eeede7; --raised: #fffffc;
+  --line: #d9dbd3; --line-strong: #858c86; --text: #212523; --muted: #545d58; --dim: #606861;
+  --signal: #246744; --spark: #246744; --on-signal: #f7faf7;
+  --ok: #246744; --warn: #8f5100; --bad: #ae3129;
 }
 
 * { box-sizing: border-box; border-radius: 0; }
-html { background: transparent; color-scheme: dark; }
+html { background: var(--ground); color-scheme: dark; }
 html[data-theme="light"] { color-scheme: light; }
 body {
   margin: 0; height: 100vh; overflow: hidden; padding: 14px;
-  background: var(--panel); border: 1px solid var(--line); color: var(--text);
+  background: transparent; border: 0; color: var(--text);
   font: 14px/1.4 var(--ui); font-weight: var(--wt); -webkit-font-smoothing: antialiased; user-select: none; cursor: default;
 }
 a { color: var(--signal); text-decoration: none; }
@@ -33,7 +33,7 @@ hr, .hair { border: 0; border-top: 1px solid var(--line); margin: 10px 0; height
 ::-webkit-scrollbar { width: 6px; height: 6px; } ::-webkit-scrollbar-thumb { background: var(--line-strong); }
 
 /* layout */
-.card { padding: 14px; background: var(--panel); border: 1px solid var(--line); }
+.card { padding: 14px; background: transparent; border: 0; }
 .inset { background: var(--inset); border: 1px solid var(--line); padding: 10px; }
 .row { display: flex; flex-direction: row; align-items: center; gap: 10px; }
 .col { display: flex; flex-direction: column; gap: 8px; }
@@ -44,9 +44,9 @@ hr, .hair { border: 0; border-top: 1px solid var(--line); margin: 10px 0; height
 .scroll { overflow: auto; }
 
 /* text */
-.label { font: var(--wt-bold) 11px/1 var(--lab, var(--mono)); text-transform: var(--case); letter-spacing: 0.12em; color: var(--muted); }
-.big { font: 600 40px/1.05 var(--mono); letter-spacing: -0.02em; }
-.huge { font: 600 64px/1 var(--mono); letter-spacing: -0.03em; }
+.label { font: var(--wt-bold) 12px/1.2 var(--lab, var(--ui)); text-transform: var(--case); letter-spacing: 0; color: var(--muted); }
+.big { font: 600 40px/1.05 var(--ui); letter-spacing: -0.02em; }
+.huge { font: 600 64px/1 var(--ui); letter-spacing: -0.03em; }
 .mono { font-family: var(--mono); }
 .muted { color: var(--muted); }
 .dim { color: var(--dim); }
@@ -56,18 +56,18 @@ hr, .hair { border: 0; border-top: 1px solid var(--line); margin: 10px 0; height
 
 /* keys (buttons) */
 .btn, button {
-  font: var(--wt-bold) 11px/1 var(--lab, var(--mono)); text-transform: var(--case); letter-spacing: 0.12em; cursor: pointer;
-  color: var(--text); background: var(--raised); border: 1px solid var(--line-strong); padding: 9px 12px;
+  font: var(--wt-bold) 12px/1.2 var(--lab, var(--ui)); text-transform: var(--case); letter-spacing: 0; cursor: pointer;
+  color: var(--text); background: transparent; border-radius: 7px; border: 1px solid transparent; padding: 9px 12px;
 }
-.btn:hover, button:hover { border-color: var(--text); }
+.btn:hover, button:hover { background: var(--raised); border-color: var(--line); }
 .btn:active, button:active { background: var(--inset); }
 .btn.signal, button.signal { background: var(--signal); border-color: var(--signal); color: var(--on-signal); }
 .btn.ghost { background: transparent; }
 input, select, textarea {
   font: 14px var(--ui); color: var(--text); background: var(--inset); border: 1px solid var(--line-strong);
-  padding: 8px 10px; user-select: text; outline: none;
+  padding: 8px 10px; border-radius: 7px; user-select: text; outline: none;
 }
-input:focus, textarea:focus { border-color: var(--signal); }
+input:focus, select:focus, textarea:focus { border-color: var(--signal); }
 
 /* list rows: <div class="item"><span>name</span><span class="end mono">value</span></div> */
 .list { display: flex; flex-direction: column; }
@@ -88,7 +88,7 @@ input:focus, textarea:focus { border-color: var(--signal); }
 
 /* spark: bar chart in plain CSS: <div class="spark"><i style="height:40%"></i><i style="height:80%"></i></div> */
 .spark { display: flex; align-items: flex-end; gap: 3px; height: 56px; border-bottom: 1px solid var(--line-strong); }
-.spark > i { flex: 1 1 0; min-width: 3px; background: var(--signal); transition: height 0.4s; }
+.spark > i { flex: 1 1 0; min-width: 1px; border-radius: 2px; background: var(--spark); transition: height 0.4s; }
 .spark > i.dim { background: var(--line-strong); }
 
 /* line chart in SVG: <svg class="chart" viewBox="0 0 100 40" preserveAspectRatio="none">
@@ -97,3 +97,18 @@ input:focus, textarea:focus { border-color: var(--signal); }
 .chart .line { fill: none; stroke: var(--signal); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 .chart .area { fill: var(--signal); opacity: 0.12; stroke: none; }
 .chart .grid { stroke: var(--line); stroke-width: 1; vector-effect: non-scaling-stroke; }
+
+/* Give older HTML widgets a soft surface and space, while keeping their content open and flat. */
+body { margin: 5px; height: calc(100vh - 10px); padding: 16px; background: var(--panel); border: 0; border-radius: 14px; font-size: 15px; line-height: 1.5; }
+.card, .inset { background: transparent; border: 0; padding: 12px 0; }
+.label { font: 500 12px/1.2 var(--ui); text-transform: none; letter-spacing: 0; }
+.big { font: 600 42px/1.05 var(--ui); letter-spacing: -0.04em; }
+.huge { font: 600 64px/1 var(--ui); letter-spacing: -0.05em; }
+.bar { height: 7px; background: var(--inset); border: 0; border-radius: 999px; }
+.bar > i { border-radius: inherit; background: var(--spark); }
+.spark { gap: 4px; border-color: var(--line); }
+.spark > i { background: var(--spark); border-radius: 3px 3px 0 0; }
+.chart { height: 96px; border-color: var(--line); }
+.chart .line { stroke: var(--spark); stroke-width: 2; }
+button, .btn { font: 500 13px/1.2 var(--ui); text-transform: none; letter-spacing: 0; border-radius: 8px; }
+input, select, textarea { background: var(--inset); border-color: var(--line); border-radius: 8px; font: 14px var(--ui); }

@@ -104,6 +104,45 @@ pub fn resized(start: Cells, dx: f64, dy: f64, cols: i32, rows: i32) -> Cells {
     resized_in(start, dx, dy, cols, rows)
 }
 
+/// Keep the dropped rectangle in place and find a free position for each displaced rectangle.
+/// The caller supplies a bottom bound large enough to accommodate the other rectangles.
+pub fn settle(rects: &[Cells], dropped: usize, cols: i32, top: i32, bottom: i32) -> Vec<Cells> {
+    let mut out = rects.to_vec();
+    if dropped >= out.len() {
+        return out;
+    }
+    let anchor = out[dropped];
+    let mut occupied = vec![anchor];
+    occupied.extend(
+        rects.iter().copied().enumerate().filter_map(|(i, r)| (i != dropped && !anchor.overlaps(r)).then_some(r)),
+    );
+    for (i, r) in rects.iter().copied().enumerate() {
+        if i == dropped || !anchor.overlaps(r) {
+            continue;
+        }
+        if occupied.iter().any(|o| o.overlaps(r)) {
+            let mut best = None;
+            for y in top..=(bottom - r.h as i32) {
+                for x in 0..=(cols - r.w as i32) {
+                    let candidate = Cells { x, y, ..r };
+                    if occupied.iter().any(|o| o.overlaps(candidate)) {
+                        continue;
+                    }
+                    let distance = (x - r.x).abs() + (y - r.y).abs();
+                    if best.is_none_or(|(d, _)| distance < d) {
+                        best = Some((distance, candidate));
+                    }
+                }
+            }
+            if let Some((_, candidate)) = best {
+                out[i] = candidate;
+            }
+        }
+        occupied.push(out[i]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,6 +184,16 @@ mod tests {
     fn overlap_is_by_cells() {
         assert!(c(0, 0, 4, 4).overlaps(c(3, 3, 4, 4)));
         assert!(!c(0, 0, 4, 4).overlaps(c(4, 0, 4, 4)));
+    }
+
+    #[test]
+    fn dropping_keeps_the_anchor_and_moves_only_displaced_widgets() {
+        let rects = [c(4, 2, 4, 3), c(5, 2, 4, 3), c(0, 2, 4, 3)];
+        let settled = settle(&rects, 0, 12, 1, 14);
+        assert_eq!(settled[0], rects[0]);
+        assert_eq!(settled[2], rects[2]);
+        assert!(!settled[0].overlaps(settled[1]));
+        assert!(!settled[1].overlaps(settled[2]));
     }
 
     #[test]

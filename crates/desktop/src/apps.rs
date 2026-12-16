@@ -5,8 +5,8 @@ use crate::kit::{self, El, Key};
 use crate::theme::Caps;
 use crate::theme::{self, Mode, Palette, ui_bold};
 use iced::futures::channel::{mpsc, oneshot};
-use iced::widget::{Space, button, column, container, image, row, scrollable, stack, svg, text, text_input};
-use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task};
+use iced::widget::{Space, button, column, container, image, row, svg, text, text_input};
+use iced::{Alignment, Background, Color, Length, Padding, Subscription, Task};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,12 +31,6 @@ impl Source {
         match self {
             Source::Alpine => "Alpine",
             Source::Flathub => "Flathub",
-        }
-    }
-    fn note(self) -> &'static str {
-        match self {
-            Source::Alpine => "signed",
-            Source::Flathub => "sandboxed",
         }
     }
 }
@@ -1098,6 +1092,11 @@ fn layout(w: f32) -> Layout {
 
 fn view(s: &Apps) -> El<'_, Msg> {
     let p = s.mode.palette();
+    kit::frame("Apps", kit::Icon::Apps, app_content(s), Msg::Win, p)
+}
+
+fn app_content(s: &Apps) -> El<'_, Msg> {
+    let p = s.mode.palette();
     iced::widget::responsive(move |size| {
         if kit::is_tiny(size) { kit::tiny(kit::Icon::Apps, "Apps", Msg::Win, p) } else { full_view(s) }
     })
@@ -1112,33 +1111,39 @@ fn full_view(s: &Apps) -> El<'_, Msg> {
         let rows = shown(s);
         let list: El<'_, Msg> = if rows.is_empty() {
             let words = match (s.tab, s.query.trim().is_empty()) {
-                (Tab::Installed, true) if s.loading_installed => "CHECKING INSTALLED APPS",
-                (Tab::Installed, true) => "NO APPS INSTALLED YET",
-                (Tab::Updates, true) if s.loading_updates => "CHECKING FOR UPDATES",
-                (Tab::Updates, true) => "EVERYTHING IS UP TO DATE",
-                (_, true) if !s.status.is_empty() => "LOOKING",
-                _ => "NOTHING MATCHES",
+                (Tab::Installed, true) if s.loading_installed => "Checking installed apps…",
+                (Tab::Installed, true) => "No installed apps",
+                (Tab::Updates, true) if s.loading_updates => "Checking for updates…",
+                (Tab::Updates, true) => "Everything is up to date",
+                (_, true) if !s.status.is_empty() => "Searching…",
+                _ => "Nothing matches",
             };
             container(kit::label(words, p)).padding(32).into()
         } else {
             let mut col = column![];
             for group in rows.chunks(lay.cols) {
                 let mut r = row![];
-                for (i, one) in group.iter().enumerate() {
-                    if i > 0 {
-                        r = r.push(kit::vrule(p.line));
-                    }
+                for one in group {
                     r = r.push(cell(s, one, lay, p));
                 }
                 if lay.cols == 2 && group.len() == 1 {
-                    r = r.push(kit::vrule(p.line)).push(Space::new().width(Length::Fill));
+                    r = r.push(Space::new().width(Length::Fill));
                 }
-                col = col.push(r.height(96));
+                col = col.push(r.height(74));
                 col = col.push(kit::rule(p.line));
             }
-            scrollable(col).width(Length::Fill).height(Length::Fill).into()
+            crate::kit::scroll(container(col).width(Length::Fill).padding(Padding { right: 12., ..Padding::ZERO }))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
         };
-        column![tabs(s, size.width < 900.0, p), kit::rule(p.line_strong), list, footer(s, p)].into()
+        column![
+            tabs(s, size.width, p),
+            kit::rule(p.line),
+            container(list).width(Length::Fill).height(Length::Fill),
+            footer(s, p)
+        ]
+        .into()
     });
     container(body)
         .width(Length::Fill)
@@ -1170,59 +1175,66 @@ fn is_installed(s: &Apps, r: &Row) -> bool {
     }
 }
 
-fn tabs<'a>(s: &'a Apps, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
+fn tabs<'a>(s: &'a Apps, width: f32, p: &'static Palette) -> El<'a, Msg> {
+    let narrow = width < 960.;
     let tab = |t: Tab, name: String, accent: bool| {
         let on = s.tab == t;
-        let (bg, fg) = if on {
-            (p.text, p.inset)
-        } else if accent {
-            (Color::TRANSPARENT, p.signal)
+        let bg = if on { p.selected() } else { Color::TRANSPARENT };
+        let fg = if accent && !on {
+            p.signal
+        } else if on {
+            p.text
         } else {
-            (Color::TRANSPARENT, p.muted)
+            p.muted
         };
         row![
             button(
                 container(
-                    text(name.caps())
+                    text(name)
                         .font(if on { theme::label_bold() } else { theme::label_font() })
                         .size(crate::theme::T_LABEL)
                 )
                 .height(Length::Fill)
                 .align_y(Alignment::Center)
             )
-            .padding(Padding::from([0, if narrow { 10 } else { 18 }]))
+            .padding(Padding::from([
+                0,
+                if width < 360. {
+                    5
+                } else if narrow {
+                    10
+                } else {
+                    18
+                }
+            ]))
             .height(Length::Fill)
             .style(move |_, status| button::Style {
-                background: Some(Background::Color(if !on && matches!(status, button::Status::Hovered) {
-                    p.raised
-                } else {
-                    bg
-                })),
+                background: Some(Background::Color(
+                    if !on && matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                        Color { a: 0.05, ..p.text }
+                    } else {
+                        bg
+                    },
+                )),
+                border: iced::border::rounded(theme::CONTROL_RADIUS),
                 text_color: fg,
                 ..Default::default()
             })
             .on_press(Msg::Tab(t)),
-            kit::vrule(p.line_strong),
+            Space::new().width(4),
         ]
     };
-    let n_inst = s.lists.installed.len();
+
     let n_up = s.lists.updates.len();
     let find = row![
-        kit::label_c("Find", p.spark),
+        kit::icon(kit::Icon::Search, 14.0, p.muted),
         text_input("Search apps", &s.query)
             .id(FIND)
             .on_input(Msg::Find)
             .font(theme::label_font())
             .size(crate::theme::T_LABEL)
-            .padding(0)
-            .style(move |_, _| text_input::Style {
-                background: Background::Color(Color::TRANSPARENT),
-                border: Border::default(),
-                icon: p.muted,
-                placeholder: p.dim,
-                value: p.text,
-                selection: Color { a: 0.35, ..p.signal },
-            }),
+            .padding(Padding::from([8, 1]))
+            .style(move |_, status| kit::field_style(p, status)),
     ]
     .spacing(10)
     .align_y(Alignment::Center)
@@ -1231,46 +1243,48 @@ fn tabs<'a>(s: &'a Apps, narrow: bool, p: &'static Palette) -> El<'a, Msg> {
     let tab_row = |extra: Vec<El<'a, Msg>>| {
         let mut r = row![
             tab(Tab::Discover, "Discover".into(), false),
-            tab(Tab::Installed, format!("Installed {n_inst}"), false),
-            tab(Tab::Updates, format!("Updates {n_up}"), n_up > 0),
+            tab(Tab::Installed, "Installed".into(), false),
+            tab(
+                Tab::Updates,
+                if width < 415. || n_up == 0 { "Updates".into() } else { format!("Updates {n_up}") },
+                n_up > 0
+            ),
             Space::new().width(Length::Fill),
         ];
         for e in extra {
             r = r.push(e);
         }
-        // The window strip slides down over the top right corner.
-        r.push(kit::vrule(p.line_strong)).push(kit::strip_room()).height(46)
+        r.height(46)
     };
     if narrow {
-        column![
-            tab_row(vec![]),
-            kit::rule(p.line_strong),
-            container(find.width(Length::Fill)).height(40).width(Length::Fill)
-        ]
-        .into()
+        column![tab_row(vec![]), kit::rule(p.line), container(find.width(Length::Fill)).height(40).width(Length::Fill)]
+            .into()
     } else {
-        tab_row(vec![kit::vrule(p.line_strong), container(find.width(460)).height(Length::Fill).into()]).into()
+        tab_row(vec![kit::vrule(p.line), container(find.width(460)).height(Length::Fill).into()]).into()
     }
 }
 
 fn footer<'a>(s: &'a Apps, p: &'static Palette) -> El<'a, Msg> {
-    let note = if s.status.is_empty() {
-        "SOURCES: ALPINE (SIGNED) · FLATHUB (SANDBOXED) · ASK \"INSTALL SOMETHING TO EDIT PHOTOS\" AND IT PICKS, INSTALLS AND OPENS ONE"
-            .to_string()
-    } else {
-        s.status.caps()
-    };
+    let can_update = s.tab == Tab::Updates && !s.lists.updates.is_empty();
+    if s.status.is_empty() && !can_update {
+        return Space::new().into();
+    }
     let mut r = row![
-        container(text(crate::theme::shown(note)).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.muted))
-            .width(Length::Fill)
+        container(
+            text(crate::theme::shown(s.status.clone()))
+                .font(theme::label_font())
+                .size(crate::theme::T_LABEL)
+                .color(p.muted)
+        )
+        .width(Length::Fill)
     ]
     .spacing(12)
     .align_y(Alignment::Center);
-    if s.tab == Tab::Updates && !s.lists.updates.is_empty() {
+    if can_update {
         let busy = s.lists.updates.iter().any(|u| s.jobs.contains_key(&u.id()));
         r = r.push(kit::ikey(kit::Icon::Update, "Update all", Key::Signal, (!busy).then_some(Msg::UpdateAll), p));
     }
-    column![kit::rule(p.line_strong), container(r).padding(Padding::from([14, 20]))].into()
+    column![kit::rule(p.line), container(r).padding(Padding::from([14, 20]))].into()
 }
 
 fn icon_tile<'a>(r: &Row, p: &'static Palette) -> El<'a, Msg> {
@@ -1284,11 +1298,7 @@ fn icon_tile<'a>(r: &Row, p: &'static Palette) -> El<'a, Msg> {
                 .height(44)
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(p.raised)),
-                    border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-                    ..Default::default()
-                })
+                .style(move |_| container::Style { background: None, ..Default::default() })
                 .into()
         }
     };
@@ -1298,8 +1308,7 @@ fn icon_tile<'a>(r: &Row, p: &'static Palette) -> El<'a, Msg> {
             .height(Length::Fill)
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
-            .style(move |_| container::Style { background: Some(Background::Color(p.inset)), ..Default::default() }),
-        kit::vrule(p.line),
+            .style(move |_| container::Style { ..Default::default() }),
     ]
     .into()
 }
@@ -1308,13 +1317,19 @@ fn remove_button<'a>(s: &Apps, id: &RowId, p: &'static Palette) -> El<'a, Msg> {
     let sure = s.confirm.as_ref() == Some(id);
     let msg = if sure { Msg::Act(id.clone(), Action::Remove) } else { Msg::Confirm(id.clone()) };
     button(
-        text(crate::theme::shown(if sure { "SURE?" } else { "REMOVE" }))
+        text(crate::theme::shown(if sure { "Confirm remove" } else { "Remove" }))
+            .wrapping(text::Wrapping::None)
             .font(theme::label_font())
             .size(crate::theme::T_LABEL)
-            .color(if sure { p.signal } else { p.dim }),
+            .color(if sure { p.danger } else { p.muted }),
     )
-    .padding(Padding::from([8, 0]))
-    .style(|_, _| button::Style::default())
+    .padding(Padding::from([4, 6]))
+    .style(move |_, status| button::Style {
+        background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+            .then_some(Background::Color(Color { a: 0.05, ..p.text })),
+        border: iced::border::rounded(theme::CONTROL_RADIUS),
+        ..Default::default()
+    })
     .on_press(msg)
     .into()
 }
@@ -1323,6 +1338,16 @@ fn cell<'a>(s: &'a Apps, r: &'a Row, lay: Layout, p: &'static Palette) -> El<'a,
     let id = r.id();
     let shown_line = match s.errors.get(&id) {
         Some(e) => (kit::ellipsize(e, lay.chars), p.signal),
+        None if !lay.meta => {
+            // Identically named packages can come from different stores.
+            let source = r.source.word();
+            let detail = if r.desc.is_empty() || lay.chars < 18 {
+                source.to_string()
+            } else {
+                format!("{source} · {}", r.desc)
+            };
+            (kit::ellipsize(&detail, lay.chars), p.muted)
+        }
         None => (kit::ellipsize(&r.desc, lay.chars), p.muted),
     };
     let line: El<'a, Msg> = text(crate::theme::shown(shown_line.0))
@@ -1345,13 +1370,9 @@ fn cell<'a>(s: &'a Apps, r: &'a Row, lay: Layout, p: &'static Palette) -> El<'a,
             .padding(Padding::from([0, if lay.compact { 10 } else { 16 }])),
     ];
     if lay.meta {
-        let source = column![
-            text(r.source.word().caps()).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.muted),
-            text(r.source.note().caps()).font(theme::label_font()).size(11).color(p.dim),
-        ]
-        .spacing(2)
-        .width(90);
-        let mut size = column![
+        let source =
+            text(r.source.word()).font(theme::label_font()).size(crate::theme::T_LABEL).color(p.muted).width(90);
+        let size = column![
             text(crate::theme::shown(r.size.clone()))
                 .font(theme::label_font())
                 .size(crate::theme::T_LABEL)
@@ -1359,16 +1380,14 @@ fn cell<'a>(s: &'a Apps, r: &'a Row, lay: Layout, p: &'static Palette) -> El<'a,
         ]
         .spacing(6)
         .width(80);
-        if removable {
-            size = size.push(remove_button(s, &id, p));
-        }
         r_row = r_row.push(source).push(size);
     }
     let mut act = column![action_key(s, r, p)].spacing(4).align_x(Alignment::Center);
-    if !lay.meta && removable {
+    if removable {
         act = act.push(remove_button(s, &id, p));
     }
-    let width = if lay.compact && !s.jobs.contains_key(&id) { Length::Shrink } else { Length::Fixed(120.0) };
+    let width =
+        if lay.compact && !removable && !s.jobs.contains_key(&id) { Length::Shrink } else { Length::Fixed(120.0) };
     r_row
         .push(container(act).width(width).padding(Padding { right: 16.0, ..Padding::ZERO }))
         .align_y(Alignment::Center)
@@ -1393,12 +1412,12 @@ fn action_key<'a>(s: &'a Apps, r: &Row, p: &'static Palette) -> El<'a, Msg> {
     if kit::compact() { key } else { container(key).width(Length::Fill).into() }
 }
 
-/// A key-shaped bar: filled to the percentage, or a stripe sliding along when unknown.
+/// Job status with a determinate or animated progress line.
 fn progress_key<'a>(job: &Job, tick: u32, p: &'static Palette) -> El<'a, Msg> {
     let label = match (job.queued, job.progress) {
-        (true, _) => "WAITING".to_string(),
-        (false, Some(f)) => format!("{} {}%", job.action.word().caps(), (f * 100.0).round() as u32),
-        (false, None) => job.action.word().caps(),
+        (true, _) => "Waiting".to_string(),
+        (false, Some(f)) => format!("{} {}%", job.action.word(), (f * 100.0).round() as u32),
+        (false, None) => job.action.word().to_string(),
     };
     let bar = |fill: u16, rest: u16, offset: u16| -> El<'a, Msg> {
         row![
@@ -1427,22 +1446,23 @@ fn progress_key<'a>(job: &Job, tick: u32, p: &'static Palette) -> El<'a, Msg> {
             bar(30, 70 - offset, offset)
         }
     };
-    let text_el =
-        container(text(crate::theme::shown(label)).font(theme::label_bold()).size(crate::theme::T_LABEL).color(p.text))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center);
-    let queued = job.queued;
-    container(stack![inside, text_el])
+    let text_el = container(
+        text(crate::theme::shown(label))
+            .font(theme::label_bold())
+            .size(crate::theme::T_LABEL)
+            .color(p.text)
+            .wrapping(text::Wrapping::None),
+    )
+    .width(Length::Fill)
+    .height(24)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .clip(true);
+    let track = container(inside)
+        .height(2)
         .width(Length::Fill)
-        .height(32)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.inset)),
-            border: Border { color: if queued { p.line_strong } else { p.signal }, width: 1.0, radius: 0.0.into() },
-            ..Default::default()
-        })
-        .into()
+        .style(move |_| container::Style { background: Some(Background::Color(p.line)), ..Default::default() });
+    column![text_el, track].width(Length::Fill).into()
 }
 
 #[cfg(test)]

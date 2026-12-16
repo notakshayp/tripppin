@@ -1183,6 +1183,8 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &P
     let mut watch = Watch::default();
     let mut runs: HashMap<String, usize> = HashMap::new();
     let mut grew = false;
+    let mut retried_draft = false;
+    let mut redirect = false;
     let mut retries = 0;
     let mut gates = 0;
     if !session.plan.is_empty() {
@@ -1240,7 +1242,10 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &P
             watch.told_to_stop = true;
             ui.note("the model seems stuck; asking it to say where it got to");
         }
-        let hints = watch.hints(session, &params);
+        let mut hints = watch.hints(session, &params);
+        if std::mem::take(&mut redirect) {
+            hints.push("Discard the previous draft. Choose the next action directly, or send the best concise answer you have using reply.".into());
+        }
         // Near the limit, or stuck: the only move left is to tell the person where it got to.
         let offered = Some(if answer_now { &reply_only } else { tools });
         let choice = if answer_now { "required" } else { params.tool_choice() };
@@ -1255,6 +1260,14 @@ fn work(session: &mut Session, cancel: &AtomicBool, ui: &mut dyn Ui, profile: &P
             shrink(session, ui, &budget, budget.compact_to(), fixed);
         }
         let reply = match ask(session, &hints, &params, (offered, choice), cancel, ui, &mut budget) {
+            Err(e) if e.is::<model::InvalidDraft>() && !retried_draft => {
+                // No call was dispatched. Retry through the normal
+                // checkpoint, with the same tools and approval policy.
+                retried_draft = true;
+                redirect = true;
+                ui.note("The local model got stuck. Retrying once.");
+                continue;
+            }
             Err(e) if e.downcast_ref::<ContextFull>().is_some() => {
                 // The estimate was off; keep only the newest steps and try once more.
                 ui.note("the conversation got too long for the model's memory; dropping older steps");

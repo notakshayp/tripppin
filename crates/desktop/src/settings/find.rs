@@ -5,7 +5,7 @@ use super::{PAGES, ui};
 use crate::kit::{self, El, Key};
 use crate::theme::Palette;
 use iced::Task;
-use iced::widget::{column, container, row, scrollable, text};
+use iced::widget::{column, container, row, text};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -16,7 +16,7 @@ use trip::session::Session;
 use trip::tools::{Confirm, Decision};
 
 /// What each page holds, by the words people use for it.
-const KEYWORDS: [&str; 14] = [
+const KEYWORDS: [&str; 15] = [
     "wifi wi-fi wireless network internet connect password ssid",
     "bluetooth pair headphones speaker",
     "display scale zoom resolution brightness monitor screen refresh",
@@ -31,6 +31,7 @@ const KEYWORDS: [&str; 14] = [
     "battery power charge sleep suspend",
     "updates update upgrade packages",
     "about version hardware diagnostics export",
+    "default apps browser email mail files text pdf open with mime",
 ];
 
 pub fn matches(page: usize, q: &str) -> bool {
@@ -245,7 +246,7 @@ pub fn view<'a>(r: &'a Run, p: &'static Palette) -> El<'a, Msg> {
     match &r.answer {
         Some(Ok(a)) => c = c.push(kit::body(a, p)),
         Some(Err(e)) => c = c.push(kit::label_c(format!("Couldn't do that: {e}"), p.signal)),
-        None if r.ask.is_none() => c = c.push(ui::muted("working...", p)),
+        None if r.ask.is_none() => c = c.push(ui::muted("Working…", p)),
         None => {}
     }
     let done = r.answer.is_some();
@@ -254,5 +255,5 @@ pub fn view<'a>(r: &'a Run, p: &'static Palette) -> El<'a, Msg> {
         keys = keys.push(kit::key(format!("Open {}", PAGES[g]), Key::Solid, Some(Msg::Goto(g)), p));
     }
     c = c.push(keys);
-    scrollable(container(c).padding(32)).into()
+    crate::kit::scroll(container(c).padding(32)).into()
 }

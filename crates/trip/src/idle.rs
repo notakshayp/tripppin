@@ -4,12 +4,14 @@
 use std::path::PathBuf;
 
 /// The accent ("signal") colours, in the order Settings → Appearance lists them.
-pub const SIGNALS: [(&str, u32); 5] = [
+pub const DEFAULT_SIGNAL: usize = 5;
+pub const SIGNALS: [(&str, u32); 6] = [
     ("Signal orange", 0xff5a1f),
     ("Spark green", 0x3ddc84),
     ("Cobalt", 0x3b5bdb),
     ("Sodium", 0xfcc419),
     ("Bone", 0xe8e4dc),
+    ("Mint", 0x89d7ae),
 ];
 
 /// Minutes offered for the screensaver (0 = off).

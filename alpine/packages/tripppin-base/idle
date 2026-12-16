@@ -5,18 +5,28 @@
 screensaver=5
 lock=10
 conf="${XDG_CONFIG_HOME:-$HOME/.config}/tripppin/idle.conf"
-[ -r "$conf" ] && . "$conf"
+if [ -r "$conf" ]; then
+    while IFS='=' read -r key value; do
+        case "$value" in ''|*[!0-9]*) continue;; esac
+        case "$key" in screensaver) screensaver=$value;; lock) lock=$value;; esac
+    done < "$conf"
+fi
+if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+    printf '%s\n' "$WAYLAND_DISPLAY" > "$XDG_RUNTIME_DIR/tripppin-display"
+fi
 
 # Restarting for new settings: stop the old watcher first.
 pkill -x swayidle 2>/dev/null
 
+# With -w the watcher waits for each command. Detach the screensaver so its
+# fullscreen window cannot delay the lock timer until the next input event.
 set --
 if [ "$screensaver" -gt 0 ] 2>/dev/null; then
 	set -- "$@" timeout "$((screensaver * 60))" \
-		'kitty --class tripppin-screensaver --start-as=fullscreen trip logo --art' \
+		'kitty --detach --class tripppin-screensaver --start-as=fullscreen trip logo --art' \
 		resume 'hyprctl dispatch closewindow class:tripppin-screensaver'
 fi
 if [ "$lock" -gt 0 ] 2>/dev/null; then
 	set -- "$@" timeout "$((lock * 60))" 'tripppin-desktop lock'
 fi
-exec swayidle -w "$@" before-sleep 'tripppin-desktop lock'
+exec swayidle -w "$@" before-sleep '/usr/libexec/tripppin/lock-before-sleep'

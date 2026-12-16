@@ -14,9 +14,10 @@ pub fn color(name: &str, p: &Palette) -> Color {
         "text" => p.text,
         "muted" => p.muted,
         "dim" => p.dim,
-        "signal" | "warn" => p.signal,
+        "signal" => p.signal,
+        "warn" => p.warning,
         "ok" | "spark" => p.spark,
-        "bad" => BAD,
+        "bad" => p.danger,
         "line" => p.line,
         "panel" => p.panel,
         "raised" => p.raised,
@@ -28,9 +29,6 @@ pub fn color(name: &str, p: &Palette) -> Color {
         }
     }
 }
-
-/// Red for "bad": the palette has only signal and spark.
-pub const BAD: Color = Color { r: 0.898, g: 0.282, b: 0.302, a: 1.0 };
 
 // ---- line chart -------------------------------------------------------------------------------
 
@@ -97,15 +95,32 @@ impl<M> canvas::Program<M> for Line {
             &Path::line(Point::new(0.0, b.height - 13.0), Point::new(b.width, b.height - 13.0)),
             Stroke::default().with_color(p.line).with_width(1.0),
         );
+        for fraction in [0.25, 0.5, 0.75] {
+            let y = (b.height - 13.0) * fraction;
+            f.stroke(
+                &Path::line(Point::new(0.0, y), Point::new(b.width, y)),
+                Stroke::default().with_color(p.line).with_width(1.0),
+            );
+        }
         if self.vals.len() >= 2 {
             let (lo, hi) = self.range();
+            let area = Path::new(|pb| {
+                pb.move_to(self.point(0, b, lo, hi));
+                for i in 1..self.vals.len() {
+                    pb.line_to(self.point(i, b, lo, hi));
+                }
+                pb.line_to(Point::new(self.point(self.vals.len() - 1, b, lo, hi).x, b.height - 13.0));
+                pb.line_to(Point::new(self.point(0, b, lo, hi).x, b.height - 13.0));
+                pb.close();
+            });
+            f.fill(&area, Color { a: 0.12, ..p.signal });
             let path = Path::new(|pb| {
                 pb.move_to(self.point(0, b, lo, hi));
                 for i in 1..self.vals.len() {
                     pb.line_to(self.point(i, b, lo, hi));
                 }
             });
-            f.stroke(&path, Stroke::default().with_color(p.signal).with_width(2.0));
+            f.stroke(&path, Stroke::default().with_color(p.spark).with_width(2.0));
             if let Some(i) = *state {
                 let pt = self.point(i, b, lo, hi);
                 f.stroke(

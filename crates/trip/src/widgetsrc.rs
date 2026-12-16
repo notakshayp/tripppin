@@ -79,10 +79,22 @@ fn cap3(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
 }
 
-/// The clock as data: `hhmm`, `hh`, `mm`, `ss`, `weekday` (Mon), `day`, `month` (Dec), `year`, `date` (Mon 07 Dec).
+fn cap_initial(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+/// The clock as data, including a short `date` and a full `long_date`.
 pub fn time_value(t: &timex::Local) -> Value {
     let wd = cap3(timex::WEEKDAYS[t.weekday as usize % 7]);
     let mo = cap3(timex::MONTHS[(t.month as usize + 11) % 12]);
+    let day_number = timex::days_from_civil(t.year, t.month, t.day);
+    let thursday = day_number + 3 - i64::from(t.weekday);
+    let (week_year, _, _) = timex::civil_from_days(thursday);
+    let week = (thursday - timex::days_from_civil(week_year, 1, 1)) / 7 + 1;
+    let year_start = timex::days_from_civil(t.year, 1, 1);
+    let next_year = timex::days_from_civil(t.year + 1, 1, 1);
+    let week_progress = (t.weekday + 1) * 100 / 7;
     json!({
         "hhmm": t.hhmm(),
         "hh": format!("{:02}", t.hour),
@@ -92,8 +104,77 @@ pub fn time_value(t: &timex::Local) -> Value {
         "day": format!("{:02}", t.day),
         "month": mo,
         "year": t.year,
+        "day_of_year": day_number - year_start + 1,
+        "days_left": next_year - day_number - 1,
+        "year_progress": (day_number - year_start + 1) * 100 / (next_year - year_start),
+        "week": week,
+        "week_progress": week_progress,
+        "weekday_number": t.weekday + 1,
         "date": format!("{wd} {:02} {mo}", t.day),
+        "long_date": format!("{} {} {}", cap_initial(timex::WEEKDAYS[t.weekday as usize % 7]), t.day,
+            cap_initial(timex::MONTHS[(t.month as usize + 11) % 12])),
     })
+}
+
+/// Linux reports memory in KiB. Use MemAvailable to account for reclaimable cache.
+fn memory_value(meminfo: &str) -> Result<Value, String> {
+    let field = |key: &str| {
+        meminfo.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            (name == key).then(|| value.split_whitespace().next()?.parse::<u64>().ok()).flatten()
+        })
+    };
+    let total = field("MemTotal").filter(|n| *n > 0).ok_or("memory total unavailable")?;
+    let available = field("MemAvailable").ok_or("available memory unavailable")?.min(total);
+    let used = total - available;
+    let percent = ((used as f64 / total as f64) * 100.0).round() as u64;
+    Ok(json!({
+        "percent": percent,
+        "used": format!("{:.1} GiB", used as f64 / 1_048_576.0),
+        "available": format!("{:.1} GiB", available as f64 / 1_048_576.0),
+        "total": format!("{:.1} GiB", total as f64 / 1_048_576.0)
+    }))
+}
+
+/// Read the first system battery exposed by Linux power_supply.
+fn battery_value() -> Value {
+    let mut supplies: Vec<_> = std::fs::read_dir("/sys/class/power_supply")
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .collect();
+    supplies.sort();
+    for path in supplies {
+        let read = |name: &str| std::fs::read_to_string(path.join(name)).ok().map(|s| s.trim().to_string());
+        if read("type").as_deref() != Some("Battery") {
+            continue;
+        }
+        let Some(percent) = read("capacity").and_then(|v| v.parse::<u64>().ok()).filter(|v| *v <= 100) else {
+            continue;
+        };
+        return json!({"percent": percent, "status": read("status").unwrap_or_else(|| "Unknown".into()),
+            "level": format!("{percent}%")});
+    }
+    json!({"percent": 0, "status": "No battery detected", "level": "Unavailable"})
+}
+
+/// Read root filesystem usage with fixed arguments and no shell.
+fn disk_value() -> Result<Value, String> {
+    let output = std::process::Command::new("df").args(["-Pk", "/"]).output().map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err("filesystem usage unavailable".into());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let fields: Vec<_> = text.lines().last().ok_or("empty filesystem usage")?.split_whitespace().collect();
+    if fields.len() < 6 {
+        return Err("invalid filesystem usage".into());
+    }
+    let total = fields[1].parse::<u64>().map_err(|e| e.to_string())?;
+    let available = fields[3].parse::<u64>().map_err(|e| e.to_string())?;
+    let percent = fields[4].trim_end_matches('%').parse::<u64>().map_err(|e| e.to_string())?.min(100);
+    Ok(json!({"percent": percent, "available": format!("{:.1} GiB", available as f64 / 1_048_576.0),
+        "total": format!("{:.1} GiB", total as f64 / 1_048_576.0)}))
 }
 
 /// Text from a command or a fetch, as data.
@@ -123,10 +204,64 @@ fn now() -> timex::Local {
     c.lock().map(|mut c| c.now()).unwrap_or_else(|e| e.into_inner().now())
 }
 
+/// Sample Linux's cumulative CPU counters and retain the last 24 real readings.
+fn cpu_sample() -> Result<Value, String> {
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, OnceLock};
+    type History = (Option<(u64, u64)>, VecDeque<u64>);
+    static SAMPLES: OnceLock<Mutex<History>> = OnceLock::new();
+    let stat = std::fs::read_to_string("/proc/stat").map_err(|e| e.to_string())?;
+    let mut fields = stat.lines().next().ok_or("empty /proc/stat")?.split_whitespace();
+    if fields.next() != Some("cpu") {
+        return Err("missing CPU counters".into());
+    }
+    // guest and guest_nice are already included in user and nice.
+    let ticks: Vec<u64> = fields.take(8).map(str::parse).collect::<Result<_, _>>().map_err(|e| format!("{e}"))?;
+    if ticks.len() < 4 {
+        return Err("incomplete CPU counters".into());
+    }
+    let total = ticks.iter().sum::<u64>();
+    let idle = ticks[3] + ticks.get(4).copied().unwrap_or(0);
+    let mut samples = SAMPLES.get_or_init(|| Mutex::new((None, VecDeque::new()))).lock().map_err(|e| e.to_string())?;
+    let percent = samples.0.and_then(|(old_total, old_idle)| {
+        let delta = total.checked_sub(old_total)?;
+        let idle_delta = idle.checked_sub(old_idle)?;
+        (delta > 0).then(|| (100.0 * (delta.saturating_sub(idle_delta)) as f64 / delta as f64).round() as u64)
+    });
+    samples.0 = Some((total, idle));
+    if let Some(p) = percent {
+        samples.1.push_back(p.min(100));
+        if samples.1.len() > 24 {
+            samples.1.pop_front();
+        }
+    }
+    let load = percent.map_or_else(|| "Measuring…".to_string(), |p| format!("{p}% load"));
+    Ok(json!({"percent": percent, "load": load, "history": samples.1}))
+}
+
 /// Reads a source once.
 pub fn read(src: &Source, net: &[String]) -> Result<Value, String> {
     match &src.how {
+        How::Builtin(Builtin::Battery) => Ok(battery_value()),
+        How::Builtin(Builtin::Memory) => {
+            memory_value(&std::fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?)
+        }
+        How::Builtin(Builtin::Disk) => disk_value(),
         How::Builtin(Builtin::Time) => Ok(time_value(&now())),
+        How::Builtin(Builtin::Cpu) => cpu_sample(),
+        How::Builtin(Builtin::Trippers) => {
+            let mut items: Vec<Value> = crate::trippers::list()
+                .into_iter()
+                .map(|t| {
+                    let schedule = if t.schedule.trim().is_empty() { "By hand".to_string() } else { t.schedule };
+                    json!({"name": t.name, "schedule": schedule})
+                })
+                .collect();
+            if items.is_empty() {
+                items.push(json!({"name": "No trippers yet", "schedule": ""}));
+            }
+            Ok(json!({"items": items}))
+        }
         How::Cmd(cmd) => {
             let out = crate::widgets::run_raw(cmd, TIMEOUT).ok_or("the command could not run")?;
             shape(&out, src.format, src.path.as_deref())
@@ -166,5 +301,20 @@ mod tests {
         let v = time_value(&t);
         assert_eq!(v["hhmm"], "09:05");
         assert_eq!(v["date"], "Mon 07 Dec");
+        assert_eq!(v["week"], 50);
+        assert_eq!(v["week_progress"], 14);
+        assert_eq!(v["days_left"], 24);
+        let leap_end = time_value(&timex::from_unix(timex::days_from_civil(2024, 12, 31) * 86400));
+        assert_eq!(leap_end["year_progress"], 100);
+        assert_eq!(leap_end["day_of_year"], 366);
+        assert_eq!(leap_end["days_left"], 0);
+    }
+
+    #[test]
+    fn memory_accounts_for_available_cache() {
+        let v = memory_value("MemTotal: 1048576 kB\nMemAvailable: 262144 kB\n").unwrap();
+        assert_eq!(v["percent"], 75);
+        assert_eq!(v["used"], "0.8 GiB");
+        assert!(memory_value("MemTotal: 0 kB").is_err());
     }
 }

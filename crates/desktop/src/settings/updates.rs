@@ -187,16 +187,16 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let busy = s.running();
     let check = row![
         kit::key(
-            if s.phase == Phase::Checking { "Checking..." } else { "Check" },
+            if s.phase == Phase::Checking { "Checking…" } else { "Check" },
             Key::Ghost,
             (!busy).then_some(Msg::Check),
             p
         ),
         ui::muted(
             match s.available {
-                Some(0) => "up to date".to_string(),
+                Some(0) => "Up to date".to_string(),
                 Some(n) => format!("{n} updates waiting"),
-                None => "not checked yet".to_string(),
+                None => "Not checked yet".to_string(),
             },
             p,
         ),
@@ -205,11 +205,11 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     .align_y(Alignment::Center);
 
     let (lit, word): (_, String) = match &s.phase {
-        Phase::Idle | Phase::Checking => (p.dim, "idle".into()),
+        Phase::Idle | Phase::Checking => (p.dim, "Idle".into()),
         Phase::Running(at) => {
             let secs = at.elapsed().as_secs();
             // The light blinks once a second while it works.
-            (if secs % 2 == 0 { p.signal } else { p.dim }, format!("updating · {}:{:02}", secs / 60, secs % 60))
+            (if secs % 2 == 0 { p.signal } else { p.dim }, format!("Updating · {}:{:02}", secs / 60, secs % 60))
         }
         Phase::Done => (p.spark, "done · restart to finish".into()),
         Phase::Failed(e) => (p.signal, format!("failed · {e}")),
@@ -230,14 +230,10 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         vec![
             ui::spec("Packages", check, p),
             ui::spec("Install", go, p),
-            ui::spec(
+            ui::setting(
                 "Install updates automatically",
-                row![
-                    kit::toggle(s.auto, Msg::Auto, p),
-                    ui::muted("daily, on AC power and online · never restarts by itself", p)
-                ]
-                .spacing(16)
-                .align_y(Alignment::Center),
+                "Daily on AC power and online. Never restarts by itself.",
+                kit::toggle(s.auto, Msg::Auto, p),
                 p,
             ),
             ui::spec("State", live, p),

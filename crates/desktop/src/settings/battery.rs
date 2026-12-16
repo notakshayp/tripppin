@@ -74,20 +74,20 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             .align_y(Alignment::Center)
             .into()
         }
-        None => ui::muted(if s.loaded { "no battery in this machine" } else { "reading..." }, p),
+        None => ui::muted(if s.loaded { "No battery in this machine" } else { "Reading…" }, p),
     };
     let left = match s.data.battery {
-        Some((_, true, _)) => "plugged in".to_string(),
+        Some((_, true, _)) => "Plugged in".to_string(),
         Some((_, false, Some(h))) => hours_words(h),
-        Some(_) => "working it out".to_string(),
+        Some(_) => "Estimating…".to_string(),
         None => "–".to_string(),
     };
     let profile: El<'_, Msg> = match &s.data.profile {
         Some(cur) => {
             let i = PROFILES.iter().position(|(id, _)| id == cur).unwrap_or(1);
-            kit::segmented(&PROFILES.map(|x| x.1), i, Msg::Profile, p)
+            ui::segments(&PROFILES.map(|x| x.1), i, Msg::Profile, p)
         }
-        None => ui::muted(if s.loaded { "not available on this machine" } else { "reading..." }, p),
+        None => ui::muted(if s.loaded { "Not available on this machine" } else { "Reading…" }, p),
     };
     ui::page(
         &s.msg,

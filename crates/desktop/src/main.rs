@@ -50,7 +50,7 @@ enum What {
         #[arg(long, conflicts_with_all = ["widget", "prompt", "chat"])]
         quick: bool,
         /// Read a private draft from stdin and wait for review. Never auto-submit.
-        #[arg(long, conflicts_with_all = ["widget", "prompt", "chat", "quick"])]
+        #[arg(long, conflicts_with_all = ["prompt", "chat", "quick"])]
         draft_stdin: bool,
         /// Open this saved chat (a session id), following it live if it is still working.
         #[arg(long, value_name = "SESSION", conflicts_with_all = ["widget", "prompt"])]
@@ -85,9 +85,12 @@ enum What {
         /// Toggle focus mode: the focused window takes the screen, the rest go on a shelf (Super+F).
         #[arg(long)]
         focus: bool,
-        /// Super went `down` or `up` (Hyprland runs this for Shortcut assist).
-        #[arg(long, value_name = "down|up")]
-        assist: Option<String>,
+        /// Go to a numbered visible desktop.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=9))]
+        desktop: Option<u32>,
+        /// Move the focused window when selecting a desktop.
+        #[arg(long, requires = "desktop")]
+        move_window: bool,
         /// A Super+drag went `down` or `up` (Hyprland runs this, for the edge dwell).
         #[arg(long, value_name = "down|up")]
         mdrag: Option<String>,
@@ -143,8 +146,8 @@ fn main() -> anyhow::Result<()> {
         What::Trippers { id } => trippers::run(id),
         What::Files { path } => files::run(path.as_deref()),
         What::Apps { query } => apps::run(query),
-        What::Shell { assist: Some(a), .. } => {
-            shell::assist_signal(&a);
+        What::Shell { desktop: Some(n), move_window, .. } => {
+            shell::select_desktop(n as usize, move_window);
             Ok(())
         }
         What::Shell { mdrag: Some(m), .. } => {

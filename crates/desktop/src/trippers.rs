@@ -1,21 +1,17 @@
-//! Trippers: the person's own agents, shown as printed ID badges. The grid has one card per
-//! Tripper (its generated icon, name, purpose, schedule, last run and a RUN key); a card opens
-//! its page, with the run history and each run's full trace (drawn by Ask's own rows), and a
+//! Trippers: the person's own agents, shown as a plain list. Each row shows purpose, schedule,
+//! last run and actions; a row opens its page, with run history and each run's full trace, and a
 //! form to make or change one. Runs happen in tripd (`trip::daemon::run_tripper`), so they
 //! carry on when this window closes; this app only reads their files.
 
 use crate::ask;
 use crate::kit::{self, El, Key};
-use crate::theme::{self, Caps, Mode, Palette, label_bold, label_font};
+use crate::theme::{self, Mode, Palette, label_font};
 use iced::futures::channel::oneshot;
-use iced::widget::{Space, button, canvas, column, container, row, scrollable, text, text_editor, text_input};
+use iced::widget::{Space, button, column, container, row, svg, text, text_editor, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, window};
 use std::time::Duration;
-use trip::trippers::{self, Glyph, RunInfo, Tripper};
+use trip::trippers::{self, RunInfo, Tripper};
 
-const CARD_W: f32 = 300.0;
-const CARD_H: f32 = 390.0;
-const GAP: f32 = 20.0;
 const SIDE_W: f32 = 380.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +25,7 @@ enum Field {
 #[derive(Clone, Debug)]
 enum Msg {
     Look(Mode),
+    StepField(bool),
     Ev(kit::WinEvent),
     Win(kit::Win),
     Tick,
@@ -51,7 +48,7 @@ enum Msg {
     Shot(window::Screenshot),
 }
 
-/// One card: the Tripper and its newest run.
+/// One row: the Tripper and its newest run.
 struct Card {
     t: Tripper,
     last: Option<RunInfo>,
@@ -78,6 +75,7 @@ struct Draft {
     tools: String,
     prompt: text_editor::Content,
     error: String,
+    invalid: Option<&'static str>,
 }
 
 struct App {
@@ -201,12 +199,14 @@ fn subscription(_a: &App) -> Subscription<Msg> {
     Subscription::batch([
         iced::time::every(Duration::from_secs(2)).map(|_| Msg::Tick),
         kit::win_events().map(Msg::Ev),
+        kit::form_tabs().map(Msg::StepField),
         theme::watch().map(Msg::Look),
     ])
 }
 
 fn update(a: &mut App, m: Msg) -> Task<Msg> {
     match m {
+        Msg::StepField(backward) => return kit::step_field(backward),
         Msg::Look(m) => a.mode = m,
         Msg::Ev(kit::WinEvent::Escape) => {
             if a.draft.is_some() {
@@ -255,6 +255,7 @@ fn update(a: &mut App, m: Msg) -> Task<Msg> {
                 tools: String::new(),
                 prompt: text_editor::Content::new(),
                 error: String::new(),
+                invalid: None,
             });
         }
         Msg::Edit(id) => {
@@ -267,6 +268,7 @@ fn update(a: &mut App, m: Msg) -> Task<Msg> {
                     tools: t.tools.join(" "),
                     prompt: text_editor::Content::with_text(&t.prompt),
                     error: String::new(),
+                    invalid: None,
                 });
             }
         }
@@ -283,11 +285,34 @@ fn update(a: &mut App, m: Msg) -> Task<Msg> {
         }
         Msg::Prompt(action) => {
             if let Some(d) = &mut a.draft {
+                if action.is_edit() {
+                    d.error.clear();
+                }
                 d.prompt.perform(action);
             }
         }
         Msg::Save => {
             let Some(d) = &mut a.draft else { return Task::none() };
+            d.invalid = None;
+            let missing_name = d.name.trim().is_empty();
+            let bad_schedule = trippers::parse_schedule(&d.schedule).is_err();
+            if missing_name || bad_schedule || d.prompt.text().trim().is_empty() {
+                let (target, y) = if missing_name {
+                    ("trip-name", 0.)
+                } else if bad_schedule {
+                    ("trip-schedule", 0.5)
+                } else {
+                    ("trip-instructions", 1.)
+                };
+                d.invalid = Some(target);
+                return Task::batch([
+                    iced::widget::operation::snap_to(
+                        "trip-form",
+                        iced::widget::scrollable::RelativeOffset { x: None, y: Some(y) },
+                    ),
+                    iced::widget::operation::focus(target),
+                ]);
+            }
             let old = trippers::load(&d.id).unwrap_or_default();
             let mut t = Tripper {
                 id: d.id.clone(),
@@ -333,6 +358,9 @@ fn update(a: &mut App, m: Msg) -> Task<Msg> {
                 pg.stamp = u64::MAX;
             }
             a.load_trace();
+            if let Some(trace) = a.page.as_ref().and_then(|page| page.trace.as_ref()) {
+                return trace.start_of_run().map(Msg::Trace);
+            }
         }
         Msg::OpenInAsk(sid) => {
             let exe = std::env::current_exe().unwrap_or_else(|_| "tripppin-desktop".into());
@@ -362,230 +390,250 @@ fn update(a: &mut App, m: Msg) -> Task<Msg> {
 
 // ---- drawing -------------------------------------------------------------------------------
 
-/// A Tripper's icon: its glyph on a square of inset, ink cells and one accent.
-struct Badge {
-    glyph: Glyph,
-    ink: Color,
-    accent: Color,
-    ground: Color,
-    line: Color,
-}
-
-impl<M> canvas::Program<M> for Badge {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &(),
-        renderer: &iced::Renderer,
-        _theme: &iced::Theme,
-        bounds: iced::Rectangle,
-        _cursor: iced::mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        use canvas::{Frame, Path, Stroke};
-        let mut f = Frame::new(renderer, bounds.size());
-        let side = bounds.width.min(bounds.height);
-        f.fill_rectangle(iced::Point::ORIGIN, iced::Size::new(side, side), self.ground);
-        f.stroke(
-            &Path::rectangle(iced::Point::new(0.5, 0.5), iced::Size::new(side - 1.0, side - 1.0)),
-            Stroke::default().with_color(self.line).with_width(1.0),
-        );
-        let n = self.glyph.n as f32;
-        // A margin of one cell all round; cells keep a hairline gap so the grid reads.
-        let cell = (side / (n + 2.0)).floor();
-        let off = ((side - cell * n) / 2.0).floor();
-        let gap = (cell * 0.08).max(1.0);
-        for y in 0..self.glyph.n {
-            for x in 0..self.glyph.n {
-                let c = match self.glyph.at(x, y) {
-                    1 => self.ink,
-                    2 => self.accent,
-                    _ => continue,
-                };
-                f.fill_rectangle(
-                    iced::Point::new(off + x as f32 * cell + gap / 2.0, off + y as f32 * cell + gap / 2.0),
-                    iced::Size::new(cell - gap, cell - gap),
-                    c,
-                );
+/// The same pixel glyph follows a Tripper's ID through renames and edits.
+fn badge<'a>(_name: &str, id: &str, size: f32, p: &'static Palette) -> El<'a, Msg> {
+    let glyph = trippers::Glyph::of(id);
+    let hex = |c: iced::Color| {
+        let [r, g, b, _] = c.into_rgba8();
+        format!("#{r:02x}{g:02x}{b:02x}")
+    };
+    let bg = hex(p.raised);
+    let fg = hex(p.text);
+    let accent = hex(p.signal);
+    let n = glyph.n;
+    let unit = 36.0 / n as f32;
+    let offset = 6.0;
+    let mut xml = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" rx="13" fill="{bg}"/>"##
+    );
+    for y in 0..n {
+        for x in 0..n {
+            let v = glyph.at(x, y);
+            if v == 0 {
+                continue;
             }
+            let fill = if v == 2 { &accent } else { &fg };
+            let px = offset + (x as f32 + 0.06) * unit;
+            let py = offset + (y as f32 + 0.06) * unit;
+            let side = unit * 0.88;
+            let radius = unit * 0.16;
+            xml.push_str(&format!(
+                r##"<rect x="{px}" y="{py}" width="{side}" height="{side}" rx="{radius}" fill="{fill}"/>"##
+            ));
         }
-        vec![f.into_geometry()]
     }
-}
-
-fn badge<'a>(id: &str, size: f32, p: &'static Palette) -> El<'a, Msg> {
-    let b = Badge { glyph: Glyph::of(id), ink: p.text, accent: p.signal, ground: p.inset, line: p.line };
-    canvas(b).width(size).height(size).into()
+    xml.push_str("</svg>");
+    svg(svg::Handle::from_memory(xml.into_bytes())).width(size).height(size).into()
 }
 
 fn status_color(status: &str, p: &'static Palette) -> Color {
     match status {
         "OK" => p.spark,
-        "RUNNING" => p.text,
+        "RUNNING" => p.warning,
         "NEVER" => p.dim,
-        _ => p.signal,
+        _ => p.danger,
     }
 }
 
-/// A small boxed status word: OK, FAIL, RUNNING, NEEDS YOU.
+/// A quiet status indicator.
 fn chip<'a>(status: &str, p: &'static Palette) -> El<'a, Msg> {
     let c = status_color(status, p);
-    let filled = status == "NEEDS YOU";
-    container(text(status.caps()).font(label_bold()).size(theme::T_LABEL - 1.0).color(if filled {
-        p.on_signal
-    } else {
-        c
-    }))
-    .padding(Padding::from([2, 6]))
-    .style(move |_| container::Style {
-        background: filled.then_some(Background::Color(c)),
-        border: Border { color: c, width: 1.0, radius: 0.0.into() },
-        ..Default::default()
-    })
-    .into()
+    let word = match status {
+        "OK" => "Done",
+        "FAIL" => "Failed",
+        "NEEDS YOU" => "Needs review",
+        "CUT OFF" => "Interrupted",
+        "RUNNING" => "Running",
+        _ => "No runs",
+    };
+    row![kit::led(c, 7.0), text(word).font(theme::ui()).size(theme::T_LABEL).color(c),]
+        .spacing(7)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 fn when(t: i64) -> String {
     trip::session::when(t.max(0) as u64, trip::session::now_secs())
 }
 
-fn last_line<'a>(a: &App, last: Option<&RunInfo>, p: &'static Palette) -> El<'a, Msg> {
-    match last {
-        Some(r) => row![
-            text(theme::shown(when(r.started))).font(label_font()).size(theme::T_LABEL).color(p.text),
-            Space::new().width(Length::Fill),
-            chip(r.status(a.running(r)), p),
-        ]
-        .align_y(Alignment::Center)
-        .into(),
-        None => text(theme::shown("NEVER")).font(label_font()).size(theme::T_LABEL).color(p.dim).into(),
-    }
-}
-
 fn spec<'a>(k: &str, v: El<'a, Msg>, p: &'static Palette) -> El<'a, Msg> {
-    row![container(kit::label(k, p)).width(92), container(v).width(Length::Fill)]
-        .align_y(Alignment::Center)
-        .padding(Padding::from([9, 16]))
-        .into()
-}
-
-/// One ID card.
-fn card<'a>(a: &'a App, c: &'a Card, p: &'static Palette) -> El<'a, Msg> {
-    let t = &c.t;
-    let face = column![
-        container(badge(&t.id, 128.0, p)).center_x(Length::Fill).padding(Padding::from([10, 0])),
-        text(&t.name).font(theme::ui_bold()).size(theme::T_H1).color(p.text).wrapping(text::Wrapping::WordOrGlyph),
-        text(kit::ellipsize(if t.description.is_empty() { &t.prompt } else { &t.description }, 90))
-            .font(theme::ui())
-            .size(theme::T_SMALL)
-            .color(p.muted)
-            .height(40),
-    ]
-    .spacing(6)
-    .padding(Padding::from([0, 16]));
-    let open = button(face).padding(0).style(move |_, s| button::Style {
-        background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
-        ..Default::default()
-    });
-    let specs = column![
-        kit::rule(p.line),
-        spec("SCHEDULE", kit::mono(trippers::describe_schedule(&t.schedule), theme::T_LABEL, p.text), p),
-        kit::rule(p.line),
-        spec("LAST RUN", last_line(a, c.last.as_ref(), p), p),
-        kit::rule(p.line),
-    ];
-    let busy = c.last.as_ref().is_some_and(|r| a.running(r));
-    let foot = row![
-        kit::key(if busy { "Running" } else { "Run" }, Key::Signal, (!busy).then(|| Msg::Run(t.id.clone())), p),
-        Space::new().width(Length::Fill),
+    row![
+        container(text(k.to_owned()).font(theme::ui()).size(theme::T_LABEL).color(p.muted)).width(92),
+        container(v).width(Length::Fill)
     ]
     .align_y(Alignment::Center)
-    .padding(Padding::from([12, 16]));
-    let body = column![open.on_press(Msg::Open(t.id.clone())), Space::new().height(Length::Fill), specs, foot];
-    container(body)
-        .width(CARD_W)
-        .height(CARD_H)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(p.raised)),
-            border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-            ..Default::default()
-        })
-        .into()
+    .padding(Padding::from([9, 16]))
+    .into()
 }
 
-/// The empty card that makes a new one.
-fn new_card<'a>(p: &'static Palette) -> El<'a, Msg> {
-    let face = column![
-        kit::icon(kit::Icon::Plus, 28.0, p.muted),
-        kit::label("Create agent", p),
-        text("An agent of your own: give it a name, instructions and a schedule.")
-            .font(theme::ui())
-            .size(theme::T_SMALL)
-            .color(p.dim)
-            .align_x(Alignment::Center),
-    ]
-    .spacing(12)
-    .align_x(Alignment::Center)
-    .padding(32);
-    button(container(face).center(Length::Fill))
-        .width(CARD_W)
-        .height(CARD_H)
-        .padding(0)
-        .style(move |_, s| button::Style {
-            background: matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised)),
-            border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
+/// The name opens details. Running a task always needs its own deliberate click.
+fn entry<'a>(a: &'a App, c: &'a Card, p: &'static Palette) -> El<'a, Msg> {
+    let t = &c.t;
+    let busy = c.last.as_ref().is_some_and(|r| a.running(r));
+    let schedule = if t.schedule.trim().is_empty() {
+        "Manual".to_owned()
+    } else {
+        theme::shown(trippers::describe_schedule(&t.schedule))
+    };
+    let desc = t.description.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut label =
+        column![text(&t.name).font(theme::ui_bold()).size(16).color(p.text).wrapping(text::Wrapping::WordOrGlyph)]
+            .spacing(4)
+            .width(Length::Fill);
+    if kit::compact() {
+        label = label.push(text(schedule.clone()).size(13).font(theme::ui()).color(p.muted));
+    } else if !desc.is_empty() {
+        label = label.push(
+            text(kit::ellipsize(&desc, 54))
+                .size(13)
+                .font(theme::ui())
+                .color(p.muted)
+                .wrapping(text::Wrapping::WordOrGlyph),
+        );
+    }
+    let mut identity = row![badge(&t.name, &t.id, 36., p), label].spacing(14).align_y(Alignment::Center);
+    if !kit::compact() {
+        identity = identity.push(container(kit::body(schedule, p)).width(148));
+    }
+    if let Some(last) = c.last.as_ref() {
+        let state = chip(last.status(busy), p);
+        if kit::compact() {
+            identity = identity.push(kit::tip(
+                kit::led(status_color(last.status(busy), p), 8.),
+                format!("{} · {}", last.status(busy), when(last.started)),
+                p,
+            ));
+        } else {
+            identity =
+                identity.push(container(column![state, kit::label(when(last.started), p)].spacing(3)).width(128));
+        }
+    } else if !kit::compact() {
+        identity = identity.push(Space::new().width(128));
+    }
+    let open = button(identity.width(Length::Fill))
+        .padding([14, 8])
+        .width(Length::Fill)
+        .style(move |_, status| button::Style {
+            background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+                .then_some(Background::Color(p.raised)),
+            border: iced::border::rounded(8),
             ..Default::default()
         })
-        .on_press(Msg::New)
-        .into()
+        .on_press(Msg::Open(t.id.clone()));
+    row![
+        open,
+        kit::icon_button(kit::Icon::Edit, "Edit Tripper", Some(Msg::Edit(t.id.clone())), p),
+        kit::icon_button(
+            kit::Icon::Play,
+            if busy { "Running" } else { "Run now" },
+            (!busy).then(|| Msg::Run(t.id.clone())),
+            p
+        )
+    ]
+    .align_y(Alignment::Center)
+    .spacing(4)
+    .width(Length::Fill)
+    .into()
+}
+
+fn viewport<'a>(body: impl Into<El<'a, Msg>>, p: &'static Palette) -> El<'a, Msg> {
+    let padded = container(body).width(Length::Fill).padding(Padding { top: 10., ..Padding::ZERO });
+    edge(kit::scroll(padded).height(Length::Fill).width(Length::Fill).into(), p)
+}
+
+/// Keep partial glyphs at the scroll boundary from touching the fixed heading.
+/// This layer has no pointer interaction, so the first row remains clickable.
+fn edge<'a>(body: El<'a, Msg>, p: &'static Palette) -> El<'a, Msg> {
+    let top = container(Space::new()).width(Length::Fill).height(12).style(move |_| {
+        let fade = iced::gradient::Linear::new(std::f32::consts::PI)
+            .add_stop(0., p.ground)
+            .add_stop(0.28, p.ground)
+            .add_stop(1., Color { a: 0., ..p.ground });
+        container::Style { background: Some(Background::Gradient(fade.into())), ..Default::default() }
+    });
+    iced::widget::stack![container(body).clip(true).width(Length::Fill).height(Length::Fill), top].into()
 }
 
 fn header<'a>(title: &str, count: String, back: bool, a: &App, p: &'static Palette) -> El<'a, Msg> {
     let mut r = row![].spacing(10).align_y(Alignment::Center);
     if back {
-        r = r.push(kit::ikey(kit::Icon::Back, "", Key::Ghost, Some(Msg::Back), p));
+        r = r.push(kit::icon_button(
+            kit::Icon::Back,
+            "Back",
+            Some(if a.draft.is_some() { Msg::Cancel } else { Msg::Back }),
+            p,
+        ));
     }
-    let title = kit::ellipsize(title, if kit::compact() { 18 } else { 28 });
-    r = r.push(text(title).font(theme::ui_bold()).size(theme::T_H2).color(p.text));
-    if !kit::compact() {
-        r = r.push(kit::mono(count, theme::T_LABEL, p.muted));
+    let mut label = column![
+        text(kit::ellipsize(title, if kit::compact() { 24 } else { 48 }))
+            .font(theme::ui_bold())
+            .size(theme::T_H1)
+            .color(p.text)
+    ]
+    .spacing(3)
+    .width(Length::Fill);
+    if !count.is_empty() {
+        label = label.push(text(count).font(theme::ui()).size(theme::T_LABEL).color(p.muted));
     }
-    r = r.push(Space::new().width(Length::Fill));
+    r = r.push(label);
+    if !back && !a.cards.is_empty() {
+        r = r.push(kit::ikey(kit::Icon::Plus, "New Tripper", Key::Signal, Some(Msg::New), p));
+    }
+    if a.draft.is_some() {
+        r = r.push(kit::key("Save", Key::Signal, Some(Msg::Save), p));
+    }
+    let mut body = column![r].spacing(8);
+    if let Some(d) = &a.draft
+        && !d.error.is_empty()
+    {
+        body = body.push(feedback(&format!("Couldn’t save. {}", d.error), p));
+    }
     if !a.status.is_empty() {
-        r = r.push(kit::label_c(kit::ellipsize(&a.status, 80), p.signal));
+        body = body.push(kit::label_c(kit::ellipsize(&a.status, 80), p.signal));
     }
-    if !back {
-        r = r.push(kit::ikey(kit::Icon::Plus, "New", Key::Solid, Some(Msg::New), p));
-    }
-    // The window strip slides down over the top right corner: keep it clear.
-    if !kit::compact() {
-        r = r.push(kit::strip_room());
-    }
-    column![container(r).padding(Padding::from([14, 22])), kit::rule(p.line_strong)].into()
+    container(body)
+        .width(Length::Fill)
+        .padding(if kit::compact() { Padding::from([14, 16]) } else { Padding::from([22, 26]) })
+        .into()
 }
 
 fn grid<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
-    let n = a.cards.len();
     let scheduled = a.cards.iter().filter(|c| !matches!(c.t.schedule(), trippers::Schedule::Manual)).count();
-    let head = header("Trippers", format!("{n} AGENTS · {scheduled} SCHEDULED"), false, a, p);
-    let body = iced::widget::responsive(move |size| {
-        let cols = (((size.width - GAP) / (CARD_W + GAP)).floor() as usize).max(1);
-        let mut cards: Vec<El<'a, Msg>> = a.cards.iter().map(|c| card(a, c, p)).collect();
-        cards.push(new_card(p));
-        let mut col = column![].spacing(GAP).padding(GAP);
-        let mut it = cards.into_iter().peekable();
-        while it.peek().is_some() {
-            let mut r = row![].spacing(GAP);
-            for _ in 0..cols {
-                if let Some(c) = it.next() {
-                    r = r.push(c);
-                }
-            }
-            col = col.push(r);
-        }
-        scrollable(col).width(Length::Fill).height(Length::Fill).into()
-    });
-    column![head, body].into()
+    let head = container(header(
+        "Trippers",
+        if scheduled == 0 { String::new() } else { format!("{scheduled} scheduled") },
+        false,
+        a,
+        p,
+    ))
+    .max_width(1168);
+    if a.cards.is_empty() {
+        let empty = column![
+            kit::icon(kit::Icon::Trippers, 36., p.signal),
+            kit::heading("Create your first Tripper", 24., p),
+            text("Give it a task to run on demand or on a schedule.")
+                .font(theme::ui())
+                .size(16)
+                .color(p.muted)
+                .center(),
+            kit::ikey(kit::Icon::Plus, "New Tripper", Key::Signal, Some(Msg::New), p)
+        ]
+        .spacing(18)
+        .align_x(Alignment::Center);
+        return column![head, container(empty).padding(24).center(Length::Fill)].into();
+    }
+    let mut list = column![].width(Length::Fill);
+    for c in &a.cards {
+        list = list.push(kit::rule(p.line)).push(entry(a, c, p));
+    }
+    let body = container(list).max_width(1168).padding(if kit::compact() { [0, 12] } else { [0, 24] });
+    column![container(head).center_x(Length::Fill), viewport(container(body).center_x(Length::Fill), p)]
+        .height(Length::Fill)
+        .into()
+}
+
+fn run_button(id: &str, busy: bool, p: &'static Palette) -> El<'static, Msg> {
+    kit::key(if busy { "Running…" } else { "Run now" }, Key::Solid, (!busy).then(|| Msg::Run(id.to_owned())), p)
 }
 
 fn page<'a>(a: &'a App, pg: &'a Page, p: &'static Palette) -> El<'a, Msg> {
@@ -593,10 +641,20 @@ fn page<'a>(a: &'a App, pg: &'a Page, p: &'static Palette) -> El<'a, Msg> {
     let t = &c.t;
     let narrow = kit::compact();
     let busy = pg.runs.first().is_some_and(|r| a.running(r));
-    let head = header(&t.name, format!("{} RUNS", pg.runs.len()), true, a, p);
-    let tools = if t.tools.is_empty() { "EVERY TOOL".to_string() } else { t.tools.join(" ").to_uppercase() };
+    let head = header(
+        &t.name,
+        match pg.runs.len() {
+            0 => String::new(),
+            1 => "1 run".into(),
+            n => format!("{n} runs"),
+        },
+        true,
+        a,
+        p,
+    );
+    let tools = if t.tools.is_empty() { "All tools".to_string() } else { t.tools.join(", ") };
     let mut keys = row![
-        kit::key(if busy { "Running" } else { "Run now" }, Key::Signal, (!busy).then(|| Msg::Run(t.id.clone())), p),
+        run_button(&t.id, busy, p),
         kit::key("Edit", Key::Ghost, Some(Msg::Edit(t.id.clone())), p),
         kit::key("Delete", Key::Ghost, Some(Msg::DeleteAsk), p),
     ]
@@ -605,71 +663,103 @@ fn page<'a>(a: &'a App, pg: &'a Page, p: &'static Palette) -> El<'a, Msg> {
         keys = row![
             kit::label_c("Delete it and its runs?", p.signal),
             Space::new().width(Length::Fill),
-            kit::key("Delete", Key::Signal, Some(Msg::Delete(t.id.clone())), p),
+            kit::key("Delete", Key::Danger, Some(Msg::Delete(t.id.clone())), p),
             kit::key("Keep", Key::Ghost, Some(Msg::DeleteAsk), p),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
     }
-    let side_top = column![
-        text(&t.description).font(theme::ui()).size(theme::T_BODY).color(p.text).wrapping(text::Wrapping::WordOrGlyph),
+    let side_top = row![
+        badge(&t.name, &t.id, 48.0, p),
+        text(if t.description.trim().is_empty() {
+            kit::ellipsize(t.prompt.trim(), 160)
+        } else {
+            t.description.clone()
+        })
+        .font(theme::ui())
+        .size(theme::T_BODY)
+        .color(p.text)
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .width(Length::Fill),
     ]
+    .spacing(12)
+    .align_y(Alignment::Center)
     .padding(Padding::from([14, 16]));
     let mut hist = column![];
     for (i, r) in pg.runs.iter().enumerate() {
         let on = i == pg.sel;
         let line = row![
             kit::mono(format!("{:02}", pg.runs.len() - i), theme::T_LABEL, p.dim),
-            text(theme::shown(when(r.started))).font(label_font()).size(theme::T_LABEL).color(p.text).width(110),
-            text(theme::shown(kit::ellipsize(&r.trigger, 22)))
-                .font(label_font())
+            text(theme::shown(when(r.started)))
+                .font(theme::ui())
                 .size(theme::T_LABEL)
-                .color(p.muted)
-                .width(Length::Fill),
+                .color(p.text)
+                .width(Length::Fill)
+                .wrapping(text::Wrapping::WordOrGlyph),
             chip(r.status(a.running(r)), p),
         ]
-        .spacing(12)
+        .spacing(10)
         .align_y(Alignment::Center);
         hist = hist.push(
-            button(container(line).padding(Padding::from([9, 22])))
+            button(container(line).padding(Padding::from([10, 12])))
                 .padding(0)
                 .width(Length::Fill)
                 .style(move |_, s| button::Style {
                     background: if on {
-                        Some(Background::Color(p.inset))
+                        Some(Background::Color(p.selected()))
                     } else {
                         matches!(s, button::Status::Hovered).then_some(Background::Color(p.raised))
                     },
-                    border: Border {
-                        color: if on { p.signal } else { Color::TRANSPARENT },
-                        width: 0.0,
-                        radius: 0.0.into(),
-                    },
+                    border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 8.0.into() },
                     ..Default::default()
                 })
                 .on_press(Msg::PickRun(r.session.clone())),
         );
-        hist = hist.push(kit::rule(p.line));
     }
+    let overview = column![
+        side_top,
+        spec(
+            "Schedule",
+            kit::mono(
+                if t.schedule.trim().is_empty() {
+                    "Manual".to_string()
+                } else {
+                    trippers::describe_schedule(&t.schedule)
+                },
+                theme::T_LABEL,
+                p.text
+            ),
+            p
+        ),
+        spec(
+            "Tools",
+            text(tools)
+                .font(theme::ui())
+                .size(theme::T_LABEL)
+                .color(p.text)
+                .wrapping(text::Wrapping::WordOrGlyph)
+                .into(),
+            p
+        ),
+        container(keys.wrap()).padding(Padding::from([14, 16])),
+    ];
     if pg.runs.is_empty() {
-        hist = hist.push(container(kit::label("No runs yet", p)).padding(22));
+        // Until the first run there's just one task to inspect. Avoid two
+        // empty history panes and keep the actions with the task description.
+        let body = container(overview).padding(Padding::from([0, if narrow { 0 } else { 26 }]));
+        let sheet = container(column![head, viewport(body, p)]).max_width(720);
+        return container(sheet).center_x(Length::Fill).height(Length::Fill).into();
     }
     let side = column![
-        side_top,
-        kit::rule(p.line),
-        spec("SCHEDULE", kit::mono(trippers::describe_schedule(&t.schedule), theme::T_LABEL, p.text), p),
-        kit::rule(p.line),
-        spec("TOOLS", kit::mono(kit::ellipsize(&tools, 34), theme::T_LABEL, p.text), p),
-        kit::rule(p.line),
-        container(keys.wrap()).padding(Padding::from([14, 16])),
+        overview,
         kit::rule(p.line_strong),
-        container(kit::label("Run history", p)).padding(Padding::from([12, 22])),
+        container(kit::label("History", p)).padding(Padding::from([12, 22])),
         kit::rule(p.line),
-        hist,
+        container(hist.spacing(4)).padding(Padding::from([4, 10])),
     ]
     .width(if narrow { Length::Fill } else { Length::Fixed(SIDE_W) });
-    if narrow && (pg.show_runs || pg.runs.is_empty()) {
-        return column![head, scrollable(side).height(Length::Fill)].into();
+    if narrow && pg.show_runs {
+        return column![head, viewport(side, p)].into();
     }
     let right: El<'a, Msg> = match (pg.runs.get(pg.sel), &pg.trace) {
         (Some(r), Some(trace)) => {
@@ -700,132 +790,228 @@ fn page<'a>(a: &'a App, pg: &'a Page, p: &'static Palette) -> El<'a, Msg> {
             ]
             .spacing(10)
             .align_y(Alignment::Center);
+            let meta: El<'_, Msg> = if narrow {
+                column![
+                    text(format!(
+                        "Run {:02} · {} · {}",
+                        pg.runs.len() - pg.sel,
+                        when(r.started),
+                        kit::ellipsize(&r.trigger, 32)
+                    ))
+                    .font(label_font())
+                    .size(theme::T_LABEL)
+                    .color(p.muted)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+                    chip(status, p)
+                ]
+                .spacing(6)
+                .into()
+            } else {
+                meta.into()
+            };
             column![
                 container(column![bar, meta].spacing(10)).padding(Padding::from([10, 16])),
                 kit::rule(p.line),
-                container(trace.view(p).map(Msg::Trace)).padding(Padding::from([18, 22])).height(Length::Fill),
+                container(edge(trace.view(p).map(Msg::Trace), p)).padding(Padding::from([18, 22])).height(Length::Fill),
             ]
             .into()
         }
-        _ => container(kit::label("Run it to see its steps here", p)).center(Length::Fill).into(),
+        _ => container(kit::label("Run this Tripper to see its results", p)).center(Length::Fill).into(),
     };
     if narrow {
         return column![head, right].into();
     }
     column![
         head,
-        row![scrollable(side).width(SIDE_W).height(Length::Fill), kit::vrule(p.line_strong), right]
-            .height(Length::Fill)
+        row![container(viewport(side, p)).width(SIDE_W), kit::vrule(p.line_strong), right].height(Length::Fill)
     ]
     .into()
 }
 
-fn input<'a>(label: &str, hint: &str, value: &str, f: Field, p: &'static Palette) -> El<'a, Msg> {
+fn feedback<'a>(message: &str, p: &'static Palette) -> El<'a, Msg> {
+    row![
+        kit::icon(kit::Icon::Info, 16., p.danger),
+        text(message.to_owned())
+            .font(theme::ui())
+            .size(15)
+            .color(p.text)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .width(Length::Fill)
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn input<'a>(label: &str, hint: &str, value: &str, f: Field, issue: Option<&str>, p: &'static Palette) -> El<'a, Msg> {
+    let id = match f {
+        Field::Name => "trip-name",
+        Field::Schedule => "trip-schedule",
+        Field::Description => "trip-description",
+        Field::Tools => "trip-tools",
+    };
+    let invalid = issue.is_some();
     let field = text_input(hint, value)
+        .id(id)
         .on_input(move |v| Msg::Set(f.clone(), v))
         .font(theme::ui())
         .size(theme::T_BODY)
-        .padding(Padding::from([10, 12]))
-        .style(move |_, _| text_input::Style {
-            background: Background::Color(p.inset),
-            border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-            icon: p.muted,
-            placeholder: p.dim,
-            value: p.text,
-            selection: Color { a: 0.35, ..p.signal },
+        .padding(Padding::from([10, 1]))
+        .style(move |_, status| {
+            let mut style = kit::field_style(p, status);
+            if invalid {
+                style.background = kit::field_line(p.danger, true, 38.);
+            }
+            style
         });
-    column![kit::label(label, p), field].spacing(8).into()
+    let mut body = column![field].width(Length::Fill);
+    if id == "trip-name" || id == "trip-schedule" {
+        let cue = match issue {
+            Some(reason) => feedback(reason, p),
+            None => Space::new().into(),
+        };
+        body = body.push(row![Space::new().height(26), container(cue).padding(Padding { top: 5., ..Padding::ZERO })]);
+    }
+    if label.is_empty() { body.into() } else { form_row(label, body, p) }
+}
+
+fn form_row<'a>(title: &str, control: impl Into<El<'a, Msg>>, p: &'static Palette) -> El<'a, Msg> {
+    let mut label = row![text(title.to_owned()).size(14).font(theme::ui_bold()).color(p.text)]
+        .align_y(Alignment::Center)
+        .spacing(8);
+    if matches!(title, "Name" | "Instructions") {
+        label = label.push(text("Required").size(13).font(theme::ui()).color(p.dim));
+    }
+    if kit::compact() {
+        column![label.wrap(), control.into()].spacing(3).width(Length::Fill).into()
+    } else {
+        row![
+            container(label.wrap()).width(158).padding(Padding { top: 10., ..Padding::ZERO }),
+            container(control).width(Length::Fill)
+        ]
+        .spacing(16)
+        .width(Length::Fill)
+        .into()
+    }
 }
 
 fn form<'a>(a: &'a App, d: &'a Draft, p: &'static Palette) -> El<'a, Msg> {
-    let title = if d.id.is_empty() { "Create agent" } else { "Edit agent" };
-    let head = header(title, if d.id.is_empty() { String::new() } else { d.id.to_uppercase() }, true, a, p);
+    let title = if d.id.is_empty() { "New Tripper" } else { "Edit Tripper" };
+    let head = header(title, String::new(), true, a, p);
     let presets = ["", "every 2m", "every 1h", "daily 09:00", "weekdays 08:30"].map(|s| {
-        let label = if s.is_empty() { "By hand" } else { s };
+        let label = match s {
+            "" => "Manual",
+            "every 2m" => "Every 2 min",
+            "every 1h" => "Hourly",
+            "daily 09:00" => "Daily at 9",
+            "weekdays 08:30" => "Weekdays at 8:30",
+            _ => s,
+        };
         let on = d.schedule.trim() == s;
         kit::key(label, if on { Key::Solid } else { Key::Ghost }, Some(Msg::Set(Field::Schedule, s.into())), p)
     });
-    let schedule_ok = trippers::parse_schedule(&d.schedule);
+    let name_issue =
+        (d.invalid == Some("trip-name") && d.name.trim().is_empty()).then_some("Give your Tripper a name.");
+    let schedule_issue = trippers::parse_schedule(&d.schedule).err().filter(|_| d.invalid == Some("trip-schedule"));
+    let missing_prompt = d.invalid == Some("trip-instructions") && d.prompt.text().trim().is_empty();
     let prompt = text_editor(&d.prompt)
+        .id("trip-instructions")
         .on_action(Msg::Prompt)
-        .placeholder("What it does, step by step. It runs on its own, so say what to report.")
+        .placeholder(if missing_prompt {
+            "Describe what this Tripper should do."
+        } else {
+            "What should this Tripper do and report?"
+        })
         .font(theme::ui())
         .size(theme::T_BODY)
-        .height(220)
-        .padding(12)
-        .style(move |_, _| text_editor::Style {
-            background: Background::Color(p.inset),
-            border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-            placeholder: p.dim,
+        .height(150)
+        .padding(Padding::from([10, 1]))
+        .style(move |_, status| text_editor::Style {
+            background: if missing_prompt {
+                kit::field_line(p.danger, true, 150.)
+            } else {
+                kit::writing_line(
+                    p,
+                    matches!(status, text_editor::Status::Focused { .. }),
+                    matches!(status, text_editor::Status::Hovered),
+                    150.,
+                )
+            },
+            border: Border::default(),
+            placeholder: if missing_prompt { p.danger } else { p.dim },
             value: p.text,
             selection: Color { a: 0.35, ..p.signal },
         });
-    let preview_id = if d.id.is_empty() { format!("{}-preview", d.name) } else { d.id.clone() };
+
+    let instructions = prompt;
+    let name = input(
+        "Name",
+        if name_issue.is_some() { "" } else { "e.g. Morning brief" },
+        &d.name,
+        Field::Name,
+        name_issue,
+        p,
+    );
+    let name = if d.id.is_empty() {
+        name
+    } else {
+        row![name, badge(&d.name, &d.id, 36., p)].spacing(16).align_y(Alignment::Center).into()
+    };
     let left = column![
-        input("Name", "Morning brief", &d.name, Field::Name, p),
-        input("Description", "One line: what it is for", &d.description, Field::Description, p),
-        column![
-            kit::label("Schedule", p),
-            row(presets).spacing(6).wrap(),
-            input(
-                "",
-                "by hand · every 2m · daily 09:00 · weekdays 08:30 · cron 0 9 * * 1-5 · when battery<20",
-                &d.schedule,
-                Field::Schedule,
-                p
-            ),
-            match &schedule_ok {
-                Ok(_) => kit::label_c(trippers::describe_schedule(&d.schedule), p.spark),
-                Err(e) => kit::label_c(e, p.signal),
-            },
-        ]
-        .spacing(8),
-        input("Tools", "blank: every tool · or e.g. web_search web_read spawn_agent", &d.tools, Field::Tools, p),
-        column![kit::label("Instructions", p), prompt].spacing(8),
-        row![
-            kit::key("Save", Key::Signal, Some(Msg::Save), p),
-            kit::key("Cancel", Key::Ghost, Some(Msg::Cancel), p),
-            kit::label_c(&d.error, p.signal),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+        name,
+        input("Description", "What does it do?", &d.description, Field::Description, None, p),
+        Space::new().height(22),
+        form_row(
+            "Schedule",
+            column![
+                row(presets).spacing(6).wrap(),
+                input(
+                    "",
+                    "Custom schedule, e.g. daily 09:00",
+                    &d.schedule,
+                    Field::Schedule,
+                    schedule_issue.as_deref(),
+                    p
+                ),
+            ]
+            .spacing(8),
+            p
+        ),
+        input("Tools", "All tools if blank", &d.tools, Field::Tools, None, p),
+        Space::new().height(22),
+        form_row("Instructions", instructions, p),
     ]
-    .spacing(20)
-    .max_width(720);
-    if kit::compact() {
-        return column![head, scrollable(container(left).padding(16)).height(Length::Fill)].into();
-    }
-    let preview = column![
-        kit::label("Badge", p),
-        badge(&preview_id, 168.0, p),
-        kit::label_c(if d.id.is_empty() { "Drawn from its id when saved" } else { "Drawn from its id" }, p.dim),
-    ]
-    .spacing(12);
-    column![head, scrollable(row![left, preview].spacing(48).padding(Padding::from([24, 28]))).height(Length::Fill)]
-        .into()
+    .spacing(0)
+    .width(Length::Fill);
+    let inset = if kit::compact() { 16 } else { 26 };
+    let fields = container(left).padding(Padding { top: 20., bottom: 24., left: inset as f32, right: inset as f32 });
+    let body = edge(kit::scroll(fields).id("trip-form").width(Length::Fill).height(Length::Fill).into(), p);
+    let form = container(column![head, body]).width(Length::Fill).max_width(828);
+    container(form).center_x(Length::Fill).into()
 }
 
 fn view(a: &App) -> El<'_, Msg> {
     let p = a.mode.palette();
+    kit::frame("Trippers", kit::Icon::Trippers, app_content(a), Msg::Win, p)
+}
+
+fn app_content(a: &App) -> El<'_, Msg> {
+    let p = a.mode.palette();
     let body = iced::widget::responsive(move |size| {
         if kit::is_tiny(size) {
-            return kit::tiny(kit::Icon::Spark, "Trippers", Msg::Win, p);
+            return kit::tiny(kit::Icon::Trippers, "Trippers", Msg::Win, p);
         }
-        kit::set_layout(size.width < 940.0, size.width < 940.0);
-        let inner = match (&a.draft, &a.page) {
+        let compact = size.width < if a.draft.is_some() { 780. } else { 940. };
+        kit::set_layout(compact, compact);
+        match (&a.draft, &a.page) {
             (Some(d), _) => form(a, d, p),
             (None, Some(pg)) => page(a, pg, p),
             _ => grid(a, p),
-        };
-        if kit::compact() {
-            column![container(kit::label("Trippers", p)).padding(Padding::from([9, 12])), inner].into()
-        } else {
-            inner
         }
     });
     container(body)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() })
+        .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })
         .into()
 }

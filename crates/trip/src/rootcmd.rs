@@ -116,7 +116,7 @@ pub fn argv(r: &Request) -> Option<(&'static str, Vec<String>)> {
         Request::Service(n, a) => Some(("/sbin/rc-service", vec![n.clone(), a.clone()])),
         Request::Reboot => Some(("/sbin/reboot", vec![])),
         Request::Poweroff => Some(("/sbin/poweroff", vec![])),
-        Request::Suspend => Some(("/usr/sbin/zzz", vec![])),
+        Request::Suspend => Some(("/usr/share/acpid/zzz", vec![])),
         Request::Help => None,
     }
 }

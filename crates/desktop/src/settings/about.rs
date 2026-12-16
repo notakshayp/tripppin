@@ -111,7 +111,7 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             s.debug = trip::diag::refresh() > 0;
         }
         Msg::Export => {
-            s.export = Some("writing...".into());
+            s.export = Some("Writing…".into());
             return work(export).map(Msg::Exported);
         }
         Msg::Exported(r) => s.export = Some(r.unwrap_or_else(|e| format!("failed: {e}"))),
@@ -121,7 +121,7 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
 
 pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let d = &s.data;
-    let unknown = if s.loaded { "unavailable here" } else { "reading..." };
+    let unknown = if s.loaded { "Unavailable here" } else { "Reading…" };
     let v = |o: &Option<String>| ui::value(o.as_deref().unwrap_or(unknown), p);
     let gpus: El<'_, Msg> = if d.gpus.is_empty() {
         ui::value(unknown, p)
@@ -131,13 +131,32 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     ui::page(
         "",
         vec![
-            ui::spec("Device", ui::value(if s.loaded { d.host.as_str() } else { unknown }, p), p),
-            ui::spec("Processor", v(&d.cpu), p),
-            ui::spec("Memory", v(&d.memory), p),
-            ui::spec("Graphics", gpus, p),
-            ui::spec("Storage", v(&d.disk), p),
-            ui::spec("Kernel", ui::value(if d.kernel.is_empty() { unknown } else { d.kernel.as_str() }, p), p),
-            ui::spec("Versions", ui::table(d.versions.iter().map(|x| ui::value(x, p)).collect(), p), p),
+            ui::block(
+                "System information",
+                ui::table(
+                    vec![
+                        ui::setting("Device", "", ui::value(if s.loaded { d.host.as_str() } else { unknown }, p), p),
+                        ui::setting("Processor", "", v(&d.cpu), p),
+                        ui::setting("Memory", "", v(&d.memory), p),
+                        ui::setting("Graphics", "", gpus, p),
+                        ui::setting("Storage", "", v(&d.disk), p),
+                        ui::setting(
+                            "Kernel",
+                            "",
+                            ui::value(if d.kernel.is_empty() { unknown } else { d.kernel.as_str() }, p),
+                            p,
+                        ),
+                        ui::setting(
+                            "Versions",
+                            "",
+                            ui::table(d.versions.iter().map(|x| ui::value(x, p)).collect(), p),
+                            p,
+                        ),
+                    ],
+                    p,
+                ),
+                p,
+            ),
             ui::spec(
                 "Debug log",
                 ui::line(vec![
@@ -153,10 +172,10 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
                         Icon::Download,
                         "Export diagnostics",
                         Key::Ghost,
-                        s.export.as_deref().is_none_or(|e| e != "writing...").then_some(Msg::Export),
+                        s.export.as_deref().is_none_or(|e| e != "Writing…").then_some(Msg::Export),
                         p,
                     ),
-                    ui::muted(s.export.as_deref().unwrap_or("redacted logs and settings, no keys"), p),
+                    ui::muted(s.export.as_deref().unwrap_or("Redacted logs and settings, no keys"), p),
                 ]),
                 p,
             ),

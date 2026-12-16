@@ -4,10 +4,9 @@
 use super::ui::{self, work};
 use crate::kit::{self, El};
 use crate::theme::Palette;
-use iced::widget::row;
-use iced::{Alignment, Task};
+use iced::Task;
 
-pub const GAPS: [u32; 4] = [0, 4, 8, 16];
+pub const GAPS: [u32; 5] = [0, 4, 8, 16, 24];
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Cfg {
@@ -22,7 +21,7 @@ pub struct Cfg {
     pub gaps: u32,
     #[serde(default = "yes")]
     pub focus_follows_mouse: bool,
-    #[serde(default = "yes")]
+    #[serde(default)]
     pub dock: bool,
     /// Screen scale (Display page).
     #[serde(default = "one")]
@@ -51,7 +50,7 @@ fn yes() -> bool {
     true
 }
 fn gap() -> u32 {
-    8
+    24
 }
 fn one() -> f32 {
     1.0
@@ -63,9 +62,9 @@ impl Default for Cfg {
             auto_tile: true,
             manual_split: false,
             snap: Snap::default(),
-            gaps: 8,
+            gaps: 24,
             focus_follows_mouse: true,
-            dock: true,
+            dock: false,
             scale: 1.0,
         }
     }
@@ -149,7 +148,7 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
     s.cfg.save();
     super::persist::write();
     s.msg = "saved".into();
-    let gaps_out = s.cfg.gaps;
+    let gaps_out = 0;
     match apply {
         Some((k, v)) => work(move || {
             let r = ui::hypr(k, &v).and_then(|()| {
@@ -167,9 +166,6 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
 
 pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let c = s.cfg;
-    let on = |b: bool, word: &'static str, m: Msg| {
-        row![kit::toggle(b, m, p), ui::value(word, p)].spacing(14).align_y(Alignment::Center)
-    };
     let mode = if !c.auto_tile {
         2
     } else if c.manual_split {
@@ -177,38 +173,38 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     } else {
         0
     };
-    let placement = iced::widget::column![
-        kit::segmented(&["Auto", "Manual", "Float"], mode, Msg::Placement, p),
-        ui::muted(
-            [
-                "Extra windows move to the next desktop when space runs out.",
-                "Point near the edge to split there. Keep all tiles on this desktop.",
-                "New windows float. Use Super + T to tile a window."
-            ][mode],
-            p
-        )
-    ]
-    .spacing(8);
-    let snap = iced::widget::column![
-        kit::segmented(&["Precise", "Balanced", "Wide"], c.snap as usize, Msg::Snap, p),
-        ui::muted("Drag the window grip to an edge to split, or to the centre to swap.", p)
-    ]
-    .spacing(8);
+    let placement = [
+        "Move extra windows to the next desktop.",
+        "Choose where to split each new tile.",
+        "Use Super + T to tile a floating window.",
+    ][mode];
     let idx = GAPS.iter().position(|g| *g == c.gaps).unwrap_or(2);
-    let gaps = row![kit::segmented(&["0", "4", "8", "16"], idx, Msg::Gaps, p), ui::muted("px between windows", p),]
-        .spacing(16)
-        .align_y(Alignment::Center);
-    ui::page(
-        &s.msg,
+    let settings = ui::table(
         vec![
-            ui::spec("New windows", placement, p),
-            ui::spec("Snap zones", snap, p),
-            ui::spec("Gaps", gaps, p),
-            ui::spec("Focus", on(c.focus_follows_mouse, "focus follows the pointer", Msg::Focus), p),
-            ui::spec("Dock", on(c.dock, "shown at the bottom", Msg::Dock), p),
+            ui::setting(
+                "New windows",
+                placement,
+                ui::segments(&["Auto", "Manual", "Float"], mode, Msg::Placement, p),
+                p,
+            ),
+            ui::setting(
+                "Snap zones",
+                "Drag to a tile edge to split or to its centre to swap.",
+                ui::segments(&["Precise", "Balanced", "Wide"], c.snap as usize, Msg::Snap, p),
+                p,
+            ),
+            ui::setting(
+                "Window gap",
+                "Pixels between tiles",
+                ui::segments(&["0", "4", "8", "16", "24"], idx, Msg::Gaps, p),
+                p,
+            ),
+            ui::setting("Focus follows pointer", "", kit::toggle(c.focus_follows_mouse, Msg::Focus, p), p),
+            ui::setting("Desktop dock", "", kit::toggle(c.dock, Msg::Dock, p), p),
         ],
         p,
-    )
+    );
+    ui::page(&s.msg, vec![settings], p)
 }
 
 #[cfg(test)]
@@ -219,6 +215,6 @@ mod tests {
     fn missing_fields_take_defaults() {
         let c: Cfg = serde_json::from_str(r#"{"gaps":4}"#).unwrap();
         assert_eq!(c, Cfg { gaps: 4, ..Cfg::default() });
-        assert!(c.auto_tile && c.dock && c.focus_follows_mouse);
+        assert!(c.auto_tile && !c.dock && c.focus_follows_mouse);
     }
 }

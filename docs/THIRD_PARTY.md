@@ -460,7 +460,7 @@ Regenerate with `cargo run --locked -q -p trip --example inventory > docs/THIRD_
 | serde_json | 1.0.157 | MIT OR Apache-2.0 | registry+https://github.com/rust-lang/crates.io-index |
 | serde_repr | 0.1.21 | MIT OR Apache-2.0 | registry+https://github.com/rust-lang/crates.io-index |
 | serde_spanned | 1.1.3 | MIT OR Apache-2.0 | registry+https://github.com/rust-lang/crates.io-index |
-| sessionlockev | 0.19.1 | MIT | registry+https://github.com/rust-lang/crates.io-index |
+| sessionlockev | 0.19.1 | MIT | Workspace or vendored source |
 | sha2 | 0.11.3 | MIT OR Apache-2.0 | registry+https://github.com/rust-lang/crates.io-index |
 | shlex | 1.3.0 | MIT OR Apache-2.0 | registry+https://github.com/rust-lang/crates.io-index |
 | shlex | 2.0.1 | MIT OR Apache-2.0 | registry+https://github.com/rust-lang/crates.io-index |

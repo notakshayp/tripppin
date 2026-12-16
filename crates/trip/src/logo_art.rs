@@ -34,7 +34,9 @@ impl Theme {
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
             .unwrap_or_default();
         let light = v["mode"].as_str() == Some("light");
-        let signal = v["signal"].as_u64().map_or(0, |i| (i as usize).min(crate::idle::SIGNALS.len() - 1));
+        let signal = v["signal"]
+            .as_u64()
+            .map_or(crate::idle::DEFAULT_SIGNAL, |i| (i as usize).min(crate::idle::SIGNALS.len() - 1));
         Theme::new(light, signal)
     }
 
@@ -47,9 +49,9 @@ impl Theme {
         // On paper a bright accent washes out: deepen it (spark green becomes about #1f6b45).
         let green = if light { mix(rgb(accent), (0.0, 0.0, 0.0), 0.55) } else { rgb(accent) };
         let (bg, ink, dim) = if light {
-            (rgb(0xe6e3dc), rgb(0x121212), rgb(0x5f5c56))
+            (rgb(0xeeede7), rgb(0x121212), rgb(0x5f5c56))
         } else {
-            (rgb(0x101010), rgb(0xe8e4dc), rgb(0x8f8c85))
+            (rgb(0x131514), rgb(0xe8e4dc), rgb(0x8f8c85))
         };
         // The tint moves away from the page: lighter on dark, deeper on paper.
         let glow = mix(green, if light { (0.0, 0.0, 0.0) } else { (255.0, 255.0, 255.0) }, 0.55);

@@ -4,22 +4,23 @@
 //! and Settings trigger); this shell only needs to open Ask in widget mode.
 
 use crate::kit::{self, El};
-use crate::theme::Palette;
+use crate::theme::{Desk, Palette};
 use iced::mouse;
 use iced::widget::canvas::{self, Path, Stroke};
 use iced::widget::container;
-use iced::{Alignment, Background, Border, Color, Length, Padding, Point, Rectangle, Size};
+use iced::{Alignment, Background, Color, Length, Point, Rectangle, Size};
 
 #[derive(Clone, Debug)]
 pub enum Msg {
     /// The + key: the shell opens Ask in widget mode.
     Add,
+    Ask,
     Edit,
     /// The wheel turned over the empty desktop: scroll the widgets by this many pixels.
     Scroll(i32),
 }
 
-/// The widget screen: the chosen ground (a still dot grid, or the topography at `topo` seconds)
+/// The widget screen: the chosen ground (plain, dots, or topography)
 /// that scrolls with the widgets, and the + key. Empty while windows cover the desktop, so the
 /// wallpaper shows around them.
 pub fn view<'a>(
@@ -27,18 +28,50 @@ pub fn view<'a>(
     scroll: i32,
     covered: bool,
     cache: &'a canvas::Cache,
-    topo: Option<f32>,
+    style: Desk,
+    ask_progress: f32,
 ) -> El<'a, Msg> {
     if covered {
         return iced::widget::Space::new().into();
     }
-    let ground: El<'a, Msg> = match topo {
-        Some(secs) => iced::widget::canvas(Topo { p, scroll, secs }).width(Length::Fill).height(Length::Fill).into(),
-        None => iced::widget::canvas(Blueprint { p, scroll, cache }).width(Length::Fill).height(Length::Fill).into(),
+    let ground: El<'a, Msg> = match style {
+        Desk::Plain => container(iced::widget::Space::new())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() })
+            .into(),
+        Desk::Dots => {
+            iced::widget::canvas(Blueprint { p, scroll, cache }).width(Length::Fill).height(Length::Fill).into()
+        }
+        Desk::Topography => {
+            iced::widget::canvas(Topo { p, scroll, cache }).width(Length::Fill).height(Length::Fill).into()
+        }
     };
-    let top = iced::widget::stack![ground, add_key(p)];
+    let prompt = iced::widget::button(
+        iced::widget::row![
+            kit::icon(kit::Icon::Ask, 20., p.signal),
+            iced::widget::text("Ask…").font(crate::theme::ui()).size(16).color(p.text),
+            iced::widget::Space::new().width(Length::Fill),
+            iced::widget::text("Super + Space").font(crate::theme::ui()).size(14).color(p.muted),
+            kit::icon(kit::Icon::Up, 17., p.signal)
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    )
+    .padding([13. + 9. * ask_progress, 18.])
+    .width(Length::Fill)
+    .style(move |_, _| iced::widget::button::Style { background: None, text_color: p.text, ..Default::default() })
+    .on_press(Msg::Ask);
+    let ask = container(container(prompt).max_width(420. + 120. * ask_progress))
+        .center_x(Length::Fill)
+        .align_bottom(Length::Fill)
+        .padding([48, 20]);
+    // Widgets scroll independently of the background surface. Keep the fixed
+    // Ask control clear while the canvas moves through its reserved rows.
+    let top: El<'a, Msg> = if scroll == 0 { iced::widget::stack![ground, ask].into() } else { ground };
     iced::widget::mouse_area(top)
         .on_right_press(Msg::Edit)
+        .on_middle_press(Msg::Add)
         .on_scroll(|d| Msg::Scroll(-crate::widgets::scroll_px(d)))
         .into()
 }
@@ -75,7 +108,7 @@ impl canvas::Program<Msg> for Blueprint<'_> {
             let cross = Stroke::default().with_color(Color { a: 0.8, ..self.p.line_strong }).with_width(1.0);
             for r in 0..rows {
                 for c in 0..cols {
-                    let (x, y) = (c as f32 * STEP, r as f32 * STEP - off);
+                    let (x, y) = ((c as f32 * STEP).round(), (r as f32 * STEP - off).round());
                     if c % CROSS_EVERY == 0 && (r + first_row).rem_euclid(CROSS_EVERY) == 0 {
                         f.stroke(&Path::line(Point::new(x - 3.0, y), Point::new(x + 3.0, y)), cross);
                         f.stroke(&Path::line(Point::new(x, y - 3.0), Point::new(x, y + 3.0)), cross);
@@ -90,8 +123,6 @@ impl canvas::Program<Msg> for Blueprint<'_> {
 
 // ---- topography ---------------------------------------------------------------------------
 
-/// Frames a second while the terrain changes. It changes slowly, so this is smooth.
-pub const FPS: u64 = 8;
 /// The sampling grid, in logical pixels; contours are interpolated between samples.
 const SAMPLE: f32 = 20.0;
 /// The terrain repeats every this many pixels down the canvas, so it scrolls forever.
@@ -199,13 +230,13 @@ pub fn contours(w: f32, h: f32, scroll: i32, t: f32) -> Vec<Vec<(Point, Point)>>
 }
 
 /// The topography: thin contour lines in the grid colours, one level faintly in the accent.
-struct Topo {
+struct Topo<'a> {
     p: &'static Palette,
     scroll: i32,
-    secs: f32,
+    cache: &'a canvas::Cache,
 }
 
-impl canvas::Program<Msg> for Topo {
+impl canvas::Program<Msg> for Topo<'_> {
     type State = ();
 
     fn draw(
@@ -217,59 +248,30 @@ impl canvas::Program<Msg> for Topo {
         _: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let p = self.p;
-        let mut f = canvas::Frame::new(renderer, bounds.size());
-        f.fill_rectangle(Point::ORIGIN, bounds.size(), p.ground);
-        for (k, segs) in contours(bounds.width, bounds.height, self.scroll, self.secs).iter().enumerate() {
-            if segs.is_empty() {
-                continue;
-            }
-            let colour = match k {
-                ACCENT => Color { a: 0.45, ..p.signal },
-                0 | 9 => Color { a: 0.9, ..p.line_strong },
-                _ => Color { a: 0.85, ..p.line },
-            };
-            let path = Path::new(|b| {
-                for &(a, z) in segs {
-                    b.move_to(a);
-                    b.line_to(z);
+        vec![self.cache.draw(renderer, bounds.size(), |f| {
+            f.fill_rectangle(Point::ORIGIN, bounds.size(), p.ground);
+            for (k, segs) in contours(bounds.width, bounds.height, self.scroll, 0.0).iter().enumerate() {
+                if segs.is_empty() {
+                    continue;
                 }
-            });
-            f.stroke(&path, Stroke::default().with_color(colour).with_width(1.0));
-        }
-        vec![f.into_geometry()]
+                let colour = match k {
+                    ACCENT => Color { a: 0.35, ..p.signal },
+                    0 | 9 => Color { a: 0.65, ..p.line_strong },
+                    _ => Color { a: 0.65, ..p.line },
+                };
+                let path = Path::new(|b| {
+                    for &(a, z) in segs {
+                        b.move_to(a);
+                        b.line_to(z);
+                    }
+                });
+                f.stroke(&path, Stroke::default().with_color(colour).with_width(1.25));
+            }
+        })]
     }
 }
 
 /// The + key at the top right of the widget area: asks for a new widget.
-fn add_key<'a>(p: &'static Palette) -> El<'a, Msg> {
-    let key = iced::widget::button(
-        container(kit::mono("+", 18.0, p.text))
-            .width(30)
-            .height(30)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
-    )
-    .padding(0)
-    .style(move |_, st| iced::widget::button::Style {
-        background: Some(Background::Color(if matches!(st, iced::widget::button::Status::Hovered) {
-            p.raised
-        } else {
-            p.panel
-        })),
-        text_color: p.text,
-        border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-        ..Default::default()
-    })
-    .on_press(Msg::Add);
-    let edit = kit::key("Edit widgets", kit::Key::Ghost, Some(Msg::Edit), p);
-    container(iced::widget::row![edit, key].spacing(6).align_y(Alignment::Center))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::End)
-        .padding(Padding { top: 48.0, right: 16.0, ..Padding::ZERO })
-        .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,7 +283,7 @@ mod tests {
         assert!(a.iter().map(Vec::len).sum::<usize>() > 200, "there are lines to draw");
         // A twelfth of a second later the heights barely move.
         let hills: Vec<_> = (0..HILLS).map(|i| hill(i, 100.0, 1920.0)).collect();
-        let later: Vec<_> = (0..HILLS).map(|i| hill(i, 100.0 + 1.0 / FPS as f32, 1920.0)).collect();
+        let later: Vec<_> = (0..HILLS).map(|i| hill(i, 100.0 + 0.25, 1920.0)).collect();
         for (x, y) in [(300.0, 200.0), (960.0, 540.0), (1500.0, 900.0)] {
             assert!((height(&hills, x, y) - height(&later, x, y)).abs() < 0.02);
         }

@@ -6,11 +6,16 @@ use super::ui::{self, Dl, work};
 use crate::kit::{self, El, Icon, Key};
 use crate::picker;
 use crate::theme::Palette;
-use iced::widget::{column, row, text};
-use iced::{Alignment, Length, Task};
+use iced::widget::{Space, column, container, row, text};
+use iced::{Alignment, Length, Padding, Task};
 use trip::models::{self, LocalModel};
 use trip::providers::{self, PROVIDERS, Provider, RemoteModel};
 use trip::{model, web};
+
+/// Keep action names visible when the settings pane is narrow.
+fn action<'a>(icon: Icon, label: &str, kind: Key, on: Option<Msg>, p: &'static Palette) -> El<'a, Msg> {
+    kit::ikey(icon, label, kind, on, p)
+}
 
 const SEARCH: [(&str, &str); 4] =
     [("", "DuckDuckGo"), ("brave", "Brave"), ("searxng", "SearXNG"), ("tavily", "Tavily")];
@@ -66,6 +71,8 @@ pub struct State {
     search: web::SearchConfig,
     /// Key fields show their text (secure when false).
     reveal: bool,
+    search_reveal: bool,
+    manage: bool,
     /// The picked provider's models, and the search over them.
     models: Vec<RemoteModel>,
     listing: bool,
@@ -116,9 +123,16 @@ pub enum Msg {
     Paste(Slot),
     Pasted(Slot, Option<String>),
     Reveal,
+    RevealSearch,
+    Manage,
 }
 
 impl State {
+    pub fn conceal_keys(&mut self) {
+        self.reveal = false;
+        self.search_reveal = false;
+        self.manage = false;
+    }
     pub fn busy(&self) -> bool {
         self.dl.is_some()
     }
@@ -165,6 +179,17 @@ fn load() -> Data {
 
 pub fn open() -> Task<Msg> {
     work(load).map(Msg::Loaded)
+}
+
+/// Open the model controls on the source currently in use.
+/// Loading also selects the active cloud provider and fetches its model list.
+pub fn select_models(s: &mut State) -> Task<Msg> {
+    s.tab = if model::endpoint().is_some() { Tab::Cloud } else { Tab::Local };
+    s.tab_set = true;
+    s.pick = None;
+    s.models.clear();
+    s.query.clear();
+    open()
 }
 
 fn tier(s: &State, id: &str) -> Option<hwdetect::Tier> {
@@ -243,6 +268,7 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
             Task::batch(tasks)
         }
         Msg::Tab(i) => {
+            s.conceal_keys();
             s.tab = if i == 1 { Tab::Cloud } else { Tab::Local };
             remember_tab(s.tab);
             Task::none()
@@ -317,6 +343,7 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
         }
         Msg::Provider(i) => {
             s.pick = Some(i);
+            s.conceal_keys();
             s.tested = None;
             s.models.clear();
             s.query.clear();
@@ -387,6 +414,15 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
                     Slot::Search => Msg::SearchKey(t),
                 },
             )
+        }
+        Msg::RevealSearch => {
+            s.search_reveal = !s.search_reveal;
+            Task::none()
+        }
+        Msg::Manage => {
+            s.manage = !s.manage;
+            s.reveal = false;
+            Task::none()
         }
         Msg::Reveal => {
             s.reveal = !s.reveal;
@@ -507,7 +543,7 @@ fn local_table<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         .iter()
         .map(|m| {
             let id = m.tier.id.clone();
-            let title = if m.recommended { format!("{} · recommended", m.tier.model) } else { m.tier.model.clone() };
+            let title = m.tier.model.clone();
             let sub = if m.tier.about.is_empty() { m.needs() } else { m.tier.about.clone() };
             let downloading = s.dl.as_ref().filter(|d| d.id == id);
             let state: El<'a, Msg> = match downloading {
@@ -515,34 +551,28 @@ fn local_table<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
                 None => ui::status(
                     m.active,
                     if m.active {
-                        "in use"
+                        "In use"
                     } else if m.installed {
-                        "ready"
+                        "Ready"
                     } else if m.partial.is_some() {
-                        "partial"
+                        "Partial"
                     } else {
-                        "not downloaded"
+                        "Not downloaded"
                     },
                     p,
                 ),
             };
-            let fit = row![
-                kit::led(if m.fits { p.spark } else { p.signal }, 8.0),
-                kit::mono(if m.fits { "FITS" } else { "TOO BIG" }, crate::theme::T_LABEL, p.muted)
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center);
             let mut keys: Vec<El<'a, Msg>> = Vec::new();
             let idle = !s.busy && s.dl.is_none();
             if downloading.is_some() {
-                keys.push(kit::ikey(Icon::Stop, "Pause", Key::Ghost, Some(Msg::Cancel), p));
+                keys.push(action(Icon::Stop, "Pause", Key::Ghost, Some(Msg::Cancel), p));
             } else if m.installed {
                 if !m.active {
-                    keys.push(kit::ikey(Icon::Check, "Use", Key::Solid, idle.then(|| Msg::Use(id.clone())), p));
+                    keys.push(action(Icon::Check, "Use", Key::Solid, idle.then(|| Msg::Use(id.clone())), p));
                 }
-                keys.push(kit::ikey(Icon::Trash, "Delete", Key::Ghost, idle.then(|| Msg::Delete(id.clone())), p));
+                keys.push(action(Icon::Trash, "Delete", Key::Ghost, idle.then(|| Msg::Delete(id.clone())), p));
             } else {
-                keys.push(kit::ikey(
+                keys.push(action(
                     Icon::Download,
                     if m.partial.is_some() { "Resume" } else { "Download" },
                     Key::Ghost,
@@ -550,27 +580,36 @@ fn local_table<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
                     p,
                 ));
                 if m.partial.is_some() {
-                    keys.push(kit::ikey(Icon::Trash, "Delete", Key::Ghost, idle.then(|| Msg::Delete(id.clone())), p));
+                    keys.push(action(Icon::Trash, "Delete", Key::Ghost, idle.then(|| Msg::Delete(id.clone())), p));
                 }
             }
-            let keys = row(keys).spacing(8);
-            if kit::stacked() {
-                column![
-                    ui::name(&title, &sub, p),
-                    row![ui::muted(ui::human(m.tier.size_bytes), p), fit].spacing(14),
-                    state,
-                    keys
-                ]
-                .spacing(8)
-                .into()
+            let fit = if m.fits { "" } else { " · Too large for this computer" };
+            let mut details = vec![ui::muted(format!("{}{fit}", ui::human(m.tier.size_bytes)), p)];
+            if m.installed || m.partial.is_some() || downloading.is_some() {
+                details.push(state);
+            }
+            let identity = row![
+                container(picker::model_mark(&title, 21.0, p)).center(32),
+                container(ui::name(&title, &sub, p)).width(Length::Fill)
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+            if m.recommended && !m.active {
+                details.push(text("Recommended").font(crate::theme::ui()).size(13).color(p.signal).into());
+            }
+            let info = column![
+                identity,
+                container(ui::wrap_row(details))
+                    .padding(Padding { left: if kit::stacked() { 0. } else { 42. }, ..Padding::ZERO })
+            ]
+            .spacing(6)
+            .width(Length::Fill);
+            if keys.is_empty() {
+                info.into()
+            } else if kit::stacked() || downloading.is_some() {
+                column![info, ui::wrap_row(keys)].spacing(6).into()
             } else {
-                ui::line(vec![
-                    ui::cell(ui::name(&title, &sub, p), Length::Fill),
-                    ui::cell(ui::muted(ui::human(m.tier.size_bytes), p), 70),
-                    ui::cell(fit, 80),
-                    ui::cell(state, 260),
-                    keys.into(),
-                ])
+                row![info, ui::wrap_row(keys)].align_y(Alignment::Center).spacing(16).into()
             }
         })
         .collect();
@@ -579,12 +618,12 @@ fn local_table<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             .data
             .error
             .clone()
-            .unwrap_or_else(|| if s.loaded { "no models listed".into() } else { "reading...".into() });
+            .unwrap_or_else(|| if s.loaded { "No models listed".into() } else { "Reading…".into() });
         return ui::muted(why, p);
     }
     let mut c = column![ui::table(lines, p)].spacing(10);
     if s.dl.is_some() {
-        c = c.push(ui::muted("a download is running: pause it to switch or delete models (it resumes later)", p));
+        c = c.push(ui::muted("Pause the download to switch or delete models. You can resume it later.", p));
     }
     let idle = !s.busy && s.dl.is_none();
     let importing = s.dl.as_ref().filter(|d| d.id == "import");
@@ -598,7 +637,7 @@ fn local_table<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             Some(Msg::Import(s.import_path.clone())),
             p,
         ),
-        kit::ikey(
+        action(
             Icon::Download,
             "Import",
             Key::Ghost,
@@ -607,15 +646,14 @@ fn local_table<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         ),
     ]));
     if let Some(d) = importing {
-        c = c.push(
-            row![ui::progress(d, p), kit::ikey(Icon::Stop, "Cancel", Key::Ghost, Some(Msg::Cancel), p)].spacing(10),
-        );
+        c = c
+            .push(row![ui::progress(d, p), action(Icon::Stop, "Cancel", Key::Ghost, Some(Msg::Cancel), p)].spacing(10));
     }
     for f in &s.data.found {
         c = c.push(
             row![
                 ui::muted(f.clone(), p),
-                kit::ikey(Icon::Download, "Import", Key::Ghost, idle.then(|| Msg::Import(f.clone())), p)
+                action(Icon::Download, "Import", Key::Ghost, idle.then(|| Msg::Import(f.clone())), p)
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -637,10 +675,10 @@ fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             };
             let using = using_id == Some(pr.id);
             let chosen = s.pick == Some(i);
-            let open = kit::ikey(
+            let open = action(
                 Icon::Forward,
                 if chosen {
-                    "Chosen"
+                    "Details"
                 } else if on {
                     "Models"
                 } else {
@@ -653,30 +691,32 @@ fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             let state = ui::status(
                 using,
                 if using {
-                    "in use"
+                    "In use"
                 } else if on {
-                    "connected"
+                    "Connected"
                 } else {
-                    "no key"
+                    "No key"
                 },
                 p,
             );
+            let description = format!("{} · {}", pr.about, pr.tag.label());
+            let identity = row![
+                container(picker::provider_mark(pr.id, 23., p)).width(30),
+                container(ui::name(pr.name, &description, p)).width(Length::Fill),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
             if kit::stacked() {
                 column![
-                    ui::name(pr.name, pr.about, p),
-                    ui::muted(pr.tag.label(), p),
-                    row![state, open].spacing(14).align_y(Alignment::Center)
+                    identity,
+                    row![state, Space::new().width(Length::Fill), open].spacing(10).align_y(Alignment::Center)
                 ]
-                .spacing(8)
+                .spacing(6)
+                .width(Length::Fill)
                 .into()
             } else {
-                // Full-width row: name and note take what is left, the rest keep their size.
-                ui::line(vec![
-                    ui::cell(ui::name(pr.name, pr.about, p), Length::Fill),
-                    ui::cell(ui::muted(pr.tag.label(), p), Length::Shrink),
-                    ui::cell(state, 130),
-                    open,
-                ])
+                row![identity, state, open].spacing(16).align_y(Alignment::Center).width(Length::Fill).into()
             }
         })
         .collect();
@@ -687,85 +727,86 @@ fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         let url = pick_url(s);
         let is_connected = url.as_deref().is_some_and(|u| connected(s, u));
         let using = s.data.in_use.as_ref().filter(|u| Some(&u.url) == url.as_ref());
-        let mut detail = column![kit::label(pr.name, p)].spacing(10);
+        let mut detail = column![].spacing(10);
+        let mut top =
+            row![text(pr.name).font(crate::theme::ui_bold()).size(18).color(p.text), Space::new().width(Length::Fill)]
+                .align_y(Alignment::Center);
         if is_connected {
-            // "Key saved" is not enough: say whether it answers now, and give the switch.
-            let line: El<'a, Msg> = match using {
-                Some(u) => ui::wrap_row(vec![
-                    ui::status(true, "in use", p),
-                    ui::muted(
-                        format!("{} · {} context", kit::ellipsize(&u.model, 40), providers::context_label(u.context)),
-                        p,
-                    ),
-                    kit::ikey(Icon::Stop, "Stop using", Key::Ghost, (!s.busy).then_some(Msg::UseLocal), p),
-                ]),
-                None => ui::wrap_row(vec![
-                    ui::status(false, "key saved · not in use", p),
-                    kit::ikey(Icon::Check, "Use", Key::Signal, (!s.busy).then_some(Msg::UseSaved), p),
-                ]),
-            };
-            detail = detail.push(line);
+            top =
+                top.push(kit::key(if s.manage { "Done" } else { "Manage provider" }, Key::Ghost, Some(Msg::Manage), p));
         }
-        if !pr.keys.is_empty() {
-            detail = detail.push(
-                row![
-                    ui::muted("get a key", p),
-                    text(crate::theme::shown(pr.keys))
-                        .font(crate::theme::label_font())
-                        .size(crate::theme::T_LABEL)
-                        .color(p.text)
-                ]
-                .spacing(14)
-                .wrap(),
-            );
-        }
-        if pr.url.is_empty() {
+        detail = detail.push(top.wrap());
+        if is_connected && using.is_none() {
             detail = detail.push(ui::wrap_row(vec![
-                ui::field("http://192.168.1.20:8080/v1", &s.url, false, Msg::Url, None, p),
-                kit::ikey(Icon::Paste, "Paste", Key::Ghost, Some(Msg::Paste(Slot::Url)), p),
+                ui::muted("Key saved", p),
+                action(Icon::Check, "Use", Key::Signal, (!s.busy).then_some(Msg::UseSaved), p),
             ]));
         }
-        let go = ui::wrap_row(vec![
-            ui::field(
-                if pr.url.is_empty() {
-                    "key (if it needs one)"
-                } else if is_connected {
-                    "paste a new key to replace it"
-                } else {
-                    "paste the key"
-                },
-                &s.key,
-                !s.reveal,
-                Msg::Key,
-                Some(Msg::Test),
-                p,
-            ),
-            kit::ikey(Icon::Paste, "Paste", Key::Ghost, Some(Msg::Paste(Slot::Key)), p),
-            kit::ikey(Icon::Eye, if s.reveal { "Hide" } else { "Show" }, Key::Ghost, Some(Msg::Reveal), p),
-            kit::ikey(
-                Icon::Update,
-                if s.testing { "Testing..." } else { "Test" },
-                Key::Ghost,
-                (!s.testing).then_some(Msg::Test),
-                p,
-            ),
-            kit::ikey(Icon::Check, "Use key", Key::Signal, (s.tested.is_some() && !s.busy).then_some(Msg::UseCloud), p),
-        ]);
-        detail = detail.push(go);
-        if s.tested.is_none() && !s.testing && !is_connected {
-            detail = detail.push(ui::muted("test the key first; Use turns on once it works", p));
-        }
-        if !s.msg.is_empty() {
-            detail = detail.push(ui::note(&s.msg, p));
+        if !is_connected || s.manage {
+            if !pr.keys.is_empty() {
+                detail = detail.push(
+                    row![
+                        ui::muted("Get a key", p),
+                        text(crate::theme::shown(pr.keys))
+                            .font(crate::theme::label_font())
+                            .size(crate::theme::T_LABEL)
+                            .color(p.text)
+                    ]
+                    .spacing(14)
+                    .wrap(),
+                );
+            }
+            if pr.url.is_empty() {
+                detail = detail.push(ui::wrap_row(vec![
+                    ui::field("http://192.168.1.20:8080/v1", &s.url, false, Msg::Url, None, p),
+                    action(Icon::Paste, "Paste", Key::Ghost, Some(Msg::Paste(Slot::Url)), p),
+                ]));
+            }
+            let go = ui::wrap_row(vec![
+                ui::field(
+                    if pr.url.is_empty() {
+                        "key (if it needs one)"
+                    } else if is_connected {
+                        "Paste a new key to replace it"
+                    } else {
+                        "Paste the key"
+                    },
+                    &s.key,
+                    !s.reveal,
+                    Msg::Key,
+                    Some(Msg::Test),
+                    p,
+                ),
+                action(Icon::Paste, "Paste", Key::Ghost, Some(Msg::Paste(Slot::Key)), p),
+                action(Icon::Eye, if s.reveal { "Hide" } else { "Show" }, Key::Ghost, Some(Msg::Reveal), p),
+                action(
+                    Icon::Update,
+                    if s.testing { "Testing..." } else { "Test" },
+                    Key::Ghost,
+                    (!s.testing).then_some(Msg::Test),
+                    p,
+                ),
+                action(
+                    Icon::Check,
+                    "Use key",
+                    Key::Signal,
+                    (s.tested.is_some() && !s.busy).then_some(Msg::UseCloud),
+                    p,
+                ),
+            ]);
+            detail = detail.push(go);
+            if s.tested.is_none() && !s.testing && !is_connected {
+                detail = detail.push(ui::muted("Test the key to enable Use.", p));
+            }
         }
         if s.listing {
-            detail = detail.push(ui::muted("loading models...", p));
+            detail = detail.push(ui::muted("Loading models…", p));
         } else if !s.models.is_empty() {
             let current = using.map(|u| u.model.as_str()).unwrap_or("");
             detail = detail.push(
                 row![
                     ui::muted(format!("{} models", s.models.len()), p),
-                    kit::ikey(Icon::Update, "Refresh list", Key::Ghost, Some(Msg::Refresh), p)
+                    action(Icon::Update, "Refresh list", Key::Ghost, Some(Msg::Refresh), p)
                 ]
                 .spacing(14)
                 .align_y(Alignment::Center)
@@ -782,7 +823,7 @@ fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
                 p,
             ));
         }
-        c = c.push(kit::panel(detail.padding(14), p.inset, p.line));
+        c = c.push(detail);
     }
     c = c.push(table);
     c.into()
@@ -791,7 +832,7 @@ fn cloud<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
 /// The top line: what answers now, whether it works, and the way back to local.
 fn in_use<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     if !s.loaded {
-        return ui::muted("reading...", p);
+        return ui::muted("Reading…", p);
     }
     let (name, local) = &s.data.label;
     let mut c = column![].spacing(10);
@@ -804,16 +845,15 @@ fn in_use<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
             };
             let provider = if u.provider.is_empty() { name.as_str() } else { u.provider.as_str() };
             let words = format!(
-                "{provider} · {} · {} context · {} harness · cloud",
+                "{provider} · {} · {} context",
                 kit::ellipsize(&u.model, 32),
-                providers::context_label(u.context),
-                trip::model::tier_label().to_lowercase()
+                providers::context_label(u.context)
             );
             c = c.push(
                 row![
                     kit::led(led, 10.0),
-                    ui::value(words, p),
-                    kit::ikey(Icon::Stop, "Stop using", Key::Ghost, (!s.busy).then_some(Msg::UseLocal), p),
+                    text(words).font(crate::theme::ui_bold()).size(18).color(p.text),
+                    action(Icon::Stop, "Stop using", Key::Ghost, (!s.busy).then_some(Msg::UseLocal), p),
                 ]
                 .spacing(14)
                 .align_y(Alignment::Center)
@@ -825,12 +865,15 @@ fn in_use<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
         }
         None => {
             let ok = *local && name != "no model";
-            let words = if ok { format!("{name} · on this computer") } else { "no model yet".to_string() };
+            let words = if ok { format!("{name} · on this computer") } else { "No model yet".to_string() };
             c = c.push(
-                row![kit::led(if ok { p.spark } else { p.signal }, 10.0), ui::value(words, p)]
-                    .spacing(14)
-                    .align_y(Alignment::Center)
-                    .wrap(),
+                row![
+                    kit::led(if ok { p.spark } else { p.signal }, 10.0),
+                    text(words).font(crate::theme::ui_bold()).size(18).color(p.text)
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center)
+                .wrap(),
             );
         }
     }
@@ -839,31 +882,45 @@ fn in_use<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
 
 pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let cur = SEARCH.iter().position(|x| x.0 == s.search.provider).unwrap_or(0);
-    let mut search = column![kit::segmented(&SEARCH.map(|x| x.1), cur, Msg::Search, p)].spacing(12);
+    let mut search = column![ui::segments(&SEARCH.map(|x| x.1), cur, Msg::Search, p)].spacing(12);
     if cur != 0 {
-        let (hint, v) = if cur == 2 { ("your server's address", &s.search.url) } else { ("api key", &s.search.key) };
+        let (hint, v) = if cur == 2 { ("Server address", &s.search.url) } else { ("API key", &s.search.key) };
         search = search.push(ui::wrap_row(vec![
-            ui::field(hint, v, cur != 2 && !s.reveal, Msg::SearchKey, Some(Msg::SaveSearch), p),
-            kit::ikey(Icon::Paste, "Paste", Key::Ghost, Some(Msg::Paste(Slot::Search)), p),
-            kit::ikey(
+            ui::field(hint, v, cur != 2 && !s.search_reveal, Msg::SearchKey, Some(Msg::SaveSearch), p),
+            action(Icon::Paste, "Paste", Key::Ghost, Some(Msg::Paste(Slot::Search)), p),
+            action(
                 Icon::Eye,
-                if s.reveal { "Hide" } else { "Show" },
+                if s.search_reveal { "Hide" } else { "Show" },
                 Key::Ghost,
-                (cur != 2).then_some(Msg::Reveal),
+                (cur != 2).then_some(Msg::RevealSearch),
                 p,
             ),
-            kit::ikey(Icon::Check, "Save", Key::Ghost, Some(Msg::SaveSearch), p),
+            action(Icon::Check, "Save", Key::Ghost, Some(Msg::SaveSearch), p),
         ]));
     }
-    let tabs = kit::segmented(&["LOCAL", "CLOUD"], usize::from(s.tab == Tab::Cloud), Msg::Tab, p);
+    let tabs = ui::segments(&["Local", "Cloud"], usize::from(s.tab == Tab::Cloud), Msg::Tab, p);
     let body = match s.tab {
-        Tab::Local => ui::block("Local models", local_table(s, p), p),
-        Tab::Cloud => ui::block("Cloud", cloud(s, p), p),
+        Tab::Local => local_table(s, p),
+        Tab::Cloud => cloud(s, p),
     };
 
-    ui::page(
-        &s.msg,
-        vec![ui::spec("In use", in_use(s, p), p), ui::spec("Run it", tabs, p), body, ui::spec("Web search", search, p)],
-        p,
-    )
+    ui::page(&s.msg, vec![in_use(s, p), tabs, body, ui::spec("Web search", search, p)], p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_and_search_reveals_are_independent() {
+        let mut state = State::default();
+        let _ = update(&mut state, Msg::Manage);
+        let _ = update(&mut state, Msg::Reveal);
+        assert!(state.reveal && !state.search_reveal);
+        let _ = update(&mut state, Msg::RevealSearch);
+        let _ = update(&mut state, Msg::Manage);
+        assert!(!state.reveal && state.search_reveal);
+        state.conceal_keys();
+        assert!(!state.reveal && !state.search_reveal && !state.manage);
+    }
 }

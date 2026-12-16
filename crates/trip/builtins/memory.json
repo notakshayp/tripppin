@@ -1,0 +1,43 @@
+{
+  "title": "Memory",
+  "kind": "declarative",
+  "w": 7,
+  "h": 5,
+  "permissions": {},
+  "sources": [
+    {
+      "name": "data",
+      "builtin": "memory",
+      "every_secs": 5
+    }
+  ],
+  "ui": {
+    "type": "col",
+    "gap": 8,
+    "children": [
+      {
+        "type": "label",
+        "text": "Memory in use",
+        "size": "small",
+        "tone": "signal"
+      },
+      {
+        "type": "label",
+        "text": "$data.percent%",
+        "size": "huge",
+        "tone": "text"
+      },
+      {
+        "type": "bar",
+        "value": "$data.percent",
+        "max": 100
+      },
+      {
+        "type": "label",
+        "text": "$data.used / $data.total",
+        "size": "small",
+        "tone": "muted"
+      }
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "title": "Weather",
+  "kind": "declarative",
+  "w": 8,
+  "h": 4,
+  "permissions": { "net": ["wttr.in"] },
+  "sources": [{ "name": "w", "fetch": "https://wttr.in/?format=j1", "every_secs": 900 }],
+  "ui": {
+    "type": "col",
+    "gap": 8,
+    "children": [
+      { "type": "col", "grow": 1, "children": [] },
+      { "type": "label", "text": "$w.current_condition.0.temp_C°C", "size": "huge" },
+      { "type": "label", "text": "$w.current_condition.0.weatherDesc.0.value", "size": "small", "tone": "muted", "mono": true }
+    ]
+  }
+}

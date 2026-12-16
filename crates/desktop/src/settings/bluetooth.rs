@@ -154,13 +154,13 @@ pub fn update(s: &mut State, m: Msg) -> Task<Msg> {
 pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let d = &s.data;
     if s.loaded && d.powered.is_none() {
-        return ui::page("bluetooth isn't available on this machine", vec![], p);
+        return ui::page("Bluetooth isn't available on this machine", vec![], p);
     }
     let on = d.powered == Some(true);
     let power = row![
         kit::toggle(on, Msg::Toggle, p),
-        ui::value(if on { "on" } else { "off" }, p),
-        if s.busy { ui::muted("working...", p) } else { kit::key("Scan", Key::Ghost, on.then_some(Msg::Scan), p) },
+        ui::value(if on { "On" } else { "Off" }, p),
+        if s.busy { ui::muted("Working…", p) } else { kit::key("Scan", Key::Ghost, on.then_some(Msg::Scan), p) },
     ]
     .spacing(16)
     .align_y(Alignment::Center);
@@ -169,11 +169,11 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let mut list = Vec::new();
     for dev in &d.devices {
         let state = if dev.connected {
-            "connected"
+            "Connected"
         } else if dev.paired {
-            "paired"
+            "Paired"
         } else {
-            "nearby"
+            "Nearby"
         };
         let main = if dev.connected {
             kit::key("Disconnect", Key::Ghost, Some(Msg::Disconnect(dev.mac.clone())), p)
@@ -193,11 +193,11 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     let devices: El<'_, Msg> = if list.is_empty() {
         ui::muted(
             if !s.loaded {
-                "looking..."
+                "Looking…"
             } else if on {
                 "no devices yet · press scan"
             } else {
-                "bluetooth is off"
+                "Bluetooth is off"
             },
             p,
         )

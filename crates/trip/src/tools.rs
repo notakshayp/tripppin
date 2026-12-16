@@ -127,12 +127,12 @@ pub fn exec_pattern(command: &str) -> String {
 }
 
 /// What `widget_create` tells the model. Strict and complete, for a small model.
-pub const WIDGET_HELP: &str = "Put a widget on the desktop with ONE call; nothing needs installing. \
+pub const WIDGET_HELP: &str = "Create one flat desktop widget. Short heading, large value, 8–12px gaps. Use host type and theme, signal/ok/warn/bad accents and line_chart for trends. No nested cards. \
 Prefer kind \"declarative\" (the default): you give JSON, no code. Fields: title, w, h (40 px cells), \"sources\" (where data \
 comes from), \"ui\" (a tree of nodes), optional \"state\" (named values the person can change) and \"permissions\" ({net: \
 [bare hosts]}, commands: [{name, cmd}]}). A source is {\"name\", \"cmd\" (ONE busybox shell line that prints a value and exits; \
 no sudo, apk, loops) or \"fetch\" (an https URL whose host is in permissions.net) or \"builtin\": \"time\" (gives hhmm, hh, mm, \
-weekday, day, month, year, date), \"every_secs\" (min 5), optional \"format\": auto|text|lines|json, optional \"path\": \"a.b.0.c\" \
+weekday, day, month, year, date, week, week_progress, day_of_year, days_left, year_progress), battery (percent, level, status), memory (percent, used, total, available), disk (percent, available, total), \"every_secs\" (min 5), optional \"format\": auto|text|lines|json, optional \"path\": \"a.b.0.c\" \
 into JSON}. Bind data into any text with $name or $name.field (like \"$cpu\" or \"$w.current.temp\"); $state.key reads state; \
 inside a list use $item and $index. Nodes ({\"type\": ...}, any node may have \"grow\": 1 to take free space): col and row \
 ({children, gap, align}), label ({text, size small|body|big|huge, tone text|muted|dim|signal|ok|warn|bad, mono}), metric \
@@ -144,9 +144,8 @@ or a cmd source), {\"do\": \"open\", \"target\": url or app}, {\"do\": \"set_sta
 need custom logic or drawing: then give \"script\" (JavaScript, no DOM, no network) defining render(state, data) that returns a \
 ui node tree, or {canvas: {w, h, cmds: [{op: rect|circle|line|path|text, ...colour names or #hex, click: name, hover: name}]}}, \
 and optionally update(state, event) returning the new state (event {type: click|hover, id, x, y}); a script is stopped if it \
-runs over 50 ms or 8 MB. Test commands with exec first. Example: {\"title\":\"disk\",\"w\":6,\"h\":4,\"sources\":[{\"name\":\"d\",\"cmd\":\"df / | \
-awk 'NR==2{print $5}'\",\"every_secs\":60}],\"ui\":{\"type\":\"col\",\"children\":[{\"type\":\"metric\",\"label\":\"DISK\",\"value\":\"$d\"},\
-{\"type\":\"bar\",\"value\":\"$d\"}]}}. If a call fails, read the error: it names the property to fix.";
+runs over 50 ms or 8 MB. Test commands with exec first. Example: {\"title\":\"disk\",\"w\":6,\"h\":4,\"sources\":[{\"name\":\"d\",\"builtin\":\"disk\",\"every_secs\":60}],\"ui\":{\"type\":\"col\",\"children\":[{\"type\":\"metric\",\"label\":\"Disk used\",\"value\":\"$d.percent\"},\
+{\"type\":\"bar\",\"value\":\"$d.percent\"}]}}. If a call fails, read the error: it names the property to fix.";
 
 /// The tools' JSON schemas, added to the agent's own.
 pub fn schemas() -> Vec<Value> {
@@ -216,7 +215,7 @@ cupsd, power-profiles-daemon or docker (these ask first).",
         ),
         t(
             "widget_update",
-            "Change a widget that is already on the desktop (same fields as widget_create; the ones you leave out stay as they \
+            "Change a widget that is already on the desktop (same fields and warm, flat visual guidance as widget_create; the ones you leave out stay as they \
 are). Its place on the desktop is kept.",
             &[
                 ("title", "string", "Short title, letters, numbers, spaces, dashes."),

@@ -1,0 +1,43 @@
+{
+  "title": "Disk space",
+  "kind": "declarative",
+  "w": 9,
+  "h": 5,
+  "permissions": {},
+  "sources": [
+    {
+      "name": "data",
+      "builtin": "disk",
+      "every_secs": 60
+    }
+  ],
+  "ui": {
+    "type": "col",
+    "gap": 8,
+    "children": [
+      {
+        "type": "label",
+        "text": "Disk usage",
+        "size": "small",
+        "tone": "signal"
+      },
+      {
+        "type": "label",
+        "text": "$data.percent%",
+        "size": "huge",
+        "tone": "text"
+      },
+      {
+        "type": "bar",
+        "value": "$data.percent",
+        "max": 100
+      },
+      {
+        "type": "label",
+        "text": "$data.available free of $data.total",
+        "size": "small",
+        "tone": "muted"
+      }
+    ]
+  }
+}

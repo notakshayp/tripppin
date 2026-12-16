@@ -1,5 +1,5 @@
 //! The native widget host (`tripppin-desktop widgets`): one process, one bottom-layer surface per
-//! widget, drawn with iced in the Industrial look. Declarative widgets are drawn from their spec;
+//! widget, drawn with iced using the desktop palette. Declarative widgets are drawn from their spec;
 //! script widgets from what their sandboxed `render` returns. Data comes from `sched`; nothing
 //! here waits on a command, a fetch or a script.
 //!
@@ -14,9 +14,9 @@ use super::render::{self, Do, W};
 use super::sched::{Ev, Sched, Tx};
 use crate::kit::{self, El};
 use crate::shell::{hypr, overview};
-use crate::theme::{self, Mode, Palette, ui};
+use crate::theme::{self, Mode, Palette};
 use iced::futures::{SinkExt, StreamExt};
-use iced::widget::{Space, canvas, column, container, mouse_area, pin, stack, text};
+use iced::widget::{Space, canvas, column, container, mouse_area, pin, stack};
 use iced::window::Id;
 use iced::{Background, Border, Color, Length, Subscription, Task, event, keyboard, window};
 use iced_layershell::build_pattern::daemon;
@@ -29,7 +29,7 @@ use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 use trip::builtins;
 use trip::webwidget::{self, Bounds, Kind, WebWidget};
-use trip::widgetgrid::Cells;
+use trip::widgetgrid::{self as grid, Cells, Zone};
 use trip::widgetjs::Sandbox;
 use trip::widgetspec::{self, Declarative, Out, Scope, Source};
 
@@ -113,7 +113,10 @@ struct Arranging {
     panel: bool,
     catalog: Vec<builtins::Entry>,
     confirm: Option<String>,
-    /// Widgets moved or resized since arrange began (saved again on the way out).
+    drag: Option<(String, Option<Cells>)>,
+    edge: Option<(usize, Zone, i32)>,
+    moving: Option<usize>,
+    /// Widgets moved or resized since the last drop.
     touched: Vec<String>,
 }
 
@@ -151,11 +154,13 @@ enum Msg {
     Look,
     Bounds(Bounds),
     Arrange,
+    Repair(String),
     W(String, W),
     Hit(String, chart::Hit),
     Scroll(i32),
     /// A frame while the rubber band springs home.
     Band(std::time::Instant),
+    DragTick,
     Covered(bool),
     Ar(Ar),
     Esc,
@@ -172,6 +177,7 @@ fn cells(w: &WebWidget) -> Cells {
 impl Host {
     fn boot() -> (Host, Task<Msg>) {
         builtins::ensure();
+        builtins::place_defaults(webwidget::desktop_bounds());
         let (tx, rx) = iced::futures::channel::mpsc::unbounded();
         if let Ok(mut g) = RX.lock() {
             *g = Some(rx);
@@ -204,7 +210,8 @@ impl Host {
 
     fn clamp(&self, c: Cells) -> Cells {
         let b = self.room();
-        c.clamp_in(b.cols as i32, b.top_cell, b.bottom_cell)
+        // A saved row may be far below the fold before the first surface opens.
+        c.clamp_in(b.cols as i32, b.top_cell, b.bottom_cell.max(c.y.saturating_add(c.h as i32)))
     }
 
     /// The lowest cell row any widget reaches.
@@ -393,11 +400,19 @@ impl Host {
     fn reload(&mut self, meta: WebWidget, stamp: Stamp) -> Task<Msg> {
         let wid = meta.id.clone();
         if let Some(l) = self.live.get_mut(&wid) {
+            let reset = l.meta.permissions != meta.permissions || l.meta.kind != meta.kind;
+            let old_sources = std::mem::take(&mut l.sources);
             l.meta = meta;
             l.stamp = stamp;
-            l.data.clear();
-            l.errors.clear();
             load(l);
+            if reset {
+                l.data.clear();
+                l.errors.clear();
+                self.sched.drop_widget(&wid);
+            } else {
+                super::sched::retain_readings(&mut l.data, &old_sources, &l.sources);
+                super::sched::retain_readings(&mut l.errors, &old_sources, &l.sources);
+            }
         }
         self.start(&wid);
         Task::none()
@@ -427,10 +442,8 @@ impl Host {
                 frames.push(Frame { id: w.id.clone(), title: w.title.clone(), cells: self.clamp(cells(w)) });
             }
         }
-        let catalog = builtins::catalog();
         if let Some(a) = &mut self.arranging {
             a.frames = frames;
-            a.catalog = catalog;
         }
     }
 
@@ -445,6 +458,9 @@ impl Host {
             panel: false,
             catalog: Vec::new(),
             confirm: None,
+            drag: None,
+            edge: None,
+            moving: None,
             touched: Vec::new(),
         });
         self.rebuild_frames();
@@ -463,6 +479,9 @@ impl Host {
     }
 
     fn leave_arrange(&mut self) -> Task<Msg> {
+        if let Some(i) = self.arranging.as_ref().and_then(|a| a.moving) {
+            self.finish_drop(i);
+        }
         let Some(a) = self.arranging.take() else { return Task::none() };
         // Whatever a frame shows is what is kept, even if its drop was never seen.
         for f in &a.frames {
@@ -474,11 +493,34 @@ impl Host {
         Task::batch([window::close(a.overlay), self.sync()])
     }
 
+    fn finish_drop(&mut self, i: usize) {
+        let room = self.room();
+        let Some(ar) = &mut self.arranging else { return };
+        ar.edge = None;
+        ar.moving = None;
+        let rects = ar.frames.iter().map(|f| f.cells).collect();
+        let settled = arrange::settle_drop(rects, i, self.bounds, room);
+        let mut saves = Vec::new();
+        for (f, c) in ar.frames.iter_mut().zip(settled) {
+            if f.cells != c || ar.touched.contains(&f.id) {
+                f.cells = c;
+                saves.push((f.id.clone(), c));
+            }
+        }
+        ar.touched.clear();
+        for (id, c) in saves {
+            self.save_cells(&id, c);
+        }
+    }
+
     /// Saves a widget's place and size (any kind: the web host reads the same file).
     fn save_cells(&mut self, id: &str, c: Cells) {
         if let Some(l) = self.live.get_mut(id) {
-            (l.meta.x, l.meta.y, l.meta.w, l.meta.h) = (c.x, c.y, c.w, c.h);
-            if webwidget::save(&l.meta).is_ok() {
+            // Keep the mapped surface's geometry until sync issues its move/resize.
+            // Updating it here made the real desktop lag behind the Arrange preview.
+            let mut next = l.meta.clone();
+            (next.x, next.y, next.w, next.h) = (c.x, c.y, c.w, c.h);
+            if webwidget::save(&next).is_ok() {
                 l.stamp = stamp_of(id);
             }
         } else if let Some(mut m) = webwidget::read(id) {
@@ -580,7 +622,12 @@ fn update(h: &mut Host, m: Msg) -> Task<Msg> {
             return if h.arranging.is_some() { h.leave_arrange() } else { h.enter_arrange() };
         }
         Msg::Esc => {
-            if h.arranging.as_ref().is_some_and(|a| a.panel) {
+            if let Some(a) = &mut h.arranging
+                && a.drag.take().is_some()
+            {
+                a.panel = true;
+                a.edge = None;
+            } else if h.arranging.as_ref().is_some_and(|a| a.panel) {
                 if let Some(a) = &mut h.arranging {
                     a.panel = false;
                 }
@@ -590,6 +637,58 @@ fn update(h: &mut Host, m: Msg) -> Task<Msg> {
         }
         Msg::Scroll(dy) => return h.scroll_by(dy),
         Msg::Band(now) => return h.band_frame(now),
+        Msg::DragTick => {
+            let Some((i, zone, direction)) = h.arranging.as_ref().and_then(|a| a.edge) else {
+                return Task::none();
+            };
+            let old_scroll = h.scroll;
+            let to = (old_scroll + direction * webwidget::CELL as i32).clamp(0, h.max_scroll());
+            let delta = (to - old_scroll) / webwidget::CELL as i32;
+            if delta == 0 {
+                return Task::none();
+            }
+            h.scroll = to;
+            let room = h.room();
+            if let Some(a) = &mut h.arranging
+                && let Some(f) = a.frames.get_mut(i)
+            {
+                f.cells = match zone {
+                    Zone::Body => Cells { y: f.cells.y + delta, ..f.cells }.clamp_in(
+                        room.cols as i32,
+                        room.top_cell,
+                        room.bottom_cell,
+                    ),
+                    Zone::Corner => {
+                        grid::resized_in(f.cells, 0.0, f64::from(to - old_scroll), room.cols as i32, room.bottom_cell)
+                    }
+                    Zone::Close => f.cells,
+                };
+                if !a.touched.contains(&f.id) {
+                    a.touched.push(f.id.clone());
+                }
+            }
+            return h.replace();
+        }
+        Msg::Repair(id) => {
+            if h.live.contains_key(&id) && webwidget::valid_id(&id) {
+                // Only pass a stable ID. Neither logs nor widget text belong in the draft.
+                std::thread::spawn(move || {
+                    use std::{
+                        io::Write,
+                        process::{Command, Stdio},
+                    };
+                    let Ok(exe) = std::env::current_exe() else { return };
+                    if let Ok(mut child) =
+                        Command::new(exe).args(["ask", "--widget", "--draft-stdin"]).stdin(Stdio::piped()).spawn()
+                    {
+                        if let Some(mut input) = child.stdin.take() {
+                            let _ = write!(input, "Repair widget {id} without changing permissions.");
+                        }
+                        let _ = child.wait();
+                    }
+                });
+            }
+        }
         Msg::W(id, w) => return on_widget(h, &id, w),
         Msg::Hit(id, hit) => return on_hit(h, &id, hit),
         Msg::Ar(a) => return on_arrange(h, a),
@@ -698,16 +797,29 @@ fn on_arrange(h: &mut Host, a: Ar) -> Task<Msg> {
         Ar::OpenPanel | Ar::ClosePanel => {
             let open = matches!(a, Ar::OpenPanel);
             h.rebuild_frames();
+            let catalog = open.then(builtins::catalog);
             if let Some(ar) = &mut h.arranging {
                 ar.panel = open;
                 ar.confirm = None;
+                if let Some(catalog) = catalog {
+                    ar.catalog = catalog;
+                }
             }
         }
         Ar::Scroll(dy) => return h.scroll_by(dy),
-        Ar::Drag(i, target) => {
+        Ar::Drag(i, target, zone, screen_y) => {
+            let bottom = (h.bounds.bottom_cell * webwidget::CELL as i32) as f32;
+            let edge = if screen_y < 72.0 && h.scroll > 0 {
+                Some((i, zone, -1))
+            } else if screen_y > bottom - 48.0 {
+                Some((i, zone, 1))
+            } else {
+                None
+            };
             let Some(ar) = &mut h.arranging else { return Task::none() };
-            let busy = ar.frames.iter().enumerate().any(|(j, f)| j != i && f.cells.overlaps(target));
-            if !busy && let Some(f) = ar.frames.get_mut(i) {
+            ar.edge = edge;
+            ar.moving = Some(i);
+            if let Some(f) = ar.frames.get_mut(i) {
                 f.cells = target;
                 if !ar.touched.contains(&f.id) {
                     ar.touched.push(f.id.clone());
@@ -715,16 +827,81 @@ fn on_arrange(h: &mut Host, a: Ar) -> Task<Msg> {
             }
         }
         Ar::Drop(i) => {
-            let Some(f) = h.arranging.as_ref().and_then(|ar| ar.frames.get(i)).cloned() else { return Task::none() };
-            h.save_cells(&f.id, f.cells);
-            if let Some(l) = h.live.get(&f.id) {
-                return h.place(l.win, f.cells);
-            }
+            h.finish_drop(i);
+            return h.sync();
         }
         Ar::Hide(i) => {
             if let Some(f) = h.arranging.as_ref().and_then(|ar| ar.frames.get(i)).cloned() {
                 webwidget::remove(&f.id);
                 return h.sync();
+            }
+        }
+        Ar::StartAdd(id) => {
+            if let Some(a) = &mut h.arranging
+                && a.catalog.iter().any(|e| e.id == id)
+            {
+                a.drag = Some((id, None));
+                a.panel = false;
+                a.confirm = None;
+            }
+        }
+        Ar::Pointer(point) => {
+            let Some(a) = &h.arranging else { return Task::none() };
+            let Some((id, _)) = &a.drag else { return Task::none() };
+            let candidate = a.catalog.iter().find(|e| &e.id == id).and_then(|e| {
+                let cell = webwidget::CELL as f32;
+                let cols = h.bounds.cols as i32;
+                let w = e.w as i32;
+                let height = e.h as i32;
+                let top = h.bounds.top_cell.max((h.scroll as f32 / cell).ceil() as i32 + h.bounds.top_cell);
+                let bottom = (h.bounds.bottom_cell as f32 + h.scroll as f32 / cell).floor() as i32;
+                if w > cols
+                    || height > bottom - top
+                    || point.x < 0.0
+                    || point.x >= (cols as f32 * cell)
+                    || point.y < h.bounds.top_cell as f32 * cell
+                    || point.y >= h.bounds.bottom_cell as f32 * cell
+                {
+                    return None;
+                }
+                let c = Cells {
+                    x: ((point.x / cell - w as f32 / 2.0).round() as i32).clamp(0, cols - w),
+                    y: (((point.y + h.scroll as f32) / cell - height as f32 / 2.0).round() as i32)
+                        .clamp(top, bottom - height),
+                    w: e.w,
+                    h: e.h,
+                };
+                // The visible widget frames include web widgets as well as native ones.
+                (!a.frames.iter().any(|f| f.cells.overlaps(c))).then_some(c)
+            });
+            if let Some(a) = &mut h.arranging
+                && let Some((_, preview)) = &mut a.drag
+            {
+                *preview = candidate;
+            }
+        }
+        Ar::CancelDrag => {
+            if let Some(a) = &mut h.arranging {
+                a.drag = None;
+                a.panel = true;
+            }
+        }
+        Ar::Release => {
+            let Some(a) = &mut h.arranging else { return Task::none() };
+            let Some((id, target)) = a.drag.take() else { return Task::none() };
+            a.panel = true;
+            if let Some(c) = target {
+                // Recheck live disk placements before changing anything.
+                let free = !webwidget::list().iter().any(|w| !w.hidden && cells(w).overlaps(c));
+                if free
+                    && !a.frames.iter().any(|f| f.cells.overlaps(c))
+                    && builtins::add(&id, h.bounds)
+                    && let Some(mut w) = webwidget::read(&id)
+                {
+                    (w.x, w.y, w.w, w.h) = (c.x, c.y, c.w, c.h);
+                    let _ = webwidget::save(&w);
+                    return h.sync();
+                }
             }
         }
         Ar::Add(id) => {
@@ -797,10 +974,12 @@ fn overlay_view<'a>(h: &'a Host, p: &'static Palette) -> El<'a, Msg> {
         ground.into(),
         canvas(arrange::Grid { p, scroll: h.scroll }).width(Length::Fill).height(Length::Fill).into(),
     ];
-    for f in &a.frames {
+    let mut ordered: Vec<_> = a.frames.iter().enumerate().collect();
+    ordered.sort_by_key(|(i, _)| Some(*i) == a.moving);
+    for (index, f) in ordered {
         let (x, y, w, hh) = f.cells.px();
         let inner: El<'_, Msg> = match h.live.get(&f.id) {
-            Some(l) => card(l, p, false).into(),
+            Some(l) => card(l, p).into(),
             None => container(kit::label(format!("{} (web)", f.title), p))
                 .padding(16)
                 .width(Length::Fill)
@@ -813,13 +992,33 @@ fn overlay_view<'a>(h: &'a Host, p: &'static Palette) -> El<'a, Msg> {
                 .into(),
         };
         let inner: El<'_, Ar> = inner.map(|_| Ar::Noop);
-        layers
-            .push(pin(container(inner).width(w as f32).height(hh as f32)).x(x as f32).y((y - h.scroll) as f32).into());
+        let mut tile = container(inner).width(w as f32).height(hh as f32).clip(true);
+        if a.moving == Some(index) {
+            tile = tile.style(move |_| container::Style {
+                background: Some(Background::Color(p.ground)),
+                ..Default::default()
+            });
+        }
+        layers.push(pin(tile).x(x as f32).y((y - h.scroll) as f32).into());
     }
     let frames = canvas(arrange::Program { frames: &a.frames, bounds: h.room(), scroll: h.scroll, p })
         .width(Length::Fill)
         .height(Length::Fill);
     layers.push(frames.into());
+    if let Some((id, Some(c))) = &a.drag {
+        let (x, y, w, height) = c.px();
+        let preview = container(kit::widget_mark(id, p))
+            .width(w as f32)
+            .height(height as f32)
+            .align_x(iced::Alignment::Center)
+            .align_y(iced::Alignment::Center)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.panel)),
+                border: Border { color: p.signal, width: 2.0, radius: 10.0.into() },
+                ..Default::default()
+            });
+        layers.push(pin(preview).x(x as f32).y((y - h.scroll) as f32).into());
+    }
     layers.push(arrange::banner(p));
     if a.panel {
         layers.push(arrange::panel(&a.catalog, a.confirm.as_deref(), p));
@@ -827,20 +1026,28 @@ fn overlay_view<'a>(h: &'a Host, p: &'static Palette) -> El<'a, Msg> {
     El::from(stack(layers)).map(Msg::Ar)
 }
 
-/// The widget's card: title, content and the last source errors, in a hairline panel.
-fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Container<'a, Msg> {
+/// Keep diagnostic details in widget_logs. A repair always starts with a reviewable draft.
+fn card<'a>(l: &'a Live, p: &'static Palette) -> container::Container<'a, Msg> {
     let wid = l.meta.id.clone();
+    let repair = || kit::key("Repair in Ask", kit::Key::Solid, Some(Msg::Repair(wid.clone())), p);
+    let unavailable = || -> El<'a, Msg> {
+        column![kit::heading(kit::ellipsize(&l.meta.title, 26), 15., p), kit::label("Widget unavailable", p), repair()]
+            .spacing(7)
+            .into()
+    };
+    let source_failed = !l.errors.is_empty();
+    if source_failed && l.data.is_empty() {
+        return container(unavailable()).padding(12).width(Length::Fill).height(Length::Fill).clip(true);
+    }
     let content: El<'a, Msg> = match &l.body {
-        Body::Bad(e) => text(format!("This widget cannot run: {e}")).font(ui()).size(12.0).color(chart::BAD).into(),
+        Body::Bad(_) => unavailable(),
         Body::Tree(d) => {
             let sc = Scope { data: &l.data, state: &l.state, item: None };
             let w2 = wid.clone();
             render::node(&d.ui, &sc, p).map(move |w| Msg::W(w2.clone(), w))
         }
         Body::Script { out: None } => kit::mono("...", 12.0, p.dim),
-        Body::Script { out: Some(Err(e)) } => {
-            text(format!("Script error: {e}")).font(ui()).size(12.0).color(chart::BAD).into()
-        }
+        Body::Script { out: Some(Err(_)) } => unavailable(),
         Body::Script { out: Some(Ok(Out::Tree(n))) } => {
             let sc = Scope { data: &l.data, state: &l.state, item: None };
             let w2 = wid.clone();
@@ -852,23 +1059,30 @@ fn card<'a>(l: &'a Live, p: &'static Palette, title: bool) -> container::Contain
                 .map(move |hit| Msg::Hit(w2.clone(), hit))
         }
     };
-    let mut body = column![].spacing(12);
-    if title {
-        body = body.push(kit::label(&l.meta.title, p));
+    let mut body = column![].spacing(8);
+    if source_failed && !matches!(&l.body, Body::Bad(_) | Body::Script { out: Some(Err(_)) }) {
+        body = body.push(
+            iced::widget::row![kit::label("Update failed", p), repair()]
+                .align_y(iced::Alignment::Center)
+                .spacing(6)
+                .wrap(),
+        );
     }
     body = body.push(content);
-    if let Some((name, e)) = l.errors.iter().next() {
-        body = body.push(text(format!("{name}: {}", widgetspec::show(e))).font(ui()).size(11.0).color(chart::BAD));
-    }
-    container(body).padding(16).width(Length::Fill).height(Length::Fill).style(move |_| container::Style {
-        background: Some(Background::Color(p.panel)),
-        border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-        ..Default::default()
-    })
+    let body = render::builtin_heading(&l.meta.id, &l.meta.title, &l.data, body.into(), p);
+    container(body).padding([12, 14]).width(Length::Fill).height(Length::Fill).clip(true)
 }
 
 fn widget_view<'a>(l: &'a Live, p: &'static Palette) -> El<'a, Msg> {
-    mouse_area(card(l, p, true)).on_scroll(|d| Msg::Scroll(-arrange::scroll_px(d))).into()
+    // Keep the reading directly on the desk, with a gutter even when tiles touch.
+    let tile = card(l, p);
+    // Some layer-shell backends composite transparent pixels as opaque black.
+    let ground = container(tile)
+        .padding(5)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style { background: Some(Background::Color(p.ground)), ..Default::default() });
+    mouse_area(ground).on_scroll(|d| Msg::Scroll(-arrange::scroll_px(d))).into()
 }
 
 // ---- subscriptions ----------------------------------------------------------------------
@@ -889,6 +1103,19 @@ fn subscription(h: &Host) -> Subscription<Msg> {
     ];
     if h.over != 0.0 || h.band.moving() {
         subs.push(iced::time::every(Duration::from_millis(16)).map(Msg::Band));
+    }
+    if h.arranging.as_ref().is_some_and(|a| a.drag.is_some()) {
+        subs.push(event::listen_with(|e, _, _| match e {
+            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => Some(Msg::Ar(Ar::Pointer(position))),
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+                Some(Msg::Ar(Ar::Release))
+            }
+            iced::Event::Mouse(iced::mouse::Event::CursorLeft) => Some(Msg::Ar(Ar::CancelDrag)),
+            _ => None,
+        }));
+    }
+    if h.arranging.as_ref().is_some_and(|a| a.edge.is_some()) {
+        subs.push(iced::time::every(Duration::from_millis(180)).map(|_| Msg::DragTick));
     }
     if h.arranging.is_some() {
         subs.push(event::listen_with(|e, _, _| match e {

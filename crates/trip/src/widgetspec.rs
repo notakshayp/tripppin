@@ -36,6 +36,11 @@ pub enum How {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Builtin {
     Time,
+    Trippers,
+    Cpu,
+    Battery,
+    Memory,
+    Disk,
 }
 
 /// How a source's text becomes data.
@@ -103,10 +108,13 @@ fn parse_source(v: &Value, at: &str, net: &[String]) -> Result<Source, String> {
     } else {
         match o["builtin"].as_str() {
             Some("time") => How::Builtin(Builtin::Time),
+            Some("trippers") => How::Builtin(Builtin::Trippers),
+            Some("cpu") => How::Builtin(Builtin::Cpu),
+            Some("battery") => How::Builtin(Builtin::Battery),
+            Some("memory") => How::Builtin(Builtin::Memory),
+            Some("disk") => How::Builtin(Builtin::Disk),
             _ => {
-                return Err(format!(
-                    "{at}.builtin must be \"time\" (gives hhmm, hh, mm, ss, weekday, day, month, year, date)."
-                ));
+                return Err(format!("{at}.builtin must be time, trippers, cpu, battery, memory or disk."));
             }
         }
     };
@@ -391,7 +399,7 @@ pub enum Body {
     Badge { text: Tmpl, tone: Tmpl },
     Bar { label: Option<Tmpl>, value: Tmpl, max: f64, warn: f64, bad: f64 },
     Cells { value: Tmpl, max: f64, count: usize },
-    Spark { values: Tmpl, height: u16 },
+    Spark { values: Tmpl, height: u16, max: Option<f64> },
     LineChart { values: Tmpl, height: u16, unit: Option<Tmpl> },
     List { items: Tmpl, template: Box<Node>, max: usize },
     Button { text: Tmpl, on_press: Action },
@@ -573,7 +581,7 @@ fn parse_node(v: &Value, at: &str, depth: usize, cx: &mut Ctx, in_list: bool) ->
         "badge" => &["text", "tone"],
         "bar" => &["label", "value", "max", "warn", "bad"],
         "cells" => &["value", "max", "count"],
-        "spark" => &["values", "height"],
+        "spark" => &["values", "height", "max"],
         "line_chart" => &["values", "height", "unit"],
         "list" => &["items", "template", "max"],
         "button" => &["text", "on_press"],
@@ -658,6 +666,7 @@ fn parse_node(v: &Value, at: &str, depth: usize, cx: &mut Ctx, in_list: bool) ->
         "spark" => Body::Spark {
             values: t("values", true, cx)?.unwrap_or_else(|| Tmpl::lit("")),
             height: number(o, "height", &at, 48.0, 16.0, 400.0)? as u16,
+            max: if o.contains_key("max") { Some(number(o, "max", &at, 100.0, 0.001, 1e9)?) } else { None },
         },
         "line_chart" => Body::LineChart {
             values: t("values", true, cx)?.unwrap_or_else(|| Tmpl::lit("")),

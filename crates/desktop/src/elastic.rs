@@ -14,10 +14,17 @@ const LET_GO: Duration = Duration::from_millis(110);
 
 pub struct Elastic<'a, M> {
     content: Element<'a, M>,
+    wheel: Option<Box<dyn Fn(bool) -> M + 'a>>,
 }
 
 pub fn elastic<'a, M>(content: impl Into<Element<'a, M>>) -> Elastic<'a, M> {
-    Elastic { content: content.into() }
+    Elastic { content: content.into(), wheel: None }
+}
+
+/// Own scrolling for transcripts containing selectable text editors.
+/// Only a user's gesture changes follow mode, never a layout notification.
+pub fn transcript<'a, M>(content: impl Into<Element<'a, M>>, wheel: impl Fn(bool) -> M + 'a) -> Elastic<'a, M> {
+    Elastic { content: content.into(), wheel: Some(Box::new(wheel)) }
 }
 
 struct State {
@@ -37,6 +44,7 @@ impl Default for State {
 /// Finds the first scrollable inside and where it is scrolled to.
 #[derive(Default)]
 struct Probe {
+    delta: Option<f32>,
     found: Option<(Rectangle, Rectangle, Vector)>,
 }
 
@@ -53,9 +61,12 @@ impl Operation for Probe {
         bounds: Rectangle,
         content: Rectangle,
         translation: Vector,
-        _state: &mut dyn Scrollable,
+        state: &mut dyn Scrollable,
     ) {
         if self.found.is_none() {
+            if let Some(y) = self.delta {
+                state.scroll_by(iced::widget::scrollable::AbsoluteOffset { x: 0.0, y }, bounds, content);
+            }
             self.found = Some((bounds, content, translation));
         }
     }
@@ -161,10 +172,18 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for Elastic<'_, M> {
         let child = layout.children().next().unwrap_or(layout);
         match event {
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(layout.bounds()) => {
-                let mut probe = Probe::default();
+                let mut probe = Probe { delta: self.wheel.as_ref().map(|_| step(delta)), ..Probe::default() };
                 self.content.as_widget_mut().operate(&mut tree.children[0], child, renderer, &mut probe);
                 if let Some((b, c, t)) = probe.found {
                     let max = (c.height - b.height).max(0.0);
+                    if let Some(wheel) = &self.wheel {
+                        if max > 0.0 && step(delta) != 0.0 {
+                            shell.publish(wheel(t.y + step(delta) < max - 2.0));
+                            shell.capture_event();
+                            shell.request_redraw();
+                        }
+                        return;
+                    }
                     let st = tree.state.downcast_mut::<State>();
                     if let Some(over) = take(st.over, step(delta), t.y <= 0.5, t.y >= max - 0.5) {
                         st.over = over;

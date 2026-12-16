@@ -10,7 +10,7 @@
 use crate::kit::{self, El, Key};
 use crate::spring::Spring;
 use crate::theme::Caps;
-use crate::theme::{self, Mode, Palette, label_bold, label_font, ui, ui_bold};
+use crate::theme::{self, Mode, Palette, label_font, ui_bold};
 use iced::futures::channel::{mpsc, oneshot};
 use iced::widget::{Space, button, column, container, row, scrollable, svg, text, text_input};
 use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, keyboard, window};
@@ -1145,30 +1145,19 @@ fn demo_install(tx: &mpsc::UnboundedSender<Msg>) {
 
 // ---------------------------------------------------------------- drawing
 
-fn hex(c: Color) -> String {
-    let [r, g, b, _] = c.into_rgba8();
-    format!("#{r:02x}{g:02x}{b:02x}")
-}
-
-fn logo(p: &Palette) -> svg::Handle {
-    svg::Handle::from_memory(
-        format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="27 12 146 175"><path d="M58.32 70.84 A60 60 0 1 0 141.68 70.84" fill="none" stroke="{}" stroke-width="22"/><path d="M100 14 106.11 43.89 136 50 106.11 56.11 100 86 93.89 56.11 64 50 93.89 43.89Z" fill="{}"/><path d="M58.32 70.84 A60 60 0 1 0 141.68 70.84" fill="none" stroke="{}" stroke-width=".6" stroke-dasharray="1 2"/></svg>"##,
-            hex(p.text),
-            hex(p.spark),
-            hex(p.ground)
-        )
-        .into_bytes(),
-    )
-}
-
 fn view(a: &App) -> El<'_, Msg> {
     let p = a.mode.palette();
     let w = &a.w;
     let body: El<'_, Msg> = match w.step {
         Step::Welcome => welcome(a, p),
-        Step::Done => done(w, p),
-        _ => stepped(a, p),
+        step => {
+            let content = if step == Step::Done { done(w, p) } else { stepped(a, p) };
+            container(container(content).width(Length::Fill).height(Length::Fill).max_width(1180))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .into()
+        }
     };
     // The page slides in a few dozen pixels as it arrives.
     let off = ((1.0 - a.slide.value) * a.dir * 56.0).clamp(-80.0, 80.0);
@@ -1191,8 +1180,8 @@ fn top_bar<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     let boot = if a.w.uefi { "UEFI" } else { "BIOS" };
     container(
         row![
-            svg(logo(p)).width(14).height(17),
-            kit::label_c("TRIPPPIN — INSTALL", p.text),
+            svg(kit::logo(p)).width(14).height(17),
+            kit::label_c("Tripppin", p.text),
             Space::new().width(Length::Fill),
             kit::label(format!("LIVE · {boot} · {}", std::env::consts::ARCH), p),
         ]
@@ -1204,219 +1193,176 @@ fn top_bar<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
 }
 
 fn spec<'a>(k: &str, v: impl ToString, c: Color, p: &'static Palette) -> El<'a, Msg> {
-    kit::spec_row(k, kit::mono(v.to_string().caps(), 12.5, c), p)
+    column![
+        row![
+            container(kit::label(k, p)).width(106),
+            text(v.to_string()).size(14).color(c).width(Length::Fill).wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(12)
+        .padding([10, 0]),
+        kit::rule(p.line),
+    ]
+    .into()
 }
 
 fn big_key<'a>(s: &str, kind: Key, on: Option<Msg>, p: &'static Palette) -> El<'a, Msg> {
-    let (bg, fg, line) = match kind {
-        Key::Solid => (p.text, p.inset, p.text),
-        Key::Signal => (p.signal, p.on_signal, p.signal),
-        Key::Ghost => (Color::TRANSPARENT, p.text, p.line_strong),
-    };
-    button(text(s.caps()).font(label_bold()).size(crate::theme::T_SMALL).color(fg))
-        .padding(Padding::from([16, 28]))
-        .style(move |_, st| {
-            let hover = matches!(st, button::Status::Hovered | button::Status::Pressed);
-            button::Style {
-                background: Some(Background::Color(if hover && kind == Key::Ghost { p.raised } else { bg })),
-                text_color: fg,
-                border: Border { color: if hover { p.text } else { line }, width: 1.0, radius: 0.0.into() },
-                ..Default::default()
-            }
+    if !matches!(on, Some(Msg::Erase)) {
+        return kit::key(s, if kind == Key::Ghost { Key::Ghost } else { Key::Signal }, on, p);
+    }
+    button(text(s.to_owned()).font(ui_bold()).size(15).color(p.ground))
+        .padding([12, 20])
+        .style(move |_, st| button::Style {
+            background: Some(Background::Color(p.danger)),
+            text_color: p.ground,
+            border: Border {
+                color: p.text,
+                width: if matches!(st, button::Status::Hovered | button::Status::Pressed) { 1. } else { 0. },
+                radius: theme::CONTROL_RADIUS.into(),
+            },
+            ..Default::default()
         })
         .on_press_maybe(on)
         .into()
 }
 
 fn welcome<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
-    let w = &a.w;
-    let mark = column![
-        kit::label("FIG. 01 — POWER, WITH INTELLIGENCE INSIDE", p),
-        container(svg(logo(p)).height(Length::Fill).width(Length::Fill).content_fit(iced::ContentFit::Contain))
-            .padding(40)
-            .height(Length::Fill)
-            .style(move |_| container::Style {
-                border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
-                ..Default::default()
-            }),
-        kit::label("R60 · STROKE 22 · GAP 44° · SPARK 4PT", p),
-    ]
-    .spacing(12);
+    iced::widget::responsive(move |size| welcome_at(a, p, size.height < 500.0 || size.width < 480.0)).into()
+}
 
-    let light = iced::Font { weight: iced::font::Weight::Light, ..ui() };
-    let line = |k: &str, v: String, c: Color| -> El<'a, Msg> {
-        column![
-            row![container(kit::label(k, p)).width(120), kit::mono(v.caps(), 12.5, c)].padding(Padding::from([10, 0])),
-            kit::rule(p.line)
-        ]
-        .into()
-    };
-    let mut readout = column![
-        kit::rule(p.line),
-        line("System", "Live · nothing is installed yet".into(), p.text),
-        line("Disks", format!("{} found", w.disks.len()), p.text),
-        line("Boot", if w.uefi { "UEFI" } else { "Legacy BIOS" }.into(), if w.uefi { p.text } else { p.signal }),
-    ];
+fn welcome_at<'a>(a: &'a App, p: &'static Palette, compact: bool) -> El<'a, Msg> {
+    let w = &a.w;
+    let mut welcome = column![
+        svg(kit::logo(p)).width(92).height(110),
+        text("Welcome to Tripppin").font(ui_bold()).size(if compact { 32 } else { 42 }).center().color(p.text),
+        text("Try it from USB or install it on this computer.").size(16).center().color(p.muted)
+    ]
+    .align_x(Alignment::Center)
+    .spacing(18);
     if !w.uefi {
-        readout = readout.push(
-            text("This computer started in legacy (BIOS) mode. Tripppin needs UEFI to start from its disk. Restart, open the boot menu (often F12, F10 or Esc), pick the UEFI entry for this USB stick, then come back.")
-                .size(crate::theme::T_SMALL)
-                .color(p.signal),
-        );
+        welcome = welcome.push(text("This computer started in legacy BIOS mode. Tripppin needs UEFI to start from its disk. Restart, open the boot menu (often F12, F10 or Esc) and select the UEFI entry for this USB stick.").size(15).center().color(p.warning));
     }
-    let right = column![
-        kit::label_c("Welcome to tripppin", p.spark),
-        text("Tell your computer what you want. It does it.").font(light).size(52).color(p.text),
-        readout,
+    welcome = welcome.push(
         row![
-            big_key("Install tripppin", Key::Signal, Some(Msg::Start), p),
+            big_key("Install Tripppin", Key::Signal, Some(Msg::Start), p),
             big_key("Try it first", Key::Ghost, Some(Msg::Try), p),
         ]
-        .spacing(0),
-        kit::label("ENTER OR I TO INSTALL · T TO TRY WITHOUT INSTALLING", p),
-    ]
-    .spacing(28)
-    .align_x(Alignment::Start);
-
-    row![
-        container(mark).width(Length::FillPortion(5)),
-        container(right).width(Length::FillPortion(6)).center_y(Length::Fill)
-    ]
-    .spacing(64)
-    .padding(Padding::from([32, 56]))
-    .into()
+        .spacing(12)
+        .wrap(),
+    );
+    let content: El<'a, Msg> = if compact {
+        crate::kit::scroll(container(welcome.max_width(560)).padding(16).center_x(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        container(welcome.max_width(560)).padding(24).center(Length::Fill).into()
+    };
+    container(content).width(Length::Fill).height(Length::Fill).into()
 }
 
 fn rail<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
     let cur = w.step.number().unwrap_or(0);
-    let mut col = column![container(kit::label("Install", p)).padding(Padding::from([18, 20])), kit::rule(p.line)];
-    for (s, name) in RAIL {
-        let n = s.number().unwrap_or(0);
-        let skipped = s == Step::Wifi && w.wifi_skipped && cur > n;
+    let mut col = column![].spacing(12).padding(Padding::from([24, 18]));
+    for (step, name) in RAIL {
+        let n = step.number().unwrap_or(0);
+        let skipped = step == Step::Wifi && w.wifi_skipped && cur > n;
         let on = n == cur;
-        let done = n < cur;
-        let c = if on {
-            p.text
-        } else if done {
-            p.muted
+        let color = if on { p.signal } else { p.muted };
+        let mark = if skipped {
+            p.line
+        } else if n <= cur {
+            p.signal
         } else {
-            p.dim
+            p.line_strong
         };
-        let mark: El<'_, Msg> = if skipped {
-            kit::label("—", p)
-        } else if done {
-            kit::led(p.spark, 8.0)
-        } else {
-            kit::led(if on { p.signal } else { p.line_strong }, 8.0)
-        };
-        let bar = container(Space::new().width(2).height(Length::Fill)).height(44).style(move |_| container::Style {
-            background: Some(Background::Color(if on { p.signal } else { Color::TRANSPARENT })),
-            ..Default::default()
-        });
-        col = col.push(column![
+        col = col.push(
             row![
-                bar,
-                container(
-                    row![
-                        text(crate::theme::shown(format!("{n:02}")))
-                            .font(label_font())
-                            .size(crate::theme::T_LABEL)
-                            .color(p.dim)
-                            .width(30),
-                        text(name.caps()).font(label_font()).size(12).color(c).width(Length::Fill),
-                        mark,
-                    ]
-                    .align_y(Alignment::Center)
-                )
-                .padding(Padding::from([0, 18]))
-                .center_y(Length::Fill)
-                .width(Length::Fill),
+                kit::led(mark, 7.0),
+                text(name).font(if on { ui_bold() } else { crate::theme::ui() }).size(14).color(color),
             ]
-            .height(44),
-            kit::rule(p.line)
-        ]);
+            .spacing(12)
+            .align_y(Alignment::Center),
+        );
     }
-    container(col).width(260).height(Length::Fill).into()
+    container(col).width(154).into()
 }
 
 fn titles(s: Step) -> (&'static str, &'static str) {
     match s {
-        Step::Disk => ("Where should tripppin live?", "Pick the disk. Everything on it will be erased."),
+        Step::Disk => ("Choose an install disk", "Everything on the selected disk will be erased."),
         Step::Wifi => ("Connect to the internet", "Optional: tripppin installs without it, and remembers the network."),
-        Step::Region => ("Where are you?", "Time zone and keyboard. Type to search either list."),
-        Step::You => ("Who are you?", "Your account on this computer."),
-        Step::Confirm => ("Check, then erase and install", "Nothing is written until you press the key below."),
+        Step::Region => ("Time zone and keyboard", "Search for your time zone and keyboard layout."),
+        Step::You => ("Create your account", ""),
+        Step::Confirm => ("Review installation", "Installation begins when you choose Erase and install."),
         _ => ("Installing", "This can't be cancelled: the disk is being written."),
     }
 }
 
 fn stepped<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
+    iced::widget::responsive(move |size| {
+        let body = step_body(a, p, size.width < 540.0);
+        if size.width < 840.0 { body } else { row![rail(&a.w, p), body].height(Length::Fill).into() }
+    })
+    .into()
+}
+
+fn step_body<'a>(a: &'a App, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
     let w = &a.w;
     let (title, sub) = titles(w.step);
-    let head = row![
-        text(crate::theme::shown(format!("{:02}", w.step.number().unwrap_or(0))))
-            .font(label_font())
-            .size(12)
-            .color(p.dim),
-        column![
-            text(title).font(ui_bold()).size(32).color(p.text),
-            text(sub).size(crate::theme::T_BODY).color(p.muted)
-        ]
-        .spacing(4),
-    ]
-    .spacing(16)
-    .align_y(Alignment::End)
-    .padding(Padding::from([22, 32]));
+    let mut head = column![text(title).font(ui_bold()).size(if narrow { 24 } else { 32 }).color(p.text)]
+        .spacing(5)
+        .padding(if narrow { [12, 16] } else { [18, 24] });
+    if !sub.is_empty() {
+        head = head.push(kit::body(sub, p));
+    }
     let content: El<'a, Msg> = match w.step {
         Step::Disk => disk_page(w, p),
         Step::Wifi => wifi_page(w, p),
         Step::Region => region_page(w, p),
-        Step::You => you_page(w, p),
+        Step::You => you_page(w, p, narrow),
         Step::Confirm => confirm_page(w, p),
         _ => install_page(a, p),
     };
-    let main = column![
-        head,
-        kit::rule(p.line),
-        container(content).width(Length::Fill).height(Length::Fill),
-        kit::rule(p.line),
-        footer(w, p)
-    ];
-    row![rail(w, p), kit::vrule(p.line), main.width(Length::Fill)].height(Length::Fill).into()
+    let main =
+        column![head, container(content).width(Length::Fill).height(Length::Fill), kit::rule(p.line), footer(w, p)];
+    container(main).width(Length::Fill).height(Length::Fill).into()
 }
 
 fn footer<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
-    let back: El<'a, Msg> =
-        if w.can_back() { kit::key("Back", Key::Ghost, Some(Msg::Back), p) } else { Space::new().into() };
+    let back: El<'a, Msg> = if w.can_back() {
+        kit::ikey(kit::Icon::Back, "Back", Key::Ghost, Some(Msg::Back), p)
+    } else {
+        Space::new().into()
+    };
     let mut r = row![back, Space::new().width(Length::Fill)].align_y(Alignment::Center).spacing(12);
     match w.step {
         Step::Confirm => r = r.push(big_key("Erase and install", Key::Signal, Some(Msg::Erase), p)),
-        Step::Install => {}
+        Step::Install => return Space::new().into(),
         step => {
             let label = if step == Step::Wifi && !matches!(w.net, NetState::Connected(_)) { "Skip" } else { "Next" };
             r = r.push(big_key(label, Key::Signal, w.can_next().then_some(Msg::Next), p));
         }
     }
-    container(r).padding(Padding::from([14, 32])).into()
+    container(r).padding(Padding::from([12, 16])).into()
 }
 
 fn choice<'a>(on: bool, msg: Msg, inner: impl Into<El<'a, Msg>>, p: &'static Palette) -> El<'a, Msg> {
     let box_ = container(Space::new().width(10).height(10)).style(move |_| container::Style {
         background: Some(Background::Color(if on { p.signal } else { Color::TRANSPARENT })),
-        border: Border { color: if on { p.signal } else { p.line_strong }, width: 1.0, radius: 0.0.into() },
+        border: Border { color: if on { p.signal } else { p.line_strong }, width: 1.0, radius: 11.0.into() },
         ..Default::default()
     });
     button(row![box_, inner.into()].spacing(18).align_y(Alignment::Center))
         .width(Length::Fill)
-        .padding(Padding::from([18, 20]))
+        .padding(Padding::from([14, 8]))
         .style(move |_, st| button::Style {
-            background: Some(Background::Color(if on || matches!(st, button::Status::Hovered) {
+            background: Some(Background::Color(if matches!(st, button::Status::Hovered) {
                 p.raised
             } else {
-                p.panel
+                Color::TRANSPARENT
             })),
             text_color: p.text,
-            border: Border { color: if on { p.signal } else { p.line }, width: 1.0, radius: 0.0.into() },
+            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: 11.0.into() },
             ..Default::default()
         })
         .on_press(msg)
@@ -1434,14 +1380,12 @@ fn disk_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
     }
     if w.disks.is_empty() {
         col = col.push(text("No internal disk of at least 8 GB was found.").size(18).color(p.signal));
-        col = col.push(kit::label("THE USB STICK YOU STARTED FROM IS NEVER OFFERED", p));
     }
     for (i, d) in w.disks.iter().enumerate() {
         let on = i == w.disk_sel;
         let info = column![
             text(d.model.clone()).font(ui_bold()).size(20).color(p.text),
             kit::label(format!("/dev/{} · holds: {}", d.name, d.contents), p),
-            if on { kit::label_c("Everything on it is erased", p.signal) } else { kit::label("", p) },
         ]
         .spacing(4)
         .width(Length::Fill);
@@ -1452,8 +1396,8 @@ fn disk_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
             p,
         ));
     }
-    col = col.push(kit::label("THE USB STICK YOU STARTED FROM IS NEVER LISTED · UP / DOWN THEN ENTER", p));
-    scrollable(col.padding(Padding::from([24, 32]))).into()
+    col = col.push(kit::label("Your startup USB is excluded.", p));
+    crate::kit::scroll(col.padding(Padding::from([24, 32]))).into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1473,35 +1417,20 @@ fn field<'a>(
         .on_submit(Msg::Hot(Hot::Enter, false))
         .secure(secret)
         .size(15)
-        .padding(Padding::from([0, 14]))
-        .style(move |_, _| text_input::Style {
-            background: Background::Color(Color::TRANSPARENT),
-            border: Border::default(),
-            icon: p.muted,
-            placeholder: p.dim,
-            value: p.text,
-            selection: Color { a: 0.35, ..p.signal },
-        });
-    let boxed = container(input).height(44).align_y(Alignment::Center).style(move |_| container::Style {
-        background: Some(Background::Color(p.inset)),
-        border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-        ..Default::default()
-    });
+        .padding(Padding::from([11, 1]))
+        .style(move |_, status| kit::field_style(p, status));
     let note = match note {
         Some((t, c)) => kit::label_c(t, c),
         None => kit::label("", p),
     };
-    column![row![kit::label(label, p), Space::new().width(Length::Fill), note], boxed]
-        .spacing(6)
-        .width(Length::Fill)
-        .into()
+    column![row![kit::label(label, p), note].spacing(8).wrap(), input].spacing(3).width(Length::Fill).into()
 }
 
-fn you_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
-    let bad = |s: Option<&'static str>, show: bool| if show { s.map(|t| (t.to_string(), p.signal)) } else { None };
+fn you_page<'a>(w: &'a Wizard, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
+    let bad = |s: Option<&'static str>, show: bool| if show { s.map(|t| (t.to_string(), p.danger)) } else { None };
     let (score, word) = install::password_strength(&w.pass);
     let strength = row![
-        container(kit::cells(4, score as usize, if score >= 3 { p.spark } else { p.signal }, p)).width(160),
+        container(kit::cells(4, score as usize, if score >= 3 { p.spark } else { p.warning }, p)).width(160),
         kit::label(word, p)
     ]
     .spacing(12)
@@ -1511,15 +1440,17 @@ fn you_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
     } else if w.pass == w.pass2 {
         Some(("matches".to_string(), p.spark))
     } else {
-        Some(("not the same yet".to_string(), p.signal))
+        Some(("not the same yet".to_string(), p.danger))
+    };
+    let pair = |first: El<'a, Msg>, second: El<'a, Msg>| -> El<'a, Msg> {
+        if narrow { column![first, second].spacing(16).into() } else { row![first, second].spacing(24).into() }
     };
     let col = column![
-        row![
+        pair(
             field(NAME, "Your name", "Ann Lee", &w.name, false, None, Msg::Name, p),
             field(USER, "User name", "ann", &w.user, false, bad(w.user_problem(), !w.user.is_empty()), Msg::User, p),
-        ]
-        .spacing(24),
-        row![
+        ),
+        pair(
             column![
                 field(
                     "inst-pass",
@@ -1534,31 +1465,30 @@ fn you_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
                 strength
             ]
             .spacing(8)
-            .width(Length::Fill),
-            field("inst-pass2", "Again", "", &w.pass2, true, p2note, Msg::Pass2, p),
-        ]
-        .spacing(24),
+            .width(Length::Fill)
+            .into(),
+            field("inst-pass2", "Confirm password", "", &w.pass2, true, p2note, Msg::Pass2, p),
+        ),
         field("inst-host", "Computer name", "tripppin", &w.host, false, bad(w.host_problem(), true), Msg::Host, p),
-        kit::label("THE COMPUTER NAME IS HOW IT SHOWS UP ON YOUR NETWORK · TAB MOVES BETWEEN FIELDS", p),
+        kit::label("This name identifies your computer on the network.", p),
     ]
-    .spacing(22)
+    .spacing(if narrow { 16 } else { 22 })
     .width(Length::Fill)
-    .padding(Padding::from([24, 32]));
-    scrollable(col).into()
+    .padding(if narrow { [12, 16] } else { [18, 24] });
+    crate::kit::scroll(col).into()
 }
 
 fn wifi_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
     let (status, c) = match &w.net {
         NetState::Connected(s) => (format!("Connected to {s}; the installed system will remember it"), p.spark),
         NetState::Connecting(s) => (format!("Connecting to {s}…"), p.signal),
-        NetState::Failed(e) => (e.clone(), p.signal),
+        NetState::Failed(e) => (e.clone(), p.danger),
         NetState::Idle => ("You can skip this: tripppin installs without internet".to_string(), p.muted),
     };
     let scan =
         kit::key(if w.scanning { "Looking…" } else { "Scan again" }, Key::Ghost, (!w.scanning).then_some(Msg::Scan), p);
     let mut col =
-        column![row![kit::label_c(status, c), Space::new().width(Length::Fill), scan].align_y(Alignment::Center)]
-            .spacing(10);
+        column![row![kit::label_c(status, c), scan].spacing(12).align_y(Alignment::Center).wrap()].spacing(10);
     if w.nets.is_empty() {
         col = col.push(kit::label(if w.scanning { "Searching for networks…" } else { "No networks found" }, p));
     }
@@ -1575,8 +1505,12 @@ fn wifi_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
             i == w.net_sel,
             Msg::Net(i),
             row![
-                text(n.name.clone()).font(ui_bold()).size(18).color(p.text),
-                Space::new().width(Length::Fill),
+                text(n.name.clone())
+                    .font(ui_bold())
+                    .size(16)
+                    .color(p.text)
+                    .width(Length::Fill)
+                    .wrapping(text::Wrapping::WordOrGlyph),
                 tag,
                 bars
             ]
@@ -1595,15 +1529,19 @@ fn wifi_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
             .spacing(12),
         );
     }
-    scrollable(col.padding(Padding::from([24, 32]))).into()
+    crate::kit::scroll(col.padding(Padding::from([24, 32]))).into()
 }
 
 fn region_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
+    iced::widget::responsive(move |size| region_page_at(w, p, size.width < 620.0)).into()
+}
+
+fn region_page_at<'a>(w: &'a Wizard, p: &'static Palette, narrow: bool) -> El<'a, Msg> {
     let (g, gc) = match &w.guess {
         Guess::Looking => ("Looking up where you are…".to_string(), p.signal),
         Guess::Found(z) => (format!("Guessed from your connection: {z}"), p.spark),
         Guess::Failed => ("Could not guess; choose below".to_string(), p.muted),
-        Guess::Idle => ("Start typing to search either list".to_string(), p.muted),
+        Guess::Idle => (String::new(), p.muted),
     };
     let zl = install::filter_zones(&w.zones, &w.tz_filter);
     let kl = install::filter_keyboards(&w.kb_filter);
@@ -1633,10 +1571,10 @@ fn region_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
                     .on_press(mk(i)),
             );
         }
-        container(scrollable(c).id(id))
+        container(crate::kit::scroll(c).id(id))
             .height(Length::Fill)
             .style(move |_| container::Style {
-                border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
+                border: Border { color: p.line, width: 1.0, radius: 11.0.into() },
                 background: Some(Background::Color(p.panel)),
                 ..Default::default()
             })
@@ -1654,32 +1592,28 @@ fn region_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
             .width(Length::Fill)
             .into()
         };
-    column![
-        kit::label_c(g, gc),
-        row![
-            col(
-                "Time zone",
-                TZ_FILTER,
-                &w.tz_filter,
-                Msg::TzFilter,
-                list(ZONE_LIST, zones, w.tz, Msg::Zone),
-                w.region_focus == 0
-            ),
-            col(
-                "Keyboard",
-                KB_FILTER,
-                &w.kb_filter,
-                Msg::KbFilter,
-                list(KB_LIST, kbs, w.kb, Msg::Kb),
-                w.region_focus == 1
-            ),
-        ]
-        .spacing(24)
-        .height(Length::Fill),
-    ]
-    .spacing(14)
-    .padding(Padding::from([20, 32]))
-    .into()
+    let zones = col(
+        "Time zone",
+        TZ_FILTER,
+        &w.tz_filter,
+        Msg::TzFilter,
+        list(ZONE_LIST, zones, w.tz, Msg::Zone),
+        w.region_focus == 0,
+    );
+    let keyboards =
+        col("Keyboard", KB_FILTER, &w.kb_filter, Msg::KbFilter, list(KB_LIST, kbs, w.kb, Msg::Kb), w.region_focus == 1);
+    let lists: El<'a, Msg> = if narrow {
+        crate::kit::scroll(column![container(zones).height(190), container(keyboards).height(190)].spacing(14))
+            .height(Length::Fill)
+            .into()
+    } else {
+        row![zones, keyboards].spacing(24).height(Length::Fill).into()
+    };
+    let mut content = column![].spacing(14).height(Length::Fill).padding(Padding::from([12, 16]));
+    if !g.is_empty() {
+        content = content.push(kit::label_c(g, gc));
+    }
+    content.push(lists).into()
 }
 
 fn confirm_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
@@ -1691,18 +1625,12 @@ fn confirm_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
                     text(format!("Everything on {} {} GB will be erased.", d.model, d.gb()))
                         .font(ui_bold())
                         .size(24)
-                        .color(p.signal),
+                        .color(p.danger),
                     kit::label(format!("It holds: {}", d.contents), p),
                 ]
                 .spacing(6),
             )
-            .padding(20)
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                border: Border { color: p.signal, width: 1.0, radius: 0.0.into() },
-                background: Some(Background::Color(p.panel)),
-                ..Default::default()
-            }),
+            .width(Length::Fill),
         );
     }
     let net = match &w.net {
@@ -1717,20 +1645,20 @@ fn confirm_page<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
         spec("Keyboard", kb, p.text, p),
         spec("Network", net, p.text, p),
     ]);
-    scrollable(col.padding(Padding::from([24, 32]))).into()
+    crate::kit::scroll(col.padding(Padding::from([24, 32]))).into()
 }
 
 fn install_page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
     let Some(r) = &a.w.run else { return Space::new().into() };
     if let Some(e) = &r.error {
         let panel = column![
-            text(format!("Something went wrong: {e}")).font(ui_bold()).size(20).color(p.signal),
+            text(format!("Something went wrong: {e}")).font(ui_bold()).size(20).color(p.danger),
             kit::label("Your disk may be half written; nothing else was touched", p),
             kit::label(format!("Details: {LOG_PATH}"), p),
             row![big_key("Back and try again", Key::Signal, Some(Msg::Back), p)],
         ]
         .spacing(14);
-        return container(panel).padding(32).into();
+        return crate::kit::scroll(container(panel).padding(24)).into();
     }
     let n = r.shown.round() as usize;
     let mut steps = column![].spacing(0);
@@ -1748,8 +1676,12 @@ fn install_page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
                     .color(p.dim)
                     .width(30),
                 mark,
-                text(name.caps()).font(label_font()).size(12).color(c).width(220),
-                text(*what).size(crate::theme::T_SMALL).color(p.muted),
+                column![
+                    text(name.caps()).font(label_font()).size(14).color(c),
+                    text(*what).size(crate::theme::T_SMALL).color(p.muted).wrapping(text::Wrapping::WordOrGlyph)
+                ]
+                .width(Length::Fill)
+                .spacing(3),
             ]
             .spacing(14)
             .align_y(Alignment::Center)
@@ -1767,15 +1699,22 @@ fn install_page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
             kit::label(format!("Elapsed {}", duration_words(r.started.elapsed())), p)
         ]
         .align_y(Alignment::End),
-        kit::cells(50, n / 2, p.signal, p),
-        row![
-            kit::label_c("STEP", p.spark),
-            kit::mono(info.caps(), 12.5, p.text),
-            Space::new().width(Length::Fill),
-            log_key
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
+        iced::widget::progress_bar(0.0..=100.0, n as f32).girth(6).style(move |_| {
+            iced::widget::progress_bar::Style {
+                background: p.line.into(),
+                bar: p.signal.into(),
+                border: Border { radius: 4.0.into(), ..Default::default() },
+            }
+        }),
+        row![kit::label_c("STEP", p.spark), Space::new().width(Length::Fill), log_key]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        text(info.caps())
+            .font(label_font())
+            .size(14)
+            .color(p.text)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::WordOrGlyph),
         steps,
     ]
     .spacing(18);
@@ -1787,35 +1726,45 @@ fn install_page<'a>(a: &'a App, p: &'static Palette) -> El<'a, Msg> {
             .take(200)
             .rev()
             .fold(column![], |c, l| c.push(kit::mono(l.clone(), crate::theme::T_LABEL, p.muted)));
-        col = col.push(container(scrollable(lines.padding(12)).anchor_bottom().height(200).width(Length::Fill)).style(
-            move |_| container::Style {
-                background: Some(Background::Color(p.inset)),
-                border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
-                ..Default::default()
-            },
-        ));
+        col = col.push(
+            container(crate::kit::scroll(lines.padding(12)).anchor_bottom().height(200).width(Length::Fill)).style(
+                move |_| container::Style {
+                    background: Some(Background::Color(p.inset)),
+                    border: Border { color: p.line, width: 1.0, radius: 6.0.into() },
+                    ..Default::default()
+                },
+            ),
+        );
     }
-    scrollable(col.padding(Padding::from([24, 32]))).into()
+    crate::kit::scroll(col.padding(Padding::from([24, 32]))).into()
 }
 
 fn done<'a>(w: &'a Wizard, p: &'static Palette) -> El<'a, Msg> {
-    let c = column![
-        svg(logo(p)).width(90).height(108),
-        kit::label_c("06 — Done", p.spark),
-        text("Tripppin is installed").font(ui_bold()).size(44).color(p.text),
-        text("Take out the USB stick, then restart.").size(20).color(p.text),
-        kit::label(
-            format!(
-                "You will land on your own home screen, signed in as {} · no password needed at the console",
-                w.user
+    iced::widget::responsive(move |size| {
+        let compact = size.width < 580. || size.height < 460.;
+        let c = column![
+            svg(kit::logo(p)).width(90).height(108),
+            text("Tripppin is installed").font(ui_bold()).size(if compact { 30 } else { 44 }).center().color(p.text),
+            text("Take out the USB stick, then restart.").size(if compact { 17 } else { 20 }).center().color(p.text),
+            kit::label(
+                format!(
+                    "You will land on your own home screen, signed in as {} · no password needed at the console",
+                    w.user
+                ),
+                p
             ),
-            p
-        ),
-        big_key("Restart", Key::Signal, Some(Msg::Restart), p),
-    ]
-    .spacing(22)
-    .align_x(Alignment::Center);
-    container(c).center(Length::Fill).into()
+            big_key("Restart", Key::Signal, Some(Msg::Restart), p),
+        ]
+        .spacing(if compact { 16 } else { 22 })
+        .align_x(Alignment::Center);
+        container(
+            crate::kit::scroll(container(c).padding(24).width(Length::Fill).align_x(Alignment::Center))
+                .height(Length::Shrink),
+        )
+        .center(Length::Fill)
+        .into()
+    })
+    .into()
 }
 
 #[cfg(test)]

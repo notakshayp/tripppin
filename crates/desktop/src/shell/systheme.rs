@@ -27,9 +27,7 @@ fn rgb(c: iced::Color) -> String {
 /// Hyprland's window borders, the ground behind the windows and the window shadow.
 fn hyprland(mode: Mode, signal: usize) {
     let p = mode.palette_for(signal);
-    for cmd in
-        hyprland_cmds(&rgb(p.line_strong), &rgb(p.ground), if mode == Mode::Dark { "00000080" } else { "8f8a8060" })
-    {
+    for cmd in hyprland_cmds(&rgb(p.line), &rgb(p.ground), if mode == Mode::Dark { "00000032" } else { "16241a14" }) {
         let _ = hypr::request(&cmd);
     }
     let _ = hypr::request(&format!("keyword general:col.active_border rgb({})", rgb(p.signal)));
@@ -40,6 +38,17 @@ pub fn hyprland_cmds(border: &str, ground: &str, shadow: &str) -> Vec<String> {
         format!("keyword general:col.inactive_border rgb({border})"),
         format!("keyword misc:background_color rgb({ground})"),
         format!("keyword decoration:shadow:color rgba({shadow})"),
+        format!("keyword decoration:shadow:color_inactive rgba({shadow})"),
+        "keyword decoration:rounding 0".into(),
+        "keyword decoration:shadow:enabled false".into(),
+        "keyword general:border_size 0".into(),
+        "keyword general:resize_on_border true".into(),
+        "keyword general:extend_border_grab_area 13".into(),
+        "keyword dwindle:preserve_split true".into(),
+        "keyword dwindle:use_active_for_splits true".into(),
+        "keyword decoration:shadow:range 12".into(),
+        "keyword decoration:shadow:offset 0 3".into(),
+        "keyword decoration:shadow:render_power 3".into(),
     ]
 }
 
@@ -246,6 +255,7 @@ mod tests {
     #[test]
     fn hyprland_gets_borders_ground_and_shadow() {
         let c = hyprland_cmds("b3aea4", "e6e3dc", "8f8a8060");
+        assert!(c.iter().any(|s| s.ends_with("rounding 0")));
         assert_eq!(c[0], "keyword general:col.inactive_border rgb(b3aea4)");
         assert!(c[1].ends_with("rgb(e6e3dc)") && c[2].contains("rgba(8f8a8060)"));
     }

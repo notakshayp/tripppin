@@ -3,8 +3,8 @@
 use super::ui::{self, Dl, work};
 use crate::kit::{self, El, Key};
 use crate::theme::Palette;
-use iced::widget::{column, row, text_editor};
-use iced::{Alignment, Length, Task};
+use iced::widget::{column, text_editor};
+use iced::{Length, Task};
 use trip::model::ResourceMode;
 use trip::talk::Profile;
 use trip::voice;
@@ -311,85 +311,71 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
                 None => ui::status(
                     r.chosen,
                     if r.chosen {
-                        "in use"
+                        "In use"
                     } else if r.installed {
-                        "ready"
+                        "Ready"
                     } else if r.partial {
-                        "partial"
+                        "Partial"
                     } else {
-                        "not downloaded"
+                        "Not downloaded"
                     },
                     p,
                 ),
             };
-            let mut cells = vec![
-                ui::cell(ui::name(&title, &sub, p), Length::Fill),
-                ui::cell(state, if kit::stacked() { Length::Shrink } else { Length::Fixed(162.0) }),
-            ];
+            let mut actions = vec![state];
             if downloading.is_some() {
-                cells.push(kit::key("Cancel", Key::Ghost, Some(Msg::Cancel), p));
+                actions.push(kit::key("Cancel", Key::Ghost, Some(Msg::Cancel), p));
             } else if r.installed {
                 if !r.chosen {
-                    cells.push(kit::key("Use", Key::Solid, Some(Msg::Use(r.id)), p));
+                    actions.push(kit::key("Use", Key::Solid, Some(Msg::Use(r.id)), p));
                 }
-                cells.push(kit::key("Delete", Key::Ghost, Some(Msg::Delete(r.id)), p));
+                actions.push(kit::key("Delete", Key::Ghost, Some(Msg::Delete(r.id)), p));
             } else {
-                cells.push(kit::key(
+                actions.push(kit::key(
                     if r.partial { "Resume" } else { "Download" },
                     Key::Ghost,
                     s.dl.is_none().then_some(Msg::Download(r.id)),
                     p,
                 ));
             }
-            if kit::stacked() {
-                let mut cells = cells.into_iter();
-                let title = cells.next().expect("every speech model has a name");
-                column![title, ui::wrap_row(cells.collect())].spacing(10).into()
-            } else {
-                ui::line(cells)
-            }
+            column![ui::name(&title, &sub, p), ui::wrap_row(actions)].spacing(8).width(Length::Fill).into()
         })
         .collect();
     let list: El<'_, Msg> = if lines.is_empty() {
-        ui::muted(if s.loaded { "no speech models listed" } else { "reading..." }, p)
+        ui::muted(if s.loaded { "No speech models listed" } else { "Reading…" }, p)
     } else {
         ui::table(lines, p)
     };
     let v = &s.profile;
-    let permissions = |on, action, explanation| {
-        row![kit::toggle(on, action, p), ui::name(explanation, "", p)].spacing(12).align_y(Alignment::Center)
-    };
-    let actions = ui::wrap_row(vec![
-        kit::key(
-            if s.talk_busy {
-                if s.talking { "Stopping voice…" } else { "Starting voice…" }
-            } else if s.talking {
-                "Stop voice"
-            } else {
-                "Start voice"
-            },
-            Key::Signal,
-            (!s.talk_busy && (s.talking || (!s.dirty && s.loaded))).then_some(Msg::ToggleTalk),
+    let actions = column![
+        ui::setting(
+            if s.talking { "Voice is on" } else { "Voice is off" },
+            "",
+            ui::wrap_row(vec![
+                kit::key(
+                    if s.talk_busy {
+                        if s.talking { "Stopping voice…" } else { "Starting voice…" }
+                    } else if s.talking {
+                        "Stop voice"
+                    } else {
+                        "Start voice"
+                    },
+                    Key::Signal,
+                    (!s.talk_busy && (s.talking || (!s.dirty && s.loaded))).then_some(Msg::ToggleTalk),
+                    p,
+                ),
+                kit::key(
+                    "Preview voice",
+                    Key::Ghost,
+                    (!s.talk_busy && !s.dirty && !s.talking && s.loaded).then_some(Msg::Preview),
+                    p,
+                )
+            ]),
             p,
         ),
-        kit::key(
-            "Preview voice",
-            Key::Ghost,
-            (!s.talk_busy && !s.dirty && !s.talking && s.loaded).then_some(Msg::Preview),
-            p,
-        ),
-        ui::status(
-            s.talking,
-            if s.talk_busy {
-                if s.talking { "Stopping…" } else { "Starting…" }
-            } else if s.talking {
-                "Voice on"
-            } else {
-                "Off"
-            },
-            p,
-        ),
-    ]);
+        ui::muted("Dictation shortcut · Super + M", p),
+    ]
+    .spacing(10);
     let resources = ui::wrap_row(
         [("Eco", ResourceMode::Eco), ("Balanced", ResourceMode::Balanced), ("Performance", ResourceMode::Performance)]
             .into_iter()
@@ -414,88 +400,86 @@ pub fn view<'a>(s: &'a State, p: &'static Palette) -> El<'a, Msg> {
     if !s.notice.is_empty() {
         save = save.push(ui::note(&s.notice, p));
     }
+    let wake = column![
+        ui::setting(
+            "Listen for wake phrase",
+            &format!("Say “Hey {}” after starting voice.", v.name.trim()),
+            kit::toggle(v.wake, Msg::Wake, p),
+            p
+        ),
+        ui::muted("Stop voice, then repeat the phrase five times to train it.", p),
+        ui::wrap_row(vec![
+            kit::key(
+                if s.wake_busy { "Recording…" } else { "Train phrase" },
+                Key::Ghost,
+                (!s.wake_busy && !s.talk_busy && !s.talking && !s.dirty && s.loaded && !v.name.trim().is_empty())
+                    .then_some(Msg::EnrollWake),
+                p
+            ),
+            kit::key(
+                "Forget samples",
+                Key::Ghost,
+                (!s.wake_busy && !s.talk_busy && !s.talking).then_some(Msg::ForgetWake),
+                p
+            ),
+        ])
+    ]
+    .spacing(12);
+    let personality = ui::table(
+        vec![
+            ui::setting("Humour", "", ui::fader(v.humour, Msg::Humour, p.signal, p), p),
+            ui::setting("Warmth", "", ui::fader(v.warmth, Msg::Warmth, p.signal, p), p),
+            ui::setting("Brevity", "", ui::fader(v.brevity, Msg::Brevity, p.signal, p), p),
+            ui::setting("Speed", "", ui::fader(v.speed, Msg::Speed, p.signal, p), p),
+            ui::setting("Expression", "", ui::fader(v.expressiveness, Msg::Expression, p.signal, p), p),
+        ],
+        p,
+    );
     ui::page(
         if s.notice.is_empty() { &s.msg } else { &s.notice },
         vec![
-            ui::spec(
-                "Conversation",
-                column![actions, ui::name("Start voice to use the microphone. Stop voice to end the session.", "", p)]
-                    .spacing(8),
-                p,
-            ),
-            ui::spec(
-                "Local AI resources",
+            ui::block("Conversation", actions, p),
+            ui::block(
+                "Assistant profile",
                 column![
-                    resources,
-                    ui::name(
-                        "Eco leaves more CPU for your apps. A new budget applies when the model service restarts.",
-                        "",
-                        p
-                    )
+                    ui::setting("Assistant name", "", ui::field("Tars", &v.name, false, Msg::Name, None, p), p),
+                    ui::setting("Call me", "", ui::field("Your name", &v.address, false, Msg::Address, None, p), p),
                 ]
-                .spacing(8),
+                .spacing(14),
                 p,
             ),
-            ui::spec("Assistant name", ui::field("Tars", &v.name, false, Msg::Name, None, p), p),
-            ui::spec("Call me", ui::field("Your name", &v.address, false, Msg::Address, None, p), p),
-            ui::spec(
-                "Wake phrase",
-                column![
-                    permissions(
-                        v.wake,
-                        Msg::Wake,
-                        &format!("Wait for “Hey {}” after starting voice. No listening at login.", v.name.trim()),
-                    ),
-                    ui::name(
-                        &format!("Enrollment records five repeats of “Hey {}”. Hands-free standby begins only after you manually start voice.", v.name.trim()),
-                        "",
-                        p
-                    ),
-                    ui::wrap_row(vec![
-                        kit::key(
-                            if s.wake_busy { "Recording wake phrase…" } else { "Train wake phrase" },
-                            Key::Ghost,
-                            (!s.wake_busy && !s.talk_busy && !s.talking && !s.dirty && s.loaded && !v.name.trim().is_empty())
-                                .then_some(Msg::EnrollWake),
-                            p,
-                        ),
-                        kit::key(
-                            "Forget samples",
-                            Key::Ghost,
-                            (!s.wake_busy && !s.talk_busy && !s.talking).then_some(Msg::ForgetWake),
-                            p,
-                        ),
-                    ])
-                ]
-                .spacing(8),
-                p,
-            ),
-            ui::spec(
-                "Cloud access",
-                permissions(
-                    v.cloud,
-                    Msg::Cloud,
-                    "Allow voice transcripts and memory notes to be sent to your configured cloud provider.",
+            ui::block("Wake phrase", wake, p),
+            ui::block(
+                "Privacy",
+                ui::setting(
+                    "Cloud access",
+                    "Send transcripts and memory notes to your cloud provider.",
+                    kit::toggle(v.cloud, Msg::Cloud, p),
+                    p,
                 ),
                 p,
             ),
-            ui::spec("Humour", ui::fader(v.humour, Msg::Humour, p.signal, p), p),
-            ui::spec("Warmth", ui::fader(v.warmth, Msg::Warmth, p.signal, p), p),
-            ui::spec("Brevity", ui::fader(v.brevity, Msg::Brevity, p.signal, p), p),
-            ui::spec("Speed", ui::fader(v.speed, Msg::Speed, p.signal, p), p),
-            ui::spec("Expression", ui::fader(v.expressiveness, Msg::Expression, p.signal, p), p),
-            ui::spec(
+            ui::block("Voice preferences", personality, p),
+            ui::block(
                 "Memory",
                 column![
                     memory,
-                    ui::muted(format!("{} / 2048 bytes · Don't include secrets", s.memory.text().len()), p)
+                    ui::muted(format!("{} / 2048 bytes · Avoid including secrets", s.memory.text().len()), p)
                 ]
-                .spacing(6),
+                .spacing(8),
                 p,
             ),
-            ui::spec("Preferences", save, p),
-            ui::spec("Dictation", ui::value("Super + M starts and stops", p), p),
-            ui::block("Shared speech recognition", list, p),
+            ui::block("Preferences", save, p),
+            ui::block(
+                "Local AI resources",
+                column![
+                    resources,
+                    ui::muted("Eco leaves more CPU for your apps. Changes apply when the model service restarts.", p)
+                ]
+                .spacing(12),
+                p,
+            ),
+            ui::block("Speech recognition models", list, p),
         ],
         p,
     )

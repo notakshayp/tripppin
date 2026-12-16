@@ -1,5 +1,5 @@
 //! The app launcher (Super+D): a full-screen overlay with a FIND field and every installed app
-//! in a grid, our own first, the rest alphabetical under letter labels.
+//! in a list, our own first, the rest alphabetical under letter labels.
 //!
 //! Like the overview it is drawn by the running shell as one more layer surface;
 //! `tripppin-desktop shell --apps` tells the shell to toggle it through the shell socket, and
@@ -9,30 +9,31 @@ use super::dock::{self, Pin};
 use super::hypr;
 use crate::kit::{self, El};
 use crate::spring::Spring;
-use crate::theme::Caps;
 use crate::theme::{Mode, Palette, label_bold, label_font, ui_bold};
-use iced::widget::{Space, button, column, container, image, mouse_area, row, scrollable, svg, text};
-use iced::{Alignment, Background, Border, Color, Length, Padding, Subscription, Task, event, keyboard};
+use iced::widget::{button, column, container, image, mouse_area, row, scrollable, svg, text};
+use iced::{Alignment, Background, Color, Length, Padding, Subscription, Task, event, keyboard};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const COLS: usize = 7;
-const TILE_W: f32 = 130.0;
-const TILE_H: f32 = 104.0;
-const GAP: f32 = 8.0;
-const LABEL_H: f32 = 30.0;
+const COLS: usize = 1;
+const TILE_W: f32 = 520.0;
+const TILE_H: f32 = 50.0;
+const GAP: f32 = 0.0;
+const LABEL_H: f32 = 26.0;
 const GRID_W: f32 = COLS as f32 * TILE_W + (COLS as f32 - 1.0) * GAP;
 const OURS_LABEL: &str = "TRIPPPIN";
 
 /// Our own apps, always first: name, command, window class, dock label, glyph.
-const OURS: [(&str, &str, &str, &str, &str); 6] = [
-    ("Ask", "tripppin-desktop ask", "tripppin-ask", "ASK", "AI"),
-    ("Trippers", "tripppin-desktop trippers", "tripppin-trippers", "TRIPRS", "[:]"),
-    ("Files", "tripppin-desktop files", "tripppin-files", "FILES", "[=]"),
-    ("Apps", "tripppin-desktop apps", "tripppin-apps", "STORE", "[+]"),
-    ("Settings", "tripppin-desktop settings", "tripppin-settings", "SET", "(*)"),
-    ("Terminal", "kitty", "kitty", "TERM", ">_"),
+const OURS: [(&str, &str, &str, &str, &str); 8] = [
+    ("Ask", "tripppin-desktop ask", "tripppin-ask", "ASK", "ask"),
+    ("Trippers", "tripppin-desktop trippers", "tripppin-trippers", "TRIPRS", "trippers"),
+    ("Files", "tripppin-desktop files", "tripppin-files", "FILES", "files"),
+    ("Widgets", "tripppin-desktop widgets --arrange", "tripppin-widgets", "WIDGETS", "widgets"),
+    ("Windows", "tripppin-desktop shell --overview", "tripppin-overview", "WINDOWS", "windows"),
+    ("Apps", "tripppin-desktop apps", "tripppin-apps", "STORE", "apps"),
+    ("Settings", "tripppin-desktop settings", "tripppin-settings", "SET", "settings"),
+    ("Terminal", "kitty", "kitty", "TERM", "terminal"),
 ];
 
 // ---- the list of apps -------------------------------------------------------------------
@@ -627,19 +628,12 @@ fn fade(c: Color, a: f32) -> Color {
     Color { a: c.a * a.clamp(0.0, 1.0), ..c }
 }
 
-fn outline(c: Color) -> Border {
-    Border { color: c, width: 1.0, radius: 0.0.into() }
-}
-
 fn art<'a>(a: &App, p: &'static Palette, t: f32) -> El<'a, Ev> {
-    let size = 44.0;
-    if let Some(g) = &a.glyph {
-        let c = fade(p.text, t);
-        return container(text(crate::theme::shown(g.clone())).font(label_bold()).size(26).color(c))
-            .width(size)
-            .height(size)
-            .center(Length::Shrink)
-            .into();
+    let size = 32.;
+    if a.ours
+        && let Some(handle) = super::marks::builtin(&a.class)
+    {
+        return svg(handle).width(size).height(size).opacity(t).into();
     }
     match &a.icon {
         Some(path) if path.extension().is_some_and(|e| e == "svg") => {
@@ -647,13 +641,11 @@ fn art<'a>(a: &App, p: &'static Palette, t: f32) -> El<'a, Ev> {
         }
         Some(path) => image(image::Handle::from_path(path)).width(size).height(size).opacity(t).into(),
         None => {
-            let c = fade(p.line_strong, t);
             let initial = a.name.chars().next().unwrap_or('?').to_uppercase().to_string();
             container(text(crate::theme::shown(initial)).font(label_bold()).size(15).color(fade(p.muted, t)))
                 .width(size)
                 .height(size)
                 .center(Length::Shrink)
-                .style(move |_| container::Style { border: outline(c), ..Default::default() })
                 .into()
         }
     }
@@ -662,60 +654,56 @@ fn art<'a>(a: &App, p: &'static Palette, t: f32) -> El<'a, Ev> {
 fn tile<'a>(l: &'a Launcher, p: &'static Palette, i: usize, selected: bool, t: f32) -> El<'a, Ev> {
     let a = &l.apps[i];
     let body: El<'a, Ev> = if l.menu == Some(i) {
-        let pin = if l.is_pinned(a) { "UNPIN" } else { "PIN TO DOCK" };
-        let mut col = column![action(pin, p, Ev::Pin(i), p.text), kit::rule(p.line)];
+        let pin = if l.is_pinned(a) { "Unpin" } else { "Pin to dock" };
+        let mut col = row![action(pin, p, Ev::Pin(i), p.text), kit::vrule(p.line)];
         if !a.ours {
             col = col
-                .push(action(if a.hidden { "UNHIDE" } else { "HIDE FROM APPS" }, p, Ev::Hide(i), p.muted))
-                .push(kit::rule(p.line));
+                .push(action(if a.hidden { "Unhide" } else { "Hide from apps" }, p, Ev::Hide(i), p.muted))
+                .push(kit::vrule(p.line));
         }
-        col.push(action("OPEN", p, Ev::Launch(i), p.muted)).into()
+        col.push(action("Open", p, Ev::Launch(i), p.muted)).into()
     } else {
-        let name: String = a.name.caps().chars().take(15).collect();
-        let pinned = l.is_pinned(a);
         button(
             container(
-                column![art(a, p, t), kit::mono(name, 10.0, fade(if selected { p.signal } else { p.muted }, t))]
-                    .spacing(10)
-                    .align_x(Alignment::Center),
+                row![
+                    container(art(a, p, t)).center(40),
+                    text(a.name.clone())
+                        .font(crate::theme::ui())
+                        .size(16.0)
+                        .wrapping(text::Wrapping::None)
+                        .width(Length::Fill)
+                        .color(fade(p.text, t)),
+                ]
+                .spacing(14)
+                .align_y(Alignment::Center),
             )
-            .center(Length::Fill),
+            .padding(Padding::from([7.0, 11.0]))
+            .center_y(Length::Fill)
+            .clip(true),
         )
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(0)
         .style(move |_, st| button::Style {
-            background: (selected || matches!(st, button::Status::Hovered | button::Status::Pressed))
-                .then_some(Background::Color(p.raised)),
-            text_color: p.text,
-            border: Border {
-                color: if selected {
-                    p.signal
-                } else if pinned {
-                    p.line_strong
-                } else {
-                    Color::TRANSPARENT
-                },
-                width: 1.0,
-                radius: 0.0.into(),
+            background: if selected {
+                Some(Background::Color(fade(p.raised, t)))
+            } else if matches!(st, button::Status::Hovered | button::Status::Pressed) {
+                Some(Background::Color(fade(p.grid, t * 0.55)))
+            } else {
+                None
             },
+            text_color: p.text,
+            border: iced::border::rounded(12),
             ..Default::default()
         })
         .on_press(Ev::Launch(i))
         .into()
     };
-    mouse_area(
-        container(body)
-            .width(TILE_W)
-            .height(TILE_H)
-            .style(move |_| container::Style { border: outline(fade(p.line, t)), ..Default::default() }),
-    )
-    .on_right_press(Ev::Menu(i))
-    .into()
+    mouse_area(container(body).width(Length::Fill).height(TILE_H)).on_right_press(Ev::Menu(i)).into()
 }
 
 fn action<'a>(label: &str, p: &'static Palette, on: Ev, c: Color) -> El<'a, Ev> {
-    button(container(kit::mono(label, 10.0, c)).center(Length::Fill))
+    button(container(text(label.to_owned()).font(label_font()).size(12.0).color(c)).center(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(0)
@@ -730,6 +718,10 @@ fn action<'a>(label: &str, p: &'static Palette, on: Ev, c: Color) -> El<'a, Ev> 
 }
 
 pub fn view(l: &Launcher) -> El<'_, Ev> {
+    iced::widget::responsive(move |size| view_at(l, size)).into()
+}
+
+fn view_at(l: &Launcher, size: iced::Size) -> El<'_, Ev> {
     let p = l.mode.palette();
     let t = l.enter.value.clamp(0.0, 1.0);
     let shown = l.shown();
@@ -740,16 +732,27 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
     for it in items {
         match it {
             Item::Label(s) => {
-                grid = grid
-                    .push(container(kit::mono(s, 11.0, fade(p.dim, t))).height(LABEL_H - GAP).align_y(Alignment::End));
+                if s == OURS_LABEL {
+                    continue;
+                }
+                grid = grid.push(
+                    container(
+                        text(if s == OURS_LABEL { "Tripppin".to_owned() } else { s })
+                            .font(ui_bold())
+                            .size(11.0)
+                            .color(fade(p.dim, t)),
+                    )
+                    .height(LABEL_H - GAP)
+                    .align_y(Alignment::End),
+                );
             }
             Item::Headers(segs) => {
                 let mut hdrs = row![].spacing(GAP);
                 for (s, span) in segs {
                     let w = span as f32 * TILE_W + span.saturating_sub(1) as f32 * GAP;
                     hdrs = hdrs.push(
-                        container(kit::mono(s, 11.0, fade(p.dim, t)))
-                            .width(w)
+                        container(text(s).font(ui_bold()).size(11.0).color(fade(p.dim, t)))
+                            .width(w.min((size.width - 56.0).max(0.0)))
                             .height(LABEL_H - GAP)
                             .align_y(Alignment::End),
                     );
@@ -757,7 +760,7 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
                 grid = grid.push(hdrs);
             }
             Item::Row(r) => {
-                let mut tiles = row![].spacing(GAP);
+                let mut tiles = row![].spacing(GAP).width(Length::Fill);
                 for pos in r {
                     tiles = tiles.push(tile(l, p, shown[pos], pos == l.sel, t));
                 }
@@ -769,102 +772,78 @@ pub fn view(l: &Launcher) -> El<'_, Ev> {
         let msg = if l.apps.is_empty() { "LOOKING FOR APPS…" } else { "NOTHING INSTALLED MATCHES" };
         container(kit::mono(msg, 11.0, fade(p.dim, t))).padding(12).into()
     } else {
-        crate::elastic::elastic(scrollable(grid).id(scroll_id()).width(Length::Fill).height(Length::Fill)).into()
+        container(
+            crate::kit::scroll(container(grid).width(Length::Fill))
+                .id(scroll_id())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .into()
     };
-
-    let head = row![
-        text("Apps").font(ui_bold()).size(34).color(fade(p.text, t)),
-        Space::new().width(Length::Fill),
-        text(crate::theme::shown("TYPE TO FIND · ENTER OPENS · RIGHT-CLICK FOR MORE · ESC TO CLOSE"))
-            .font(label_font())
-            .size(11)
-            .color(fade(p.dim, t)),
-    ]
-    .align_y(Alignment::End);
 
     let caret = if t > 0.9 { "_" } else { "" };
     let find = container(
         row![
-            kit::mono("FIND", 11.0, fade(p.signal, t)),
-            kit::mono(format!("{}{caret}", l.query), 14.0, fade(p.text, t)),
-            Space::new().width(Length::Fill),
-            kit::mono(format!("{} APPS", shown.len()), 11.0, fade(p.dim, t)),
+            kit::icon(kit::Icon::Search, 20.0, fade(p.muted, t)),
+            text(if l.query.is_empty() { "Find an app".to_string() } else { format!("{}{caret}", l.query) })
+                .font(crate::theme::ui())
+                .size(22.0)
+                .wrapping(text::Wrapping::None)
+                .width(Length::Fill)
+                .color(fade(if l.query.is_empty() { p.muted } else { p.text }, t)),
         ]
         .spacing(16)
         .align_y(Alignment::Center),
     )
-    .padding(Padding::from([0.0, 14.0]))
-    .height(44)
+    .padding(Padding::from([0.0, 6.0]))
+    .height(48)
     .align_y(Alignment::Center)
     .width(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(fade(p.panel, t))),
-        border: outline(fade(p.line_strong, t)),
-        ..Default::default()
-    });
+    .clip(true);
+    let find =
+        find.style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() });
 
     let store_label = if searching {
-        format!("NOT INSTALLED? FIND \"{}\" IN APPS →", l.query.trim().caps())
+        format!("Search more apps for ‘{}’ →", l.query.trim())
     } else {
-        "NOT INSTALLED? FIND IT IN APPS →".to_string()
+        "Browse more apps →".to_string()
     };
-    let store = button(
-        container(kit::mono(store_label, 11.0, fade(p.text, t)))
-            .padding(Padding::from([0.0, 14.0]))
-            .center_y(Length::Fill),
-    )
-    .width(Length::Fill)
-    .height(40)
-    .padding(0)
-    .style(move |_, st| button::Style {
-        background: Some(Background::Color(if matches!(st, button::Status::Hovered | button::Status::Pressed) {
-            p.raised
-        } else {
-            fade(p.panel, t)
-        })),
-        text_color: p.text,
-        border: outline(fade(p.line_strong, t)),
-        ..Default::default()
-    })
-    .on_press(Ev::Store);
-
+    let store = button(text(store_label).font(label_font()).size(13).color(fade(p.muted, t)))
+        .padding(Padding::from([10, 8]))
+        .style(move |_, st| button::Style {
+            background: matches!(st, button::Status::Hovered | button::Status::Pressed)
+                .then_some(Background::Color(p.raised)),
+            ..Default::default()
+        })
+        .on_press(Ev::Store);
     let hidden_n = l.hidden_count();
     let toggle = button(
-        container(kit::mono(
-            if l.show_hidden { "HIDE THE HIDDEN APPS".to_string() } else { format!("SHOW HIDDEN ({hidden_n})") },
-            10.5,
-            fade(p.muted, t),
-        ))
-        .padding(Padding::from([0.0, 14.0]))
-        .center_y(Length::Fill),
+        text(if l.show_hidden { "Hide hidden apps".to_string() } else { format!("Show hidden ({hidden_n})") })
+            .font(label_font())
+            .size(13)
+            .color(fade(p.muted, t)),
     )
-    .height(28)
-    .padding(0)
+    .padding(Padding::from([10, 8]))
     .style(move |_, st| button::Style {
         background: matches!(st, button::Status::Hovered | button::Status::Pressed)
-            .then_some(Background::Color(fade(p.raised, t))),
-        text_color: p.text,
+            .then_some(Background::Color(p.raised)),
         ..Default::default()
     })
     .on_press(Ev::ToggleHidden);
-    let bottom = row![store, toggle].spacing(8).align_y(Alignment::Center);
-
-    // It settles in: the content rises a little as it fades up.
-    let rise = (1.0 - l.enter.value).clamp(0.0, 1.0) * 28.0;
-    let content = column![head, kit::rule(fade(p.line, t)), find, body, bottom].spacing(14).width(GRID_W + 16.0);
+    let body = column![body, kit::rule(fade(p.line, t)), row![store, toggle].wrap()].spacing(8);
+    let rise = (1.0 - l.enter.value).clamp(0.0, 1.0) * 20.0;
+    let content = column![find, body].spacing(14).width(Length::Fill).height(Length::Fill);
+    let inner = container(content).max_width(GRID_W).width(Length::Fill).height(Length::Fill);
     mouse_area(
-        container(container(content).padding(Padding {
-            top: 36.0 + rise,
-            bottom: 40.0 - rise.min(28.0),
-            ..Padding::ZERO
-        }))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .center_x(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(fade(p.inset, 0.97 * t))),
-            ..Default::default()
-        }),
+        container(inner)
+            .padding(Padding { top: (size.height * 0.16).min(140.0) + rise, bottom: 16.0, left: 16.0, right: 16.0 })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .style(move |_| container::Style { background: Some(Background::Color(p.panel)), ..Default::default() }),
     )
     .on_press(Ev::Close)
     .into()

@@ -2,12 +2,142 @@
 //! field over a scrollable list of a provider's models, each with its context and price and a
 //! USE key. The windows own the state; this only draws it and loads the lists.
 
-use crate::kit::{self, El, Icon, Key};
+use crate::kit::{self, El, Icon};
 use crate::theme::Caps;
 use crate::theme::{self, Palette};
-use iced::widget::{column, container, row, scrollable, text, text_input};
-use iced::{Alignment, Background, Border, Color, Length, Padding, Task};
+use iced::widget::{button, column, container, row, text, text_input};
+use iced::{Alignment, Background, Color, Length, Padding, Task};
 use trip::providers::{self, RemoteModel};
+
+/// Trusted local marks only. A custom server never gets an automatic network lookup.
+fn brand(id: &str) -> Option<&'static [u8]> {
+    Some(match id {
+        "anthropic" => include_bytes!("../assets/providers/anthropic.svg"),
+        "openai" => include_bytes!("../assets/providers/openai.svg"),
+        "google" => include_bytes!("../assets/providers/google.svg"),
+        "gemini" => include_bytes!("../assets/providers/googlegemini.svg"),
+        "openrouter" => include_bytes!("../assets/providers/openrouter.svg"),
+        "huggingface" => include_bytes!("../assets/providers/huggingface.svg"),
+        "mistral" => include_bytes!("../assets/providers/mistralai.svg"),
+        "deepseek" => include_bytes!("../assets/providers/deepseek.svg"),
+        "sarvam" => include_bytes!("../assets/providers/sarvam.svg"),
+        "meta" => include_bytes!("../assets/providers/meta.svg"),
+        "nvidia" => include_bytes!("../assets/providers/nvidia.svg"),
+        "alibaba" => include_bytes!("../assets/providers/alibaba.svg"),
+        "qwen" => include_bytes!("../assets/providers/qwen.svg"),
+        "groq" => include_bytes!("../assets/providers/groq.svg"),
+        "xai" => include_bytes!("../assets/providers/xai.svg"),
+        "together" => include_bytes!("../assets/providers/together.svg"),
+        _ => return None,
+    })
+}
+
+/// A locally embedded mark inferred from a model ID. Unknown or custom models have no mark.
+/// This keeps the picker useful for OpenRouter and other catalogs that mix model makers.
+fn model_brand(id: &str) -> Option<&'static [u8]> {
+    let id = id.to_ascii_lowercase();
+    // A catalog namespace identifies the maker even when the base model is from another family.
+    if let Some((maker, name)) = id.split_once('/') {
+        match maker {
+            "meta-llama" | "meta" => return brand("meta"),
+            "google" if name.contains("gemini") => return brand("gemini"),
+            "mistralai" => return brand("mistral"),
+            "x-ai" => return brand("xai"),
+            "sarvam-ai" => return brand("sarvam"),
+            "nvidia" | "google" | "openai" | "anthropic" | "deepseek" | "qwen" => return brand(maker),
+            _ => {}
+        }
+    }
+    let provider = if id.contains("llama") || id.contains("meta-") || id.starts_with("meta/") {
+        "meta"
+    } else if id.contains("nvidia") || id.contains("nemotron") {
+        "nvidia"
+    } else if id.contains("gemma") {
+        "google"
+    } else if id.contains("gemini") {
+        "gemini"
+    } else if id.contains("gpt-")
+        || id.starts_with("openai/")
+        || id.contains("chatgpt")
+        || ["o1", "o3", "o4"].iter().any(|family| id == *family || id.starts_with(&format!("{family}-")))
+    {
+        "openai"
+    } else if id.contains("sarvam") {
+        "sarvam"
+    } else if id.contains("claude") || id.starts_with("anthropic/") {
+        "anthropic"
+    } else if id.contains("deepseek") {
+        "deepseek"
+    } else if id.contains("mistral") || id.contains("mixtral") {
+        "mistral"
+    } else if id.contains("grok") {
+        "xai"
+    } else if id.contains("qwen") {
+        "qwen"
+    } else {
+        return None;
+    };
+    brand(provider)
+}
+
+/// Model maker mark for model picker rows. Falls back to the neutral terminal glyph.
+pub fn model_mark<'a, M: 'a>(id: &str, size: f32, p: &'static Palette) -> El<'a, M> {
+    use iced::widget::svg;
+    match model_brand(id) {
+        Some(bytes) => container(
+            svg(svg::Handle::from_memory(bytes))
+                .content_fit(iced::ContentFit::Contain)
+                .width(size)
+                .height(size)
+                .style(move |_, _| svg::Style { color: Some(p.text) }),
+        )
+        .center(size)
+        .into(),
+        None => kit::icon(Icon::Terminal, size, p.muted),
+    }
+}
+
+pub fn provider_mark<'a, M: 'a>(id: &str, size: f32, p: &'static Palette) -> El<'a, M> {
+    use iced::widget::svg;
+    use std::sync::OnceLock;
+    static MARKS: OnceLock<std::collections::HashMap<&'static str, svg::Handle>> = OnceLock::new();
+    let marks = MARKS.get_or_init(|| {
+        providers::PROVIDERS.iter().filter_map(|pr| Some((pr.id, svg::Handle::from_memory(brand(pr.id)?)))).collect()
+    });
+    match marks.get(id) {
+        Some(mark) => {
+            svg(mark.clone()).width(size).height(size).style(move |_, _| svg::Style { color: Some(p.text) }).into()
+        }
+        None => kit::icon(Icon::Terminal, size, p.muted),
+    }
+}
+
+#[test]
+fn common_catalog_models_have_marks() {
+    for (id, maker) in [
+        ("meta-llama/llama-3", "meta"),
+        ("nvidia/nemotron", "nvidia"),
+        ("nvidia/llama-3.1-nemotron", "nvidia"),
+        ("deepseek/deepseek-r1-distill-llama-70b", "deepseek"),
+        ("nemotron-4", "nvidia"),
+        ("google/gemini-2", "gemini"),
+        ("google/gemma-3", "google"),
+        ("o3-mini", "openai"),
+        ("openai/gpt-4", "openai"),
+        ("sarvam-ai/sarvam", "sarvam"),
+        ("qwen/qwen3", "qwen"),
+    ] {
+        assert_eq!(model_brand(id), brand(maker), "{id}");
+    }
+    assert_ne!(brand("qwen"), brand("alibaba"));
+    assert_eq!(model_brand("custom-unknown"), None);
+}
+#[test]
+fn every_named_service_has_an_embedded_mark() {
+    for pr in providers::PROVIDERS {
+        assert_eq!(brand(pr.id).is_some(), pr.id != "own", "{}", pr.id);
+    }
+}
 
 /// Rows drawn at once; a longer list says how many more a search would show.
 const SHOWN: usize = 60;
@@ -208,36 +338,56 @@ pub fn visible<'a>(models: &'a [RemoteModel], query: &str, p: &Prefs) -> Vec<&'a
 
 /// The sort keys and filter toggles under the search field.
 fn filter_bar<'a, M: Clone + 'a>(p: &Prefs, on_pref: &impl Fn(Pref) -> M, pal: &'static Palette) -> El<'a, M> {
-    let kind = |on: bool| if on { Key::Solid } else { Key::Ghost };
-    let mut keys = row![kit::mono("SORT", theme::T_LABEL, pal.muted)].spacing(6).align_y(Alignment::Center);
+    let chip = |label: &str, active: bool, msg: M| -> El<'a, M> {
+        button(
+            text(label.to_owned())
+                .font(if active { theme::ui_bold() } else { theme::ui() })
+                .size(13)
+                .color(if active { pal.selected_ink() } else { pal.muted }),
+        )
+        .padding(Padding::from([5, 8]))
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(if active {
+                pal.selected()
+            } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                pal.raised
+            } else {
+                Color::TRANSPARENT
+            })),
+            border: iced::border::rounded(8),
+            ..Default::default()
+        })
+        .on_press(msg)
+        .into()
+    };
+    let mut sort = row![text("Sort").font(theme::ui()).size(13).color(pal.muted)].spacing(4).align_y(Alignment::Center);
     for s in Sort::ALL {
-        keys = keys.push(kit::key(s.word(), kind(p.sort == s), Some(on_pref(Pref::Sort(s))), pal));
+        let label = match s {
+            Sort::Name => "Name",
+            Sort::Price => "Price",
+            Sort::Context => "Context",
+        };
+        sort = sort.push(chip(label, p.sort == s, on_pref(Pref::Sort(s))));
     }
-    keys = keys.push(kit::mono("SHOW", theme::T_LABEL, pal.muted));
-    keys = keys.push(kit::key("Free only", kind(p.free), Some(on_pref(Pref::Free)), pal));
-    keys = keys.push(kit::key("Tools", kind(p.tools), Some(on_pref(Pref::Tools)), pal));
-    keys = keys.push(kit::key("Reasoning", kind(p.reasoning), Some(on_pref(Pref::Reasoning)), pal));
+    let mut filters =
+        row![text("Show").font(theme::ui()).size(13).color(pal.muted)].spacing(4).align_y(Alignment::Center);
+    filters = filters.push(chip("Free only", p.free, on_pref(Pref::Free)));
+    filters = filters.push(chip("Tools", p.tools, on_pref(Pref::Tools)));
+    filters = filters.push(chip("Reasoning", p.reasoning, on_pref(Pref::Reasoning)));
     for (n, label) in MIN_CONTEXTS {
-        keys = keys.push(kit::key(label, kind(p.min_context == n), Some(on_pref(Pref::MinContext(n))), pal));
+        filters = filters.push(chip(label, p.min_context == n, on_pref(Pref::MinContext(n))));
     }
-    keys.wrap().into()
+    column![sort.wrap(), filters.wrap()].spacing(6).into()
 }
 
 fn search_field<'a, M: Clone + 'a>(query: &str, on_query: impl Fn(String) -> M + 'a, p: &'static Palette) -> El<'a, M> {
-    let input = text_input("search models", query)
+    let input = text_input("Search models…", query)
         .id(SEARCH_ID)
         .on_input(on_query)
-        .font(theme::label_font())
-        .size(12)
-        .padding(Padding::from([11, 12]))
-        .style(move |_, _| text_input::Style {
-            background: Background::Color(p.inset),
-            border: Border { color: p.line_strong, width: 1.0, radius: 0.0.into() },
-            icon: p.muted,
-            placeholder: p.dim,
-            value: p.text,
-            selection: Color { a: 0.35, ..p.signal },
-        });
+        .font(theme::ui())
+        .size(15)
+        .padding(Padding::from([10, 1]))
+        .style(move |_, status| kit::field_style(p, status));
     row![kit::icon(Icon::Search, 16.0, p.muted), container(input).width(Length::Fill)]
         .spacing(10)
         .align_y(Alignment::Center)
@@ -265,33 +415,60 @@ pub fn list<'a, M: Clone + 'a>(
         let on = m.id == current;
         let title = if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() };
         let facts = m.badges();
-        let sub = if title == m.id { facts.join(" · ") } else { format!("{} · {}", m.id, facts.join(" · ")) };
+        let sub = facts
+            .iter()
+            .map(|fact| {
+                if let Some(n) = fact.strip_prefix("CTX ") {
+                    format!("{n} context")
+                } else if let Some(n) = fact.strip_prefix("OUT ") {
+                    format!("{n} output")
+                } else {
+                    fact.to_lowercase()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ");
         let key: El<'a, M> = if on {
-            row![kit::led(p.spark, 8.0), kit::mono("IN USE", theme::T_LABEL, p.text)]
+            row![kit::led(p.spark, 8.0), text("In use").font(theme::ui()).size(13).color(p.muted)]
                 .spacing(8)
                 .align_y(Alignment::Center)
                 .into()
         } else {
-            kit::ikey(Icon::Check, "Use", Key::Ghost, Some(on_use(m.id.clone())), p)
+            button(text("Use").font(theme::ui_bold()).size(14).color(p.selected_ink()))
+                .padding(Padding::from([8, 12]))
+                .style(move |_, status| button::Style {
+                    background: Some(Background::Color(
+                        if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                            p.raised
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )),
+                    border: iced::border::rounded(8),
+                    ..Default::default()
+                })
+                .on_press(on_use(m.id.clone()))
+                .into()
         };
         let name = column![
-            text(kit::ellipsize(title, 60)).font(theme::ui()).size(theme::T_BODY).color(p.text),
-            text(crate::theme::shown(kit::ellipsize(sub.trim_end_matches(" · "), 120)))
+            text(title).wrapping(text::Wrapping::WordOrGlyph).font(theme::ui()).size(theme::T_BODY).color(p.text),
+            text(crate::theme::shown(sub.trim_end_matches(" · ")))
                 .font(theme::label_font())
                 .size(theme::T_LABEL)
                 .color(p.muted)
+                .wrapping(text::Wrapping::WordOrGlyph)
         ]
         .spacing(3)
         .width(Length::Fill);
-        rows = rows.push(
-            container(row![name, key].spacing(14).align_y(Alignment::Center))
-                .padding(Padding { top: 9.0, bottom: 9.0, left: 12.0, right: 20.0 })
-                .width(Length::Fill)
-                .style(move |_| container::Style {
-                    background: on.then_some(Background::Color(p.raised)),
-                    ..Default::default()
-                }),
-        );
+        let mark = container(model_mark(&m.id, 20.0, p)).center(28);
+        let identity =
+            row![mark, container(name).width(Length::Fill)].spacing(10).align_y(Alignment::Center).width(Length::Fill);
+        let content: El<'a, M> = if kit::stacked() {
+            column![identity, key].spacing(6).width(Length::Fill).into()
+        } else {
+            row![identity, key].spacing(10).align_y(Alignment::Center).into()
+        };
+        rows = rows.push(container(content).padding([10, 2]).width(Length::Fill));
         rows = rows.push(kit::rule(p.line));
     }
     let body: El<'a, M> = if total == 0 {
@@ -320,11 +497,8 @@ pub fn list<'a, M: Clone + 'a>(
     column![
         search_field(query, on_query, p),
         filter_bar(&prefs, &on_pref, p),
-        container(scrollable(body)).height(height).width(Length::Fill).style(move |_| container::Style {
-            background: Some(Background::Color(p.inset)),
-            border: Border { color: p.line, width: 1.0, radius: 0.0.into() },
-            ..Default::default()
-        })
+        kit::rule(p.line),
+        container(crate::kit::scroll(body)).height(height).width(Length::Fill)
     ]
     .spacing(10)
     .into()
