@@ -18,7 +18,11 @@ script=${5:-}
 timeout=${TIMEOUT:-900}
 work=${WORK:-$(mktemp -d)}
 mkdir -p "$work"
-[ "${KEEP:-}" = 1 ] || trap 'kill "${qpid:-0}" 2>/dev/null; rm -rf "$work"' EXIT
+cleanup() {
+	if [ -n "${qpid:-}" ]; then kill "$qpid" 2>/dev/null || :; fi
+	rm -rf "$work"
+}
+[ "${KEEP:-}" = 1 ] || trap cleanup EXIT
 serial=$work/serial.log
 : > "$serial"
 
@@ -46,13 +50,23 @@ else accel="-accel tcg -cpu max"; fi
 # Kernel and initramfs out of the ISO.
 if [ "$cmd" = disk ]; then :
 elif command -v xorriso >/dev/null 2>&1; then
-	xorriso -osirrox on -indev "$iso" -extract /boot/vmlinuz-lts "$work/vmlinuz" -extract /boot/initramfs-lts "$work/initramfs" >/dev/null 2>&1
+	xorriso -osirrox on -indev "$iso" -extract /boot/vmlinuz-lts "$work/vmlinuz" -extract /boot/initramfs-lts "$work/initramfs" \
+		-extract /boot/grub/grub.cfg "$work/grub.cfg" >/dev/null 2>&1
 else
-	bsdtar -xf "$iso" -C "$work" boot/vmlinuz-lts boot/initramfs-lts && mv "$work/boot/vmlinuz-lts" "$work/vmlinuz" && mv "$work/boot/initramfs-lts" "$work/initramfs"
+	bsdtar -xf "$iso" -C "$work" boot/vmlinuz-lts boot/initramfs-lts boot/grub/grub.cfg
+	mv "$work/boot/vmlinuz-lts" "$work/vmlinuz"
+	mv "$work/boot/initramfs-lts" "$work/initramfs"
+	mv "$work/boot/grub/grub.cfg" "$work/grub.cfg"
 fi
 [ "$cmd" = disk ] || { [ -s "$work/vmlinuz" ] && [ -s "$work/initramfs" ]; } || { echo "could not read the kernel from $iso"; exit 1; }
 
 base="loglevel=3 modules=loop,squashfs,sd-mod,usb-storage,btrfs,sr-mod,virtio_blk,virtio_scsi,iso9660 console=$con"
+if [ "$cmd" != disk ]; then
+	# Direct kernel boot skips GRUB. Use the ISO's own live root limit,
+	# including Alpine's default for older images. Accept only a numeric percentage.
+	limit=$(awk '$1 == "linux" { for (i=3; i<=NF; i++) if ($i ~ /^rootflags=size=[0-9]+%$/) { print $i; exit } }' "$work/grub.cfg")
+	[ -z "$limit" ] || base="$base $limit"
+fi
 disk=
 case $cmd in
 	boot) append="$base tripppin.smoke" ;;
@@ -89,12 +103,21 @@ want=SMOKE-PASS; bad=SMOKE-FAIL
 [ "$cmd" = run ] && { want=RUN-DONE; bad=NEVER-MATCHES; }
 n=0
 while [ "$n" -lt "$timeout" ]; do
+	# A partial live install may reach getty without installing the smoke service.
+	if grep -qE 'ERROR: .*No space left on device|ERROR: System state may be inconsistent' "$serial"; then
+		verdict=unpack-failed
+		break
+	fi
 	if grep -q "$want" "$serial"; then verdict=pass; break; fi
 	if grep -q "$bad" "$serial"; then verdict=fail; break; fi
 	kill -0 "$qpid" 2>/dev/null || { verdict=died; break; }
 	sleep 2; n=$((n + 2))
 done
 verdict=${verdict:-timeout}
+if [ "$verdict" != pass ]; then
+	echo "--- first boot errors"
+	grep -E 'ERROR: |[0-9]+ errors;|SMOKE FAIL' "$serial" | sed 's/^.*ERROR: /ERROR: /' | head -n 10
+fi
 echo "--- serial (tail)"; tr -d '\r' < "$serial" | tail -n "${TAIL:-40}"
 
 [ "$verdict" = pass ] || { echo "smoke: $verdict"; kill "$qpid" 2>/dev/null; exit 1; }
