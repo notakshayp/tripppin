@@ -74,7 +74,7 @@ jobs:
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h /
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Build packages
         env:
           ABUILD_KEY: ${{ secrets.ABUILD_PRIVKEY }}
@@ -240,7 +240,7 @@ jobs:
           qemu-img convert -O raw dist/tripppin-$a.qcow2 dist/tripppin-$a.raw
           xz -T0 -6 dist/tripppin-$a.raw
           rm dist/tripppin-$a.iso
-      - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign variant checksums
         env:
           COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
