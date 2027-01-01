@@ -20,7 +20,7 @@ ureq = { version = "3", features = ["platform-verifier"] }
 sha2 = "0.11"
 crossterm = "=0.29.0"
 unicode-width = "=0.2.3"
-quick-xml = "0.42"
+quick-xml = "0.43"
 flate2 = "1"
 hwdetect = { path = "crates/hwdetect" }
 
